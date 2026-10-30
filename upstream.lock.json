@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "source": {
+    "name": "wine",
+    "url": "https://github.com/wine-mirror/wine.git",
+    "ref": "wine-11.0",
+    "commit": "db11d0fe6a169c457e23d007e20404643d067aa8",
+    "local_path": "../references/wine-wincompat",
+    "purpose": "Initial stable Wine inspection baseline; no AROS build claim",
+    "clone": "shallow partial; inspection only"
+  },
+  "patch_series": "patches/series",
+  "qualification": "inspection only; no AROS build or runtime qualification"
+}

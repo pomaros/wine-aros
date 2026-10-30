@@ -1,0 +1,30 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) 2026 John Knipper -->
+
+# Wine for AROS
+
+Private downstream patch queue and integration project for Wine on AArch64 AROS.
+This repository holds our changes; upstream Wine is cloned separately and pinned
+in [upstream.lock.json](upstream.lock.json). It is not a working Wine port.
+
+The program-level [plan](https://github.com/pomaros/wincompat-aros/blob/main/docs/PLAN.md)
+and [roadmap](https://github.com/pomaros/wincompat-aros/blob/main/docs/ROADMAP.md)
+live in wincompat-aros. Read them before adding build or runtime code.
+
+## Ownership
+
+- Wine host backend, loader, exception, server and desktop integration patches
+  belong here, with an explicit ordered series and per-patch rationale.
+- Generic kernel and shared POSIX work belongs in the canonical aros-core.
+- Independent compatibility-process services belong in wincompat-aros.
+- Apple platform code belongs in the private native product.
+
+See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
+[provenance](docs/PROVENANCE.md), and [journal](NOTES.md).
+
+## License
+
+Original standalone tooling and documentation use [MIT](LICENSE).
+Wine-derived patches retain upstream file licensing, generally LGPL-2.1-or-later;
+this repository's license does not relicense Wine. Record each imported patch's
+origin and license before including it.
