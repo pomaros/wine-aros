@@ -44,3 +44,4 @@
 0043-win32u-aros-pe-providers.patch
 0044-ntdll-aros-process-tls.patch
 0045-ntdll-aros-system-basic.patch
+0046-ntdll-aros-open-key-ex.patch

@@ -5,7 +5,7 @@
 
 The AROS Wine backend owns a process-local, volatile registry profile. Native
 provisioning creates keys (including parents) and DWORD values before guest
-execution. NtOpenKey searches that state, checks the provisioned per-key rights, and
+execution. NtOpenKey and normal-option NtOpenKeyEx search that state, check the provisioned per-key rights, and
 returns a shared-table key handle. The default grant is KEY_READ. NtCreateKey
 supports opening an existing provisioned key with normal options, no class or
 title, and optional REG_OPENED_EXISTING_KEY disposition. Creating absent keys
@@ -66,3 +66,19 @@ separate from actual execution. The loader exploration observes name assembly,
 value reads and close; an independent debugger checks Wine's resulting mode.
 [Evidence](registry-evidence.json). Full console execution and process shutdown
 remain separate requirements.
+
+## Extended open and maximum access
+
+NtOpenKeyEx uses the same copied-name transport and typed handles. Like pinned
+Wine it performs case-insensitive lookup even without OBJ_CASE_INSENSITIVE and
+clears its output handle on failure. Normal options are supported; link/backup
+options and other object attributes are explicitly refused. The32-bit access
+and options arguments are normalized before copying.
+
+MAXIMUM_ALLOWED resolves to the key's actual provisioned rights. Additional
+explicit requested rights must also fit that grant; the flag never grants an
+unprovisioned write right. Handles opened this way carry the resolved rights,
+so later value-query authorization is identical to ordinary handles. Relative
+lookup validates a live typed root. No absent key is synthesized.
+The GUI font initialization's captured call opens the native user's existing
+key with MAXIMUM_ALLOWED, zero object flags and zero options.

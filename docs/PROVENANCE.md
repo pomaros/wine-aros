@@ -498,3 +498,11 @@ AROS Exec memory and task-affinity services; no host OS provider is copied.
 Private PomAROS change, not submitted upstream. HOST, PE-layout, native object,
 full patch replay and AROS/QEMU evidence live in wincompat-aros
  docs/desktop/system-basic-evidence.json.
+
+## Extended registry opens
+
+Patch0046 is original John Knipper LGPL-2.1-or-later backend code. Semantics
+reference locked Wine11.0 dlls/ntdll/unix/registry.c (NtOpenKeyEx) and the
+existing provisioned AROS registry profile. No Windows registry database or
+security descriptor implementation is imported. Private PomAROS change, not
+submitted upstream. Evidence: wincompat-aros/docs/desktop/open-key-ex-evidence.json.
