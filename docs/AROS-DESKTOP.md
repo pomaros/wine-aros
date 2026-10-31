@@ -139,3 +139,27 @@ are covered separately from ordinary lifecycle tests.
 These records are initially unlinked window state. Geometry, z-order, painting,
 message delivery and native presentation are separate operations; successful
 creation alone does not display a window.
+
+## Window scalar metadata
+
+Server146/147/148 reads, initializes and mutates native window fields. Supported
+indexes cover style, extended style, identifier, instance, Unicode mode and
+opaque64-bit user data. Style words remain32-bit; identifier/instance/user data
+retain all64 bits. WNDPROC at this boundary is Wine's Unicode-mode flag rather
+than a callable native address. Last-active replies identify the window itself
+until activation ownership is implemented.
+
+Class-sized extra bytes support unaligned little-endian reads/writes up to eight
+bytes, preserving neighboring bytes. Returned previous values are zero-extended
+for partial extra-byte accesses. Size/index validation precedes mutation; invalid
+indexes return the pinned Win32 error, and zero-byte reads at the end are valid.
+Built-in scalar indexes ignore the extra-byte size field as Wine does. Detached
+desktop-root mutation through set_window_info is denied.
+
+Initialization and style changes retain PAINT_NONCLIENT for later delivery.
+Style mutation fixes WS_EX_WINDOWEDGE using modal/static/frame rules. Extended
+style updates preserve TOPMOST on linked windows and clear layered state when
+the layered flag is removed. Creation currently produces unlinked records;
+linking, activation, actual paint delivery and native presentation have separate
+ownership and qualification requirements. Metadata changes do not manufacture
+painted pixels or messages.

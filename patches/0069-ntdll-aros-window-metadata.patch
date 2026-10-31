@@ -1,0 +1,221 @@
+From e85e8508d668a07c1492699df2581f9697d8e4fe Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 00:54:56 +0100
+Subject: [PATCH] ntdll: Retain and mutate native AROS window metadata.
+
+---
+ dlls/ntdll/aros/server_desktop.c              | 64 +++++++++++++++++--
+ dlls/ntdll/aros/server_desktop.h              |  1 +
+ dlls/ntdll/aros/tests/server-desktop-layout.c |  8 +++
+ dlls/ntdll/aros/tests/server_desktop.c        | 42 ++++++++++++
+ 4 files changed, 108 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index 64d6255..f919a99 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -19,8 +19,9 @@ struct wine_aros_root_window {
+     struct wine_aros_root_window *next,*parent,*owner;
+     struct wine_aros_desktop *desktop;
+     struct wine_aros_class *class;
+-    uint64_t channel,instance;
+-    uint32_t tid,ex_style,dpi;
++    uint64_t channel,instance,window_id,user_data;
++    uint32_t tid,ex_style,dpi,paint_flags;
++    int32_t is_unicode;unsigned linked,layered;
+     unsigned char *extra;uint32_t extra_size;
+ };
+ struct wine_aros_desktop {
+@@ -76,11 +77,11 @@ int wine_aros_desktop_root_info(struct wine_aros_desktops *s,uint32_t handle,str
+     struct wine_aros_root_window *w=wine_aros_user_get(s->users,handle,1,NULL);
+     if(!w)return 0;
+     for(struct wine_aros_desktop *d=s->head;d;d=d->next)if(d->top==w || d->message==w) {
+-        struct wine_aros_root_info v={w->handle,w->style,w->pid,0,w->slot->id,w->slot->offset};
++        struct wine_aros_root_info v={w->handle,w->style,w->pid,0,w->slot->id,w->slot->offset,w->paint_flags,w->ex_style};
+         *out=v;return 1;
+     }
+     for(struct wine_aros_root_window *p=s->windows;p;p=p->next)if(p==w) {
+-        struct wine_aros_root_info v={w->handle,w->style,w->pid,w->tid,w->slot->id,w->slot->offset};
++        struct wine_aros_root_info v={w->handle,w->style,w->pid,w->tid,w->slot->id,w->slot->offset,w->paint_flags,w->ex_style};
+         *out=v;return 1;
+     }
+     return 0;
+@@ -96,7 +97,7 @@ static uint32_t new_root(struct wine_aros_desktop *d,uint32_t atom,uint32_t tid,
+     unsigned char payload[24]={0};put64(payload,view.id);put64(payload+8,view.offset);put(payload+16,0x12);
+     if(!status)status=wine_aros_shared_alloc(s->shared,payload,sizeof(payload),&w->slot);
+     if(!status) {
+-        w->desktop=d;w->dpi=0x12;w->pid=(uint32_t)s->threads->process_id;
++        w->desktop=d;w->dpi=0x12;w->is_unicode=1;w->pid=(uint32_t)s->threads->process_id;
+         status=wine_aros_user_alloc(s->users,w,w->slot,1,w->pid,tid,&w->handle);
+         if(!status) {
+             w->style=message?0x86000000u:0x96000000u;
+@@ -358,7 +359,7 @@ static uint32_t create_window(struct wine_aros_desktops *s,uint64_t channel,
+     if(status)return status;
+     struct wine_aros_root_window *w=calloc(1,sizeof(*w));
+     if(!w){wine_aros_class_release(s->classes,class);return NO_MEMORY;}
+-    w->class=class;w->parent=parent;w->owner=owner;w->channel=channel;w->tid=(uint32_t)caller->tid;
++    w->is_unicode=1;w->class=class;w->parent=parent;w->owner=owner;w->channel=channel;w->tid=(uint32_t)caller->tid;
+     w->pid=(uint32_t)s->threads->process_id;w->style=get(req+44);w->ex_style=get(req+48);w->instance=get64(req+32);
+     w->dpi=parent!=d->top?parent->dpi:((get(req+40)&15)==2?0x12:get(req+40));
+     w->extra_size=view.win_extra;
+@@ -380,19 +381,68 @@ static uint32_t create_window(struct wine_aros_desktops *s,uint64_t channel,
+     put(reply+8,w->handle);put(reply+12,parent->handle);put(reply+16,owner?owner->handle:0);
+     put(reply+20,view.win_extra);put64(reply+24,view.client);return 0;
+ }
++/* Scalar metadata is native-owned. Only bounded extra bytes are copied;
++ * style changes retain pending nonclient paint state for the paint provider. */
++static uint32_t window_info(struct wine_aros_desktops *s,unsigned op,const unsigned char *req,unsigned char *reply)
++{
++    struct wine_aros_root_info info;
++    if(!wine_aros_desktop_root_info(s,get(req+12),&info))return 0xc0010578u;
++    struct wine_aros_root_window *w=wine_aros_user_get(s->users,get(req+12),1,NULL);
++    if(op==147) {
++        w->style=get(req+16);w->ex_style=get(req+20);
++        w->is_unicode=(int16_t)(req[24]|((uint16_t)req[25]<<8));w->paint_flags|=0x40;return 0;
++    }
++    if(op==148 && w==w->desktop->top)return DENIED;
++    if(op==146){put(reply+8,w->handle);put(reply+12,(uint32_t)w->is_unicode);}
++    int32_t offset=(int32_t)get(req+16);uint32_t count=get(req+20);
++    uint64_t value=get64(req+24),old=0;
++    switch(offset) {
++    case -16:old=w->style;break;
++    case -20:old=w->ex_style;break;
++    case -12:old=w->window_id;break;
++    case -6:old=w->instance;break;
++    case -4:old=(uint64_t)(int64_t)w->is_unicode;break;
++    case -21:old=w->user_data;break;
++    default:
++        if(offset<0 || count>8 || count>w->extra_size || (uint32_t)offset>w->extra_size-count)return 0xc0010585u;
++        for(unsigned i=0;i<count;++i)old|=(uint64_t)w->extra[(uint32_t)offset+i]<<(8*i);
++        if(op==148)for(unsigned i=0;i<count;++i)w->extra[(uint32_t)offset+i]=(unsigned char)(value>>(8*i));
++        break;
++    }
++    if(op==146){put(reply+8,w->handle);put(reply+12,(uint32_t)w->is_unicode);put64(reply+16,old);return 0;}
++    put64(reply+8,old);
++    switch(offset) {
++    case -16:
++        w->style=(uint32_t)value;
++        if(w->ex_style&1)w->ex_style|=0x100;
++        else if(w->ex_style&0x20000)w->ex_style&=~0x100u;
++        else if(w->style&0x440000)w->ex_style|=0x100;
++        else w->ex_style&=~0x100u;
++        w->paint_flags|=0x40;break;
++    case -20:
++        w->ex_style=w->linked?((uint32_t)value&~8u)|(w->ex_style&8):(uint32_t)value;
++        if(!(w->ex_style&0x80000))w->layered=0;break;
++    case -12:w->window_id=value;break;
++    case -6:w->instance=value;break;
++    case -4:w->is_unicode=(int32_t)value;break;
++    case -21:w->user_data=value;break;
++    }
++    return 0;
++}
+ uint32_t wine_aros_desktops_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,unsigned char *reply,size_t capacity,size_t *written)
+ {
+     struct wine_aros_desktops *s=opaque;
+     if(!s || !s->stations || s->failed || s->shared->poisoned || !channel || !req || !reply || !written || size<64 || capacity<64 || size-64>518 ||
+        get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
+     uint32_t op=get(req),status=0;size_t extra=0;
+-    if(op!=142 && op!=143 && op!=144 && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
++    if(op!=142 && op!=143 && op!=144 && (op<146 || op>148) && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
+     memset(reply,0,64);
+     struct wine_aros_thread *thread=wine_aros_thread_by_channel(s->threads,channel);
+     if(!thread)status=0xc000000bu;
+     struct wine_aros_desktop_binding *caller=NULL;
+     if(!status)status=binding(s,wine_aros_thread_id(thread),&caller);
+     if(status)goto done;
++    if(op>=146 && op<=148){status=size==64?window_info(s,op,req,reply):INVALID;goto done;}
+     if(op==142){status=create_window(s,channel,caller,req,size,reply);goto done;}
+     if(op==143) {
+         if(size!=64){status=INVALID;goto done;}
+diff --git a/dlls/ntdll/aros/server_desktop.h b/dlls/ntdll/aros/server_desktop.h
+index 340644e..fc518d6 100644
+--- a/dlls/ntdll/aros/server_desktop.h
++++ b/dlls/ntdll/aros/server_desktop.h
+@@ -14,6 +14,7 @@ struct wine_aros_root_window;
+ struct wine_aros_root_info {
+     uint32_t handle,style,pid,tid;
+     uint64_t id,offset;
++    uint32_t paint_flags,ex_style;
+ };
+ struct wine_aros_desktops {
+     struct wine_aros_winstations *stations;
+diff --git a/dlls/ntdll/aros/tests/server-desktop-layout.c b/dlls/ntdll/aros/tests/server-desktop-layout.c
+index f350e2d..058912f 100644
+--- a/dlls/ntdll/aros/tests/server-desktop-layout.c
++++ b/dlls/ntdll/aros/tests/server-desktop-layout.c
+@@ -32,3 +32,11 @@ _Static_assert(offsetof(struct create_window_request,class_instance)==24 && offs
+ _Static_assert(offsetof(struct create_window_request,dpi_context)==40 && offsetof(struct create_window_request,style)==44 && offsetof(struct create_window_request,ex_style)==48,"window metadata");
+ _Static_assert(offsetof(struct create_window_reply,handle)==8 && offsetof(struct create_window_reply,parent)==12 && offsetof(struct create_window_reply,owner)==16 && offsetof(struct create_window_reply,extra)==20 && offsetof(struct create_window_reply,class_ptr)==24,"window reply");
+ _Static_assert(offsetof(struct destroy_window_request,handle)==12,"destroy handle");
++
++_Static_assert(REQ_get_window_info==146 && REQ_init_window_info==147 && REQ_set_window_info==148,"window metadata opcodes");
++_Static_assert(offsetof(struct get_window_info_request,offset)==16 && offsetof(struct get_window_info_request,size)==20,"get metadata");
++_Static_assert(offsetof(struct get_window_info_reply,last_active)==8 && offsetof(struct get_window_info_reply,is_unicode)==12 && offsetof(struct get_window_info_reply,info)==16,"get metadata reply");
++_Static_assert(offsetof(struct init_window_info_request,style)==16 && offsetof(struct init_window_info_request,ex_style)==20 && offsetof(struct init_window_info_request,is_unicode)==24,"init metadata");
++_Static_assert(offsetof(struct set_window_info_request,new_info)==24 && offsetof(struct set_window_info_reply,old_info)==8,"set metadata");
++_Static_assert(GWL_STYLE==-16 && GWL_EXSTYLE==-20 && GWLP_ID==-12 && GWLP_HINSTANCE==-6 && GWLP_WNDPROC==-4 && GWLP_USERDATA==-21,"metadata indexes");
++_Static_assert(ERROR_INVALID_INDEX==1413,"metadata bounds error");
+diff --git a/dlls/ntdll/aros/tests/server_desktop.c b/dlls/ntdll/aros/tests/server_desktop.c
+index e67b4a0..6de9ef1 100644
+--- a/dlls/ntdll/aros/tests/server_desktop.c
++++ b/dlls/ntdll/aros/tests/server_desktop.c
+@@ -85,6 +85,47 @@ static uint32_t window_request(struct fixture *f,uint64_t channel,uint32_t paren
+ }
+ static uint32_t fixture_prepare_input(void *unused,uint64_t channel)
+ {(void)unused;assert(channel==11 || channel==22);return 0;}
++static uint32_t metadata_rpc(struct fixture *f,unsigned op,uint32_t handle,int32_t offset,uint32_t count,uint64_t value,unsigned char reply[640])
++{
++    unsigned char req[64]={0};size_t written=0;
++    put(req,op);put(req+8,576);put(req+12,handle);put(req+16,(uint32_t)offset);put(req+20,count);
++    put(req+24,(uint32_t)value);put(req+28,(uint32_t)(value>>32));
++    assert(!wine_aros_desktops_execute(&f->desktops,11,req,64,reply,640,&written) && written==64);return get(reply);
++}
++static void metadata_checks(struct fixture *f,uint32_t window,uint32_t top)
++{
++    unsigned char reply[640];struct wine_aros_root_info info;
++    assert(!metadata_rpc(f,147,window,0xcf0000,0x100,1,reply));
++    assert(!metadata_rpc(f,146,window,-16,0,0,reply) && get64(reply+16)==0xcf0000 && get(reply+8)==window && get(reply+12)==1);
++    assert(!metadata_rpc(f,148,window,-16,0,0,reply) && get64(reply+8)==0xcf0000);
++    assert(wine_aros_desktop_root_info(&f->desktops,window,&info) && (info.paint_flags&0x40) && !info.ex_style);
++    assert(!metadata_rpc(f,148,window,-20,0,0x20000,reply));
++    assert(!metadata_rpc(f,148,window,-16,0,0x440000,reply));
++    assert(!metadata_rpc(f,146,window,-20,0,0,reply) && get64(reply+16)==0x20000);
++    assert(!metadata_rpc(f,148,window,-20,0,1,reply));
++    assert(!metadata_rpc(f,148,window,-16,0,0,reply));
++    assert(!metadata_rpc(f,146,window,-20,0,0,reply) && get64(reply+16)==0x101);
++    const int32_t offsets[]={-12,-6,-21};
++    for(unsigned i=0;i<3;++i) {
++        uint64_t value=UINT64_C(0xfedcba9876543210)+i;
++        assert(!metadata_rpc(f,148,window,offsets[i],99,value,reply));
++        assert(!metadata_rpc(f,146,window,offsets[i],99,0,reply) && get64(reply+16)==value);
++        assert(!metadata_rpc(f,148,window,offsets[i],0,0,reply) && get64(reply+8)==value);
++    }
++    assert(!metadata_rpc(f,148,window,-4,0,UINT64_MAX,reply) && get64(reply+8)==1);
++    assert(!metadata_rpc(f,146,window,-4,0,0,reply) && get64(reply+16)==UINT64_MAX && get(reply+12)==UINT32_MAX);
++    assert(!metadata_rpc(f,148,window,3,8,UINT64_C(0x8877665544332211),reply) && !get64(reply+8));
++    assert(!metadata_rpc(f,146,window,4,3,0,reply) && get64(reply+16)==0x443322);
++    assert(!metadata_rpc(f,148,window,5,2,0xaabb,reply) && get64(reply+8)==0x4433);
++    assert(!metadata_rpc(f,146,window,3,8,0,reply) && get64(reply+16)==UINT64_C(0x88776655aabb2211));
++    assert(metadata_rpc(f,148,window,9,8,1,reply)==0xc0010585u);
++    assert(metadata_rpc(f,146,window,0,9,0,reply)==0xc0010585u);
++    assert(metadata_rpc(f,146,window,-1,1,0,reply)==0xc0010585u && get(reply+8)==window);
++    assert(!metadata_rpc(f,146,window,16,0,0,reply) && !get64(reply+16));
++    assert(metadata_rpc(f,148,top,-16,0,0,reply)==0xc0000022u);
++    assert(metadata_rpc(f,146,0,-16,0,0,reply)==0xc0010578u);
++    assert(!metadata_rpc(f,147,window,0xcf0000,0,1,reply));
++}
+ static void window_checks(void)
+ {
+     struct fixture f;init(&f);register_roots(&f);f.desktops.prepare_window_input=fixture_prepare_input;unsigned char reply[640],req[80]={0};size_t n=0;
+@@ -96,6 +137,7 @@ static void window_checks(void)
+     assert(atom);
+     assert(!window_request(&f,11,top,0,atom,0xcf0000,reply));uint32_t main=get(reply+8);
+     assert(main && get(reply+12)==top && get(reply+20)==16 && get64(reply+24)==0x12345678 && f.desktops.window_count==1);
++    metadata_checks(&f,main,top);
+     struct wine_aros_root_info info;assert(wine_aros_desktop_root_info(&f.desktops,main,&info));
+     assert(info.tid==1 && info.style==0xcf0000 && get(memory+info.offset+32)==0x6010);
+     assert(window_request(&f,22,main,0,atom,0x40000000,reply)==0xc00000bbu);
+-- 
+2.54.0 (Apple Git-157)
+

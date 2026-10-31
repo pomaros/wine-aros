@@ -722,3 +722,12 @@ ownership, class lifetime and DPI handling, plus server_protocol.h wire layouts.
 Native records extend the existing root owner representation and share the
 actual USER/class/desktop/queue providers. No external patch copied and no
 upstream submission. Presentation and cross-thread input attachment are separate.
+
+
+## Window metadata operations
+
+Patch0069 is John Knipper's LGPL-2.1-or-later backend extension. Contracts
+inspected in pinned server/window.c get/init/set_window_info and extended-style
+helpers, plus protocol and Win32 index/error definitions. Native scalar/extra-byte
+storage extends the owned window records; no external patch imported and no
+upstream submission. Painting and activation are distinct subsequent providers.
