@@ -54,3 +54,4 @@
 0053-ntdll-aros-class-window-references.patch
 0054-ntdll-aros-desktop-root-windows.patch
 0055-ntdll-aros-thread-queues.patch
+0056-ntdll-aros-window-properties.patch

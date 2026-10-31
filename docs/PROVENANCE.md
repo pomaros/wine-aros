@@ -598,3 +598,14 @@ objects and extends the existing waiter through a typed acquisition hook.
 No external patch imported; no upstream submission. HOST synchronization and
 fault tests, PE layouts, AROS compilation, full series replay and real Windows
 QEMU diagnostics have distinct evidence; no Windows message producer is claimed.
+
+
+## Native window property containers
+
+Patch0056 is John Knipper's LGPL-2.1-or-later backend extension against the locked
+base, following server/window.c set_property/remove_property and handlers166..169,
+plus pinned property_data/request layouts. It reuses the native global atom
+namespace with explicit references, separate from user/class atoms. No external
+patch imported; no upstream submission. HOST/layout/AROS compilation, full patch
+replay, Windows QEMU semantics and actual GUI boundary observations have distinct
+receipts. No display GUID, driver or presentation success is fabricated.

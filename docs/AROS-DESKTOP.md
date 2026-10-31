@@ -97,3 +97,10 @@ its read-only Wine mapping; workers see their own inherited desktop roots.
 This qualifies root object ownership only. Message queues, window creation,
 geometry changes, drawing, fonts, input and interactive GUI acceptance need
 separate integration. Explorer process creation is not supplied by this API.
+
+
+Root windows embed [property containers](AROS-PROPERTIES.md). Property requests
+validate the actual USER handle, then use independent global atoms and opaque
+Windows values. Root destruction releases every remaining property atom after
+revoking USER/shared identities. A missing display-device property returns the
+ordinary absent value; the provider does not manufacture a display GUID.

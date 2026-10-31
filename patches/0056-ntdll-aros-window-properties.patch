@@ -1,0 +1,274 @@
+From 3d97e88fe66476818bad0499e6f52a624f22cdaa Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 22:47:45 +0100
+Subject: [PATCH] ntdll: own window properties and their global atom references
+
+---
+ dlls/ntdll/aros/server_atoms.c                | 18 ++++++
+ dlls/ntdll/aros/server_atoms.h                |  4 ++
+ dlls/ntdll/aros/server_desktop.c              | 11 +++-
+ dlls/ntdll/aros/server_properties.c           | 62 +++++++++++++++++++
+ dlls/ntdll/aros/server_properties.h           | 12 ++++
+ .../aros/tests/server-properties-layout.c     | 11 ++++
+ dlls/ntdll/aros/tests/server_properties.c     | 50 +++++++++++++++
+ 7 files changed, 167 insertions(+), 1 deletion(-)
+ create mode 100644 dlls/ntdll/aros/server_properties.c
+ create mode 100644 dlls/ntdll/aros/server_properties.h
+ create mode 100644 dlls/ntdll/aros/tests/server-properties-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/server_properties.c
+
+diff --git a/dlls/ntdll/aros/server_atoms.c b/dlls/ntdll/aros/server_atoms.c
+index c6d6cb0..0e24e3e 100644
+--- a/dlls/ntdll/aros/server_atoms.c
++++ b/dlls/ntdll/aros/server_atoms.c
+@@ -61,6 +61,24 @@ void wine_aros_user_atom_release(struct wine_aros_atoms *s,uint32_t atom)
+     struct wine_aros_atom *a=s->user_entries[atom-0xc000];
+     if(a && !--a->count){free(a);s->user_entries[atom-0xc000]=NULL;--s->user_live;}
+ }
++uint32_t wine_aros_global_atom(struct wine_aros_atoms *s,const unsigned char *name,unsigned size,int add,uint32_t *atom)
++{
++    if(!s || !s->lower || !s->entries || !atom || !name || (size&1))return INVALID;
++    return lookup(s,name,size,add,0,atom);
++}
++uint32_t wine_aros_global_atom_retain(struct wine_aros_atoms *s,uint32_t atom)
++{
++    if(!atom || atom>0xffff || !s || !s->entries)return BAD_HANDLE;
++    if(atom<0xc000)return 0;
++    struct wine_aros_atom *a=s->entries[atom-0xc000];if(!a)return BAD_HANDLE;
++    if(a->count==0x7fffffffu)return 0xc0000095u;++a->count;return 0;
++}
++void wine_aros_global_atom_release(struct wine_aros_atoms *s,uint32_t atom)
++{
++    if(atom<0xc000 || atom>0xffff || !s || !s->entries)return;
++    struct wine_aros_atom *a=s->entries[atom-0xc000];
++    if(a && !--a->count){free(a);s->entries[atom-0xc000]=NULL;--s->live;}
++}
+ void wine_aros_atoms_destroy(struct wine_aros_atoms *s)
+ {
+     if(s->entries){for(unsigned i=1;i<0x4000;++i)free(s->entries[i]);free(s->entries);}
+diff --git a/dlls/ntdll/aros/server_atoms.h b/dlls/ntdll/aros/server_atoms.h
+index 8abfd80..45ef475 100644
+--- a/dlls/ntdll/aros/server_atoms.h
++++ b/dlls/ntdll/aros/server_atoms.h
+@@ -15,6 +15,10 @@ struct wine_aros_atoms {
+  * Caller serializes all operations and destroys only after clients drain. */
+ int wine_aros_atoms_init(struct wine_aros_atoms *,const unsigned char *,size_t);
+ void wine_aros_atoms_destroy(struct wine_aros_atoms *);
++/* Window properties use the independent global atom namespace. */
++uint32_t wine_aros_global_atom(struct wine_aros_atoms *,const unsigned char *,unsigned,int,uint32_t *);
++uint32_t wine_aros_global_atom_retain(struct wine_aros_atoms *,uint32_t);
++void wine_aros_global_atom_release(struct wine_aros_atoms *,uint32_t);
+ /* Native class owners retain user atoms independently of public add calls. */
+ uint32_t wine_aros_user_atom(struct wine_aros_atoms *,const unsigned char *,unsigned,int,uint32_t *);
+ uint32_t wine_aros_user_atom_retain(struct wine_aros_atoms *,uint32_t);
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index ed4f4ed..876acab 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -1,6 +1,7 @@
+ /* Copyright 2026 John Knipper
+  * SPDX-License-Identifier: LGPL-2.1-or-later */
+ #include "server_desktop.h"
++#include "server_properties.h"
+ #include <stdlib.h>
+ #include <string.h>
+ #define INVALID 0xc000000du
+@@ -14,6 +15,7 @@
+ struct wine_aros_root_window {
+     struct wine_aros_shared_slot *slot;
+     uint32_t handle,style,pid;
++    struct wine_aros_properties properties;
+ };
+ struct wine_aros_desktop {
+     struct wine_aros_desktop *next;
+@@ -45,6 +47,7 @@ static int free_root(struct wine_aros_desktops *s,struct wine_aros_root_window *
+          * roll back even if the first shared-slot write was refused. */
+         s->failed=1;s->shared->poisoned=1;ok=0;
+     }
++    wine_aros_properties_destroy(&w->properties,s->classes->atoms);
+     free(w);*ptr=NULL;--s->root_count;return ok;
+ }
+ static int free_roots(struct wine_aros_desktop *d,int force)
+@@ -264,13 +267,19 @@ uint32_t wine_aros_desktops_execute(void *opaque,uint64_t channel,const unsigned
+     if(!s || !s->stations || s->failed || s->shared->poisoned || !channel || !req || !reply || !written || size<64 || capacity<64 || size-64>518 ||
+        get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
+     uint32_t op=get(req),status=0;size_t extra=0;
+-    if(op!=144 && (op<177 || op>183) && op!=184)return UNSUPPORTED;
++    if(op!=144 && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
+     memset(reply,0,64);
+     struct wine_aros_thread *thread=wine_aros_thread_by_channel(s->threads,channel);
+     if(!thread)status=0xc000000bu;
+     struct wine_aros_desktop_binding *caller=NULL;
+     if(!status)status=binding(s,wine_aros_thread_id(thread),&caller);
+     if(status)goto done;
++    if(op>=166 && op<=169) {
++        uint32_t id=get(req+12);struct wine_aros_root_info info;
++        if(!wine_aros_desktop_root_info(s,id,&info)){status=0xc0010000u|1400u;goto done;}
++        struct wine_aros_root_window *w=wine_aros_user_get(s->users,id,1,NULL);
++        return wine_aros_properties_execute(&w->properties,s->classes->atoms,req,size,reply,capacity,written);
++    }
+     if(op==177 || op==178){status=desktop_open(s,req,size,op==177,caller,reply);goto done;}
+     if(size!=64){status=INVALID;goto done;}
+     if(op==144) {
+diff --git a/dlls/ntdll/aros/server_properties.c b/dlls/ntdll/aros/server_properties.c
+new file mode 100644
+index 0000000..2fb8090
+--- /dev/null
++++ b/dlls/ntdll/aros/server_properties.c
+@@ -0,0 +1,62 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "server_properties.h"
++#include <stdlib.h>
++#include <string.h>
++struct wine_aros_property {struct wine_aros_property *next;uint64_t data;uint32_t atom;unsigned string;};
++static uint32_t get(const unsigned char *p)
++{uint32_t n=0;for(unsigned i=0;i<4;++i)n|=(uint32_t)p[i]<<(8*i);return n;}
++static uint64_t get64(const unsigned char *p){return get(p)|(uint64_t)get(p+4)<<32;}
++static void put(unsigned char *p,uint32_t n)
++{for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(n>>(8*i));}
++static void put64(unsigned char *p,uint64_t n)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(8*i));}
++void wine_aros_properties_destroy(struct wine_aros_properties *s,struct wine_aros_atoms *atoms)
++{
++    while(s->head){struct wine_aros_property *p=s->head;s->head=p->next;
++        if(p->atom)wine_aros_global_atom_release(atoms,p->atom);free(p);}
++    memset(s,0,sizeof(*s));
++}
++uint32_t wine_aros_properties_execute(struct wine_aros_properties *s,struct wine_aros_atoms *atoms,
++    const unsigned char *req,size_t size,unsigned char *reply,size_t capacity,size_t *written)
++{
++    if(!s || !atoms || !atoms->entries || !req || !reply || !written || size<64 || capacity<64 ||
++       size-64>510 || ((size-64)&1) || get(req+4)!=size-64 || get(req+8)!=capacity-64)return 0xc000000du;
++    uint32_t op=get(req),status=0;size_t extra=0;
++    if(op<166 || op>169)return 0xc00000bbu;
++    memset(reply,0,64);
++    if(op==169) {
++        if(size!=64)status=0xc000000du;
++        else {
++            put(reply+8,s->live);
++            for(struct wine_aros_property *p=s->head;p;p=p->next)if(p->atom && capacity-64-extra>=16) {
++                put(reply+64+extra,p->atom);put(reply+68+extra,p->string);put64(reply+72+extra,p->data);extra+=16;
++            }
++        }
++    } else {
++        uint32_t atom=get(req+(op==166?24:16));unsigned bytes=(unsigned)(size-64);int retained=0;
++        if(bytes) {
++            status=wine_aros_global_atom(atoms,req+64,bytes,op==166,&atom);
++            if(op!=166 && status==0xc0000034u){status=0;atom=0;}
++            else if(!status && op==166)retained=1;
++        } else if(op==166) {status=wine_aros_global_atom_retain(atoms,atom);retained=!status;}
++        if(!status) {
++            struct wine_aros_property *p=s->head,*free_slot=NULL,**tail=&s->head;
++            while(p){if(p->atom && p->atom==atom)break;if(!p->atom)free_slot=p;tail=&p->next;p=p->next;}
++            if(op==166) {
++                if(!p) {
++                    if(free_slot)p=free_slot;
++                    else if(s->allocated==1024 || !(p=calloc(1,sizeof(*p))))status=0xc0000017u;
++                    else {*tail=p;++s->allocated;}
++                    if(!status){p->atom=atom;++s->live;retained=0;}
++                }
++                if(!status){p->data=get64(req+16);p->string=!!bytes;}
++            } else if(p) {
++                put64(reply+8,p->data);
++                if(op==167){wine_aros_global_atom_release(atoms,p->atom);p->atom=0;--s->live;}
++            }
++        }
++        if(retained)wine_aros_global_atom_release(atoms,atom);
++    }
++    put(reply,status);put(reply+4,(uint32_t)extra);*written=64+extra;return 0;
++}
+diff --git a/dlls/ntdll/aros/server_properties.h b/dlls/ntdll/aros/server_properties.h
+new file mode 100644
+index 0000000..d8e31e1
+--- /dev/null
++++ b/dlls/ntdll/aros/server_properties.h
+@@ -0,0 +1,12 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SERVER_PROPERTIES_H
++#define WINE_AROS_SERVER_PROPERTIES_H
++#include "server_atoms.h"
++struct wine_aros_property;
++struct wine_aros_properties {struct wine_aros_property *head;unsigned allocated,live;};
++/* Caller validates the real HWND and live thread before dispatch. Property
++ * values are opaque Windows64-bit scalars, never dereferenced native pointers. */
++uint32_t wine_aros_properties_execute(struct wine_aros_properties *,struct wine_aros_atoms *,const unsigned char *,size_t,unsigned char *,size_t,size_t *);
++void wine_aros_properties_destroy(struct wine_aros_properties *,struct wine_aros_atoms *);
++#endif
+diff --git a/dlls/ntdll/aros/tests/server-properties-layout.c b/dlls/ntdll/aros/tests/server-properties-layout.c
+new file mode 100644
+index 0000000..50e6482
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server-properties-layout.c
+@@ -0,0 +1,11 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#include <stddef.h>
++#include <wine/server.h>
++_Static_assert(REQ_set_window_property==166 && REQ_remove_window_property==167 && REQ_get_window_property==168 && REQ_get_window_properties==169,"properties operations");
++_Static_assert(offsetof(struct set_window_property_request,window)==12 && offsetof(struct set_window_property_request,data)==16 && offsetof(struct set_window_property_request,atom)==24,"set fields");
++_Static_assert(offsetof(struct get_window_property_request,window)==12 && offsetof(struct get_window_property_request,atom)==16,"get fields");
++_Static_assert(offsetof(struct remove_window_property_request,atom)==16 && offsetof(struct remove_window_property_reply,data)==8,"remove fields");
++_Static_assert(offsetof(struct get_window_property_reply,data)==8 && offsetof(struct get_window_properties_reply,total)==8,"reply fields");
++_Static_assert(sizeof(struct property_data)==16 && offsetof(struct property_data,atom)==0 && offsetof(struct property_data,string)==4 && offsetof(struct property_data,data)==8,"property data");
+diff --git a/dlls/ntdll/aros/tests/server_properties.c b/dlls/ntdll/aros/tests/server_properties.c
+new file mode 100644
+index 0000000..dab7337
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server_properties.c
+@@ -0,0 +1,50 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../server_properties.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++static void put(unsigned char *p,uint32_t n){for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(n>>(8*i));}
++static uint32_t get(const unsigned char *p){uint32_t n=0;for(unsigned i=0;i<4;++i)n|=(uint32_t)p[i]<<(8*i);return n;}
++static uint64_t get64(const unsigned char *p){return get(p)|(uint64_t)get(p+4)<<32;}
++static uint32_t call(struct wine_aros_properties *s,struct wine_aros_atoms *atoms,unsigned op,unsigned atom,uint64_t data,const char *name,size_t capacity,unsigned char reply[128])
++{
++    unsigned char req[576]={0};size_t length=name?strlen(name)*2:0,written=0;
++    put(req,op);put(req+4,(uint32_t)length);put(req+8,(uint32_t)(capacity-64));
++    put(req+(op==166?24:16),atom);if(op==166){put(req+16,(uint32_t)data);put(req+20,(uint32_t)(data>>32));}
++    for(size_t i=0;i<length/2;++i)req[64+i*2]=(unsigned char)name[i];
++    assert(!wine_aros_properties_execute(s,atoms,req,64+length,reply,capacity,&written));
++    assert(written==64+get(reply+4));return get(reply);
++}
++int main(int argc,char **argv)
++{
++    assert(argc==2);FILE *f=fopen(argv[1],"rb");assert(f && !fseek(f,0,SEEK_END));long length=ftell(f);rewind(f);
++    unsigned char *nls=malloc((size_t)length);assert(nls && fread(nls,1,(size_t)length,f)==(size_t)length && !fclose(f));
++    struct wine_aros_atoms atoms={0};assert(wine_aros_atoms_init(&atoms,nls,(size_t)length));free(nls);unsigned baseline=atoms.live,user=atoms.user_live;
++    struct wine_aros_properties s={0},other={0};unsigned char reply[128];
++    assert(!call(&s,&atoms,168,0,0,"Absent",64,reply) && !get64(reply+8) && atoms.live==baseline);
++    uint64_t value=UINT64_C(0xdeadbeef12345678);
++    assert(!call(&s,&atoms,166,0,value,"EditorState",64,reply) && s.live==1 && atoms.live==baseline+1);
++    assert(!call(&s,&atoms,168,0,0,"EDITORSTATE",64,reply) && get64(reply+8)==value);
++    assert(!call(&other,&atoms,168,0,0,"EditorState",64,reply) && !get64(reply+8));
++    assert(!call(&s,&atoms,169,0,0,NULL,79,reply) && get(reply+8)==1 && !get(reply+4));
++    assert(!call(&s,&atoms,169,0,0,NULL,80,reply) && get(reply+4)==16 && get(reply+68)==1 && get64(reply+72)==value);
++    uint32_t atom=get(reply+64);assert(atom>=0xc000);
++    assert(!call(&s,&atoms,166,atom,0,NULL,64,reply) && atoms.live==baseline+1);
++    assert(!call(&s,&atoms,169,0,0,NULL,80,reply) && !get(reply+68) && !get64(reply+72));
++    assert(!call(&s,&atoms,167,atom,0,NULL,64,reply) && !s.live && atoms.live==baseline);
++    assert(!call(&s,&atoms,166,42,value,NULL,64,reply));
++    assert(!call(&s,&atoms,168,0,0,"#42",64,reply) && get64(reply+8)==value);
++    assert(!call(&s,&atoms,167,42,0,NULL,64,reply) && get64(reply+8)==value);
++    assert(!call(&s,&atoms,167,42,0,NULL,64,reply) && !get64(reply+8));
++    puts("PASS properties: actual global atoms, case folding, window isolation, opaque64 values, zero values, enumeration truncation, type replacement and removal");
++    for(unsigned i=1;i<=1024;++i)assert(!call(&s,&atoms,166,i,i,NULL,64,reply));
++    assert(call(&s,&atoms,166,2048,9,NULL,64,reply)==0xc0000017u && s.live==1024);
++    assert(!call(&s,&atoms,167,100,0,NULL,64,reply));
++    assert(!call(&s,&atoms,166,0,value,"Reused",64,reply) && s.allocated==1024);
++    assert(call(&s,&atoms,166,0,value,"OverflowRollback",64,reply)==0xc0000017u && atoms.live==baseline+1);
++    wine_aros_properties_destroy(&s,&atoms);wine_aros_properties_destroy(&other,&atoms);
++    assert(!s.head && !s.live && atoms.live==baseline && atoms.user_live==user);wine_aros_atoms_destroy(&atoms);
++    puts("PASS properties: bounded storage, atom rollback on failure, reuse and complete owner atom teardown");
++}
+-- 
+2.54.0 (Apple Git-157)
+
