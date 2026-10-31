@@ -1,0 +1,366 @@
+From 0e48fcaec74570d25f418d89d849a19367fd0eac Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 21:23:54 +0100
+Subject: [PATCH] ntdll: own window station handles, namespace checks and
+ process binding
+
+---
+ dlls/ntdll/aros/namespace.c                   |   9 ++
+ dlls/ntdll/aros/namespace.h                   |   1 +
+ dlls/ntdll/aros/object.c                      |  14 +-
+ dlls/ntdll/aros/object.h                      |   2 +
+ dlls/ntdll/aros/server_winstation.c           | 132 ++++++++++++++++++
+ dlls/ntdll/aros/server_winstation.h           |  19 +++
+ .../aros/tests/server-winstation-layout.c     |  14 ++
+ dlls/ntdll/aros/tests/server_winstation.c     |  60 ++++++++
+ 8 files changed, 249 insertions(+), 2 deletions(-)
+ create mode 100644 dlls/ntdll/aros/server_winstation.c
+ create mode 100644 dlls/ntdll/aros/server_winstation.h
+ create mode 100644 dlls/ntdll/aros/tests/server-winstation-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/server_winstation.c
+
+diff --git a/dlls/ntdll/aros/namespace.c b/dlls/ntdll/aros/namespace.c
+index d365d1a..e1f5927 100644
+--- a/dlls/ntdll/aros/namespace.c
++++ b/dlls/ntdll/aros/namespace.c
+@@ -90,3 +90,12 @@ void wine_aros_namespace_dispatch(struct wine_aros_namespace *ns,const struct wi
+     put(reply+8,id);status=0;
+ done:free(path);put(reply,status);
+ }
++
++uint32_t wine_aros_namespace_check_directory(struct wine_aros_namespace *ns,uint64_t handle,const char *path,uint32_t access)
++{
++    struct directory *d=wine_aros_handle_get(ns->handles,handle,WINE_AROS_OBJECT_DIRECTORY);
++    if(!d)return 0xc0000008u;
++    if(!equal(d->node->path,path,1))return 0xc000003bu;
++    if(access&~d->access)return 0xc0000022u;
++    return 0;
++}
+diff --git a/dlls/ntdll/aros/namespace.h b/dlls/ntdll/aros/namespace.h
+index 5804c74..68fec03 100644
+--- a/dlls/ntdll/aros/namespace.h
++++ b/dlls/ntdll/aros/namespace.h
+@@ -14,6 +14,7 @@ struct wine_aros_namespace { struct wine_aros_handles *handles; struct wine_aros
+ int wine_aros_namespace_init(struct wine_aros_namespace *,struct wine_aros_handles *);
+ int wine_aros_namespace_directory(struct wine_aros_namespace *,const char *,uint32_t access);
+ int wine_aros_namespace_section(struct wine_aros_namespace *,const char *,struct wine_aros_section *,uint32_t access);
++uint32_t wine_aros_namespace_check_directory(struct wine_aros_namespace *,uint64_t,const char *,uint32_t);
+ void wine_aros_namespace_dispatch(struct wine_aros_namespace *,const struct wine_aros_name *,unsigned char reply[256]);
+ void wine_aros_namespace_destroy(struct wine_aros_namespace *);
+ #endif
+diff --git a/dlls/ntdll/aros/object.c b/dlls/ntdll/aros/object.c
+index bee43c7..6d5fda6 100644
+--- a/dlls/ntdll/aros/object.c
++++ b/dlls/ntdll/aros/object.c
+@@ -5,7 +5,7 @@
+ struct wine_aros_object
+ {
+     struct wine_aros_object *next;
+-    uint64_t handle;unsigned type;void *data;void (*destroy)(void *);
++    uint64_t handle;unsigned type,pins;void *data;void (*destroy)(void *);
+ };
+ uint64_t wine_aros_handle_add(struct wine_aros_handles *table,unsigned type,void *data,void (*destroy)(void *))
+ {
+@@ -13,7 +13,7 @@ uint64_t wine_aros_handle_add(struct wine_aros_handles *table,unsigned type,void
+     if(!table || !type || !data || !destroy || table->next>UINT64_MAX-4) return 0;
+     if(!(o=malloc(sizeof(*o))))return 0;
+     if(!table->next)table->next=4;
+-    o->handle=table->next;table->next+=4;o->type=type;o->data=data;o->destroy=destroy;
++    o->pins=0;o->handle=table->next;table->next+=4;o->type=type;o->data=data;o->destroy=destroy;
+     o->next=table->objects;table->objects=o;return o->handle;
+ }
+ void *wine_aros_handle_get(struct wine_aros_handles *table,uint64_t id,unsigned type)
+@@ -22,11 +22,21 @@ void *wine_aros_handle_get(struct wine_aros_handles *table,uint64_t id,unsigned
+         if(o->handle==id)return o->type==type?o->data:NULL;
+     return NULL;
+ }
++int wine_aros_handle_pin(struct wine_aros_handles *table,uint64_t id,int acquire)
++{
++    for(struct wine_aros_object *o=table->objects;o;o=o->next)if(o->handle==id) {
++        if(acquire) {if(o->pins==UINT32_MAX)return 0;++o->pins;}
++        else {if(!o->pins)return 0;--o->pins;}
++        return 1;
++    }
++    return 0;
++}
+ uint32_t wine_aros_handle_close(struct wine_aros_handles *table,uint64_t id)
+ {
+     struct wine_aros_object **p=&table->objects,*o;
+     while(*p && (*p)->handle!=id)p=&(*p)->next;
+     if(!(o=*p))return 0xc0000008u;
++    if(o->pins)return 0xc0000235u; /* STATUS_HANDLE_NOT_CLOSABLE */
+     *p=o->next;o->destroy(o->data);free(o);return 0;
+ }
+ void wine_aros_handles_close_type(struct wine_aros_handles *table,unsigned type)
+diff --git a/dlls/ntdll/aros/object.h b/dlls/ntdll/aros/object.h
+index 2759203..59fb1ba 100644
+--- a/dlls/ntdll/aros/object.h
++++ b/dlls/ntdll/aros/object.h
+@@ -11,6 +11,7 @@
+ #define WINE_AROS_EVENT 6
+ #define WINE_AROS_THREAD 7
+ #define WINE_AROS_OUTPUT 8
++#define WINE_AROS_WINDOW_STATION 9
+ struct wine_aros_object;
+ struct wine_aros_handles { struct wine_aros_object *objects; uint64_t next; };
+ /* Zero-initialized, process-owned table; controller serializes access. Insert
+@@ -18,6 +19,7 @@ struct wine_aros_handles { struct wine_aros_object *objects; uint64_t next; };
+  * Destructor cannot reenter this table. Numeric IDs never expose host pointers. */
+ uint64_t wine_aros_handle_add(struct wine_aros_handles *,unsigned type,void *,void (*destroy)(void *));
+ void *wine_aros_handle_get(struct wine_aros_handles *,uint64_t,unsigned type);
++int wine_aros_handle_pin(struct wine_aros_handles *,uint64_t,int acquire);
+ uint32_t wine_aros_handle_close(struct wine_aros_handles *,uint64_t);
+ void wine_aros_handles_close_type(struct wine_aros_handles *,unsigned type);
+ void wine_aros_handles_destroy(struct wine_aros_handles *);
+diff --git a/dlls/ntdll/aros/server_winstation.c b/dlls/ntdll/aros/server_winstation.c
+new file mode 100644
+index 0000000..e133d5f
+--- /dev/null
++++ b/dlls/ntdll/aros/server_winstation.c
+@@ -0,0 +1,132 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "server_winstation.h"
++#include <stdlib.h>
++#include <string.h>
++#define INVALID 0xc000000du
++#define INVALID_HANDLE 0xc0000008u
++#define NOT_SUPPORTED 0xc00000bbu
++#define NO_MEMORY 0xc0000017u
++#define DENIED 0xc0000022u
++#define MAX_ACCESS 0xf037fu
++struct wine_aros_winstation {
++    struct wine_aros_winstation *next;
++    struct wine_aros_winstations *owner;
++    unsigned refs,length;uint32_t flags;
++    unsigned char name[518];
++};
++struct station_handle {struct wine_aros_winstation *station;uint32_t access;};
++static uint32_t get(const unsigned char *p)
++{uint32_t n=0;for(unsigned i=0;i<4;++i)n|=(uint32_t)p[i]<<(8*i);return n;}
++static void put(unsigned char *p,uint32_t n)
++{for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(n>>(8*i));}
++static unsigned unit(const unsigned char *p) {return p[0]|(unsigned)p[1]<<8;}
++static void drop_station(struct wine_aros_winstation *station)
++{
++    if(--station->refs)return;
++    struct wine_aros_winstations *s=station->owner;struct wine_aros_winstation **p=&s->head;
++    while(*p!=station)p=&(*p)->next;
++    *p=station->next;--s->live;free(station);
++}
++static void close_station(void *opaque)
++{struct station_handle *h=opaque;drop_station(h->station);free(h);}
++int wine_aros_winstations_init(struct wine_aros_winstations *s,struct wine_aros_namespace *ns,const struct wine_aros_atoms *atoms)
++{
++    if(!s || s->namespace || s->head || s->current || !ns || !ns->handles || !atoms || !atoms->lower)return 0;
++    s->namespace=ns;s->lower=atoms->lower;return 1;
++}
++int wine_aros_winstations_destroy(struct wine_aros_winstations *s)
++{
++    if(!s || !s->namespace)return 0;
++    if(s->current && !wine_aros_handle_pin(s->namespace->handles,s->current,0))return 0;
++    s->current=0;wine_aros_handles_close_type(s->namespace->handles,WINE_AROS_WINDOW_STATION);
++    if(s->head || s->live)return 0;
++    memset(s,0,sizeof(*s));return 1;
++}
++static int equal(struct wine_aros_winstations *s,const struct wine_aros_winstation *station,const unsigned char *name,unsigned length,int fold)
++{
++    if(length!=station->length)return 0;
++    for(unsigned i=0;i<length;i+=2) {
++        unsigned a=unit(station->name+i),b=unit(name+i);
++        if((fold?s->lower[a]:a)!=(fold?s->lower[b]:b))return 0;
++    }
++    return 1;
++}
++static uint32_t station_open(struct wine_aros_winstations *s,const unsigned char *req,size_t size,int create,unsigned char *reply)
++{
++    uint32_t access=get(req+(create?16:12)),attributes=get(req+(create?20:16)),root=get(req+(create?24:20));
++    const unsigned char *name=req+64;unsigned length=(unsigned)(size-64);uint32_t status;
++    if(attributes&~0xc2u || (create && get(req+12)))return NOT_SUPPORTED;
++    if(!length || (length&1) || length>518)return INVALID;
++    if(root) {
++        status=wine_aros_namespace_check_directory(s->namespace,root,WINE_AROS_WINSTATIONS_DIRECTORY,create?6:2);
++        if(status)return status;
++    } else {
++        static const char prefix[]=WINE_AROS_WINSTATIONS_DIRECTORY "\\";
++        unsigned n=sizeof(prefix)-1;
++        if(length<=n*2)return 0xc000003bu;
++        for(unsigned i=0;i<n;++i)if(s->lower[unit(name+2*i)]!=s->lower[(unsigned char)prefix[i]])return 0xc000003bu;
++        name+=n*2;length-=n*2;
++    }
++    for(unsigned i=0;i<length;i+=2)if(!unit(name+i) || unit(name+i)=='\\' || unit(name+i)=='/')return 0xc000003bu;
++    struct wine_aros_winstation *station=s->head;
++    while(station && !equal(s,station,name,length,!!(attributes&0x40)))station=station->next;
++    int created=0;
++    if(station && create && !(attributes&0x80))return 0xc0000035u;
++    if(!station) {
++        if(!create)return 0xc0000034u;
++        if(s->live>=64 || !(station=calloc(1,sizeof(*station))))return NO_MEMORY;
++        station->owner=s;station->length=length;memcpy(station->name,name,length);
++        station->refs=1;station->next=s->head;s->head=station;++s->live;created=1;
++    }
++    if(access&0x02000000u)access=(access&~0x02000000u)|MAX_ACCESS;
++    if(access&~MAX_ACCESS)status=DENIED;
++    else if(s->namespace->handles->next>UINT32_MAX-4 || station->refs==UINT32_MAX)status=NO_MEMORY;
++    else {
++        struct station_handle *h=malloc(sizeof(*h));
++        if(!h)status=NO_MEMORY;
++        else {
++            h->station=station;h->access=access;++station->refs;
++            uint64_t id=wine_aros_handle_add(s->namespace->handles,WINE_AROS_WINDOW_STATION,h,close_station);
++            if(!id) {--station->refs;free(h);status=NO_MEMORY;}
++            else {put(reply+8,(uint32_t)id);status=0;}
++        }
++    }
++    if(created)drop_station(station);
++    return status;
++}
++uint32_t wine_aros_winstations_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,unsigned char *reply,size_t capacity,size_t *written)
++{
++    struct wine_aros_winstations *s=opaque;
++    if(!s || !s->namespace || !channel || !req || !reply || !written || size<64 || capacity<64 ||
++       size-64>518 || get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
++    uint32_t op=get(req),status=0;size_t extra=0;
++    if(op!=170 && op!=171 && op!=172 && op!=174 && op!=175 && op!=184)return NOT_SUPPORTED;
++    memset(reply,0,64);
++    if(op==170 || op==171)status=station_open(s,req,size,op==170,reply);
++    else if(size!=64)status=INVALID;
++    else if(op==174)put(reply+8,s->current);
++    else {
++        uint32_t id=get(req+12);struct station_handle *h=wine_aros_handle_get(s->namespace->handles,id,WINE_AROS_WINDOW_STATION);
++        if(!h)status=INVALID_HANDLE;
++        else if(op==172) {if(wine_aros_handle_close(s->namespace->handles,id))status=DENIED;}
++        else if(op==175) {
++            if(s->current!=id) {
++                if(!wine_aros_handle_pin(s->namespace->handles,id,1))status=NO_MEMORY;
++                else if(s->current && !wine_aros_handle_pin(s->namespace->handles,s->current,0)) {
++                    wine_aros_handle_pin(s->namespace->handles,id,0);status=INVALID_HANDLE;
++                } else s->current=id;
++            }
++        } else {
++            uint32_t flags=get(req+16);
++            if(flags&~3u)status=NOT_SUPPORTED;
++            else {
++                put(reply+12,h->station->flags);
++                if(flags&1)h->station->flags=get(req+20);
++                extra=h->station->length;if(extra>capacity-64)extra=capacity-64;
++                if(extra)memcpy(reply+64,h->station->name,extra);
++            }
++        }
++    }
++    put(reply,status);put(reply+4,(uint32_t)extra);*written=64+extra;return 0;
++}
+diff --git a/dlls/ntdll/aros/server_winstation.h b/dlls/ntdll/aros/server_winstation.h
+new file mode 100644
+index 0000000..369f02d
+--- /dev/null
++++ b/dlls/ntdll/aros/server_winstation.h
+@@ -0,0 +1,19 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SERVER_WINSTATION_H
++#define WINE_AROS_SERVER_WINSTATION_H
++#include "namespace.h"
++#include "server_atoms.h"
++#define WINE_AROS_WINSTATIONS_DIRECTORY "\\Sessions\\0\\Windows\\WindowStations"
++struct wine_aros_winstation;
++struct wine_aros_winstations {
++    struct wine_aros_namespace *namespace;
++    const uint16_t *lower;
++    struct wine_aros_winstation *head;
++    uint32_t current;unsigned live;
++};
++int wine_aros_winstations_init(struct wine_aros_winstations *,struct wine_aros_namespace *,const struct wine_aros_atoms *);
++/* All clients stopped; drops the process binding, then releases typed handles. */
++int wine_aros_winstations_destroy(struct wine_aros_winstations *);
++uint32_t wine_aros_winstations_execute(void *,uint64_t,const unsigned char *,size_t,unsigned char *,size_t,size_t *);
++#endif
+diff --git a/dlls/ntdll/aros/tests/server-winstation-layout.c b/dlls/ntdll/aros/tests/server-winstation-layout.c
+new file mode 100644
+index 0000000..faed089
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server-winstation-layout.c
+@@ -0,0 +1,14 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#include <stddef.h>
++#include <wine/server.h>
++#include <winuser.h>
++_Static_assert(REQ_create_winstation==170 && REQ_open_winstation==171 && REQ_close_winstation==172,"station opcodes");
++_Static_assert(REQ_get_process_winstation==174 && REQ_set_process_winstation==175 && REQ_set_user_object_info==184,"station bindings");
++_Static_assert(offsetof(struct create_winstation_request,flags)==12 && offsetof(struct create_winstation_request,access)==16 && offsetof(struct create_winstation_request,attributes)==20 && offsetof(struct create_winstation_request,rootdir)==24,"create fields");
++_Static_assert(offsetof(struct open_winstation_request,access)==12 && offsetof(struct open_winstation_request,attributes)==16 && offsetof(struct open_winstation_request,rootdir)==20,"open fields");
++_Static_assert(offsetof(struct get_process_winstation_reply,handle)==8 && offsetof(struct set_process_winstation_request,handle)==12,"process binding");
++_Static_assert(offsetof(struct set_user_object_info_request,handle)==12 && offsetof(struct set_user_object_info_request,flags)==16 && offsetof(struct set_user_object_info_request,obj_flags)==20,"info request");
++_Static_assert(offsetof(struct set_user_object_info_reply,is_desktop)==8 && offsetof(struct set_user_object_info_reply,old_obj_flags)==12,"info reply");
++_Static_assert(WINSTA_ALL_ACCESS==0x37f && WSF_VISIBLE==1,"station rights");
+diff --git a/dlls/ntdll/aros/tests/server_winstation.c b/dlls/ntdll/aros/tests/server_winstation.c
+new file mode 100644
+index 0000000..340aa40
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server_winstation.c
+@@ -0,0 +1,60 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../server_winstation.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++static void put(unsigned char *p,uint32_t n){for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(n>>(8*i));}
++static uint32_t get(const unsigned char *p){uint32_t n=0;for(unsigned i=0;i<4;++i)n|=(uint32_t)p[i]<<(8*i);return n;}
++static uint32_t call(struct wine_aros_winstations *s,unsigned op,uint32_t root,uint32_t id,unsigned attributes,const char *name,unsigned char reply[640])
++{
++    unsigned char req[640]={0};size_t bytes=name?strlen(name)*2:0,written=0;
++    put(req,op);put(req+4,(uint32_t)bytes);put(req+8,576);
++    if(op==170){put(req+16,0xf037f);put(req+20,attributes);put(req+24,root);}
++    else if(op==171){put(req+12,0x2000000);put(req+16,attributes);put(req+20,root);}
++    else {put(req+12,id);if(op==184){put(req+16,attributes);put(req+20,1);}}
++    for(size_t i=0;i<bytes/2;++i)req[64+2*i]=(unsigned char)name[i];
++    assert(!wine_aros_winstations_execute(s,1,req,64+bytes,reply,640,&written));
++    assert(written==64+get(reply+4));return get(reply);
++}
++static uint64_t root_open(struct wine_aros_namespace *ns)
++{
++    const char *path=WINE_AROS_WINSTATIONS_DIRECTORY;unsigned char bytes[128],reply[256];
++    struct wine_aros_name n={0};n.header[0]=3;n.header[1]=0x58;n.header[2]=6;n.header[4]=0x1000;n.header[5]=6;
++    n.length=strlen(path)*2;n.bytes=bytes;for(size_t i=0;i<n.length/2;++i){bytes[2*i]=(unsigned char)path[i];bytes[2*i+1]=0;}
++    wine_aros_namespace_dispatch(ns,&n,reply);assert(!get(reply));return get(reply+8);
++}
++int main(void)
++{
++    struct wine_aros_handles handles={0};struct wine_aros_namespace ns={0};struct wine_aros_atoms atoms={0};struct wine_aros_winstations s={0};
++    atoms.lower=malloc(65536*2);assert(atoms.lower);for(unsigned i=0;i<65536;++i)atoms.lower[i]=(uint16_t)(i>='A' && i<='Z'?i+32:i);
++    assert(wine_aros_namespace_init(&ns,&handles));
++    const char *dirs[]={"\\Sessions","\\Sessions\\0","\\Sessions\\0\\Windows",WINE_AROS_WINSTATIONS_DIRECTORY};
++    for(unsigned i=0;i<4;++i)assert(wine_aros_namespace_directory(&ns,dirs[i],0xf000f));
++    uint32_t root=(uint32_t)root_open(&ns);unsigned char reply[640];
++    assert(wine_aros_winstations_init(&s,&ns,&atoms));
++    assert(!call(&s,174,0,0,0,NULL,reply) && !get(reply+8));
++    assert(!call(&s,170,root,0,0xc0,"WinSta0",reply));uint32_t a=get(reply+8);assert(a && s.live==1);
++    assert(!call(&s,171,root,0,0x40,"WINSTA0",reply));uint32_t b=get(reply+8);assert(b!=a && s.live==1);
++    assert(call(&s,170,root,0,0x40,"winsta0",reply)==0xc0000035u);
++    assert(!call(&s,175,0,a,0,NULL,reply));assert(!call(&s,174,0,0,0,NULL,reply) && get(reply+8)==a);
++    assert(call(&s,172,0,a,0,NULL,reply)==0xc0000022u && wine_aros_handle_close(&handles,a)==0xc0000235u);
++    assert(!call(&s,184,0,a,1,NULL,reply) && !get(reply+12));
++    assert(!call(&s,184,0,b,0,NULL,reply) && get(reply+12)==1 && get(reply+4)==14 && reply[64]=='W');
++    assert(!call(&s,172,0,b,0,NULL,reply));
++    assert(call(&s,171,root,0,0x40,"Missing",reply)==0xc0000034u);
++    assert(call(&s,171,root,0,0x40,"Bad\\Path",reply)==0xc000003bu);
++    assert(call(&s,170,root+1,0,0xc0,"InvalidRoot",reply)==0xc0000008u);
++    assert(call(&s,175,0,root,0,NULL,reply)==0xc0000008u);
++    puts("PASS station ownership: names, rights, shared flags, process binding and NT/server close protection");
++    assert(!call(&s,170,root,0,0xc0,"Other",reply));b=get(reply+8);assert(!call(&s,175,0,b,0,NULL,reply));
++    assert(!call(&s,172,0,a,0,NULL,reply));assert(s.live==1);
++    assert(call(&s,171,root,0,0x40,"WinSta0",reply)==0xc0000034u);
++    uint64_t old=handles.next;handles.next=UINT64_MAX;
++    assert(call(&s,170,root,0,0xc0,"Failed",reply)==0xc0000017u && s.live==1);handles.next=old;
++    assert(call(&s,171,root,0,0x40,"Failed",reply)==0xc0000034u);
++    assert(wine_aros_winstations_destroy(&s) && !s.live && !s.head && !s.current);
++    wine_aros_namespace_destroy(&ns);wine_aros_handles_destroy(&handles);assert(!handles.objects);free(atoms.lower);
++    puts("PASS station teardown: switch unpins old handle, last close unlinks names, failed allocation rollback and process rundown");
++}
+-- 
+2.54.0 (Apple Git-157)
+

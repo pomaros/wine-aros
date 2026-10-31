@@ -524,3 +524,13 @@ and ntdll/unix/registry.c NtQueryValueKey/NtSetValueKey. The transport uses the
 existing admitted native channel, copied buffers and process-owned profile.
 No guest pointer is dereferenced by native registry code. Private PomAROS
 change, not submitted upstream. Evidence: wincompat-aros/docs/desktop/registry-values-evidence.json.
+
+## Window-station lifecycle
+
+Patch0049 is original John Knipper LGPL-2.1-or-later native backend code.
+Semantic references are pinned Wine11.0 server/winstation.c, server/handle.c,
+win32u/winstation.c and include/wine/server_protocol.h. It shares the existing
+native handle/namespace infrastructure and pinned NLS map; no OS kernel or
+Windows desktop implementation is imported. Private PomAROS change, not
+submitted upstream. [Contract and limits](AROS-WINSTATION.md); integration
+receipts in wincompat-aros/docs/desktop/winstation-evidence.json.

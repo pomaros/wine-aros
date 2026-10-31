@@ -42,6 +42,7 @@ See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [guest ARM64 callbacks](docs/AROS-CALLBACKS.md),
 [Wine server wire codec](docs/AROS-SERVER.md),
 [native shared class objects](docs/AROS-CLASSES.md),
+[window-station ownership](docs/AROS-WINSTATION.md),
 [current user identity](docs/AROS-TOKEN.md),
 [NT object namespace](docs/AROS-NAMESPACE.md),
 [process image information](docs/AROS-IMAGE-INFO.md), and [journal](NOTES.md).
