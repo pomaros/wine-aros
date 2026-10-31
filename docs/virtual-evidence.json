@@ -1,34 +1,38 @@
 {
   "result": "HOST_PASS_AROS_OBJECT_NOT_EXECUTED",
   "scope": "Test the Wine AROS reservation ledger on HOST; optionally compile for AROS.",
-  "source_commit": "edf053e7248eb685d3d87f87140b758ea9f0dc30",
-  "receipt": "../wincompat-aros/artifacts/w-con-virtual-bound/result.json",
-  "receipt_sha256": "7257c1d155cc734e6ef4160ac853f1f1134a86109fb82a129bd7bfc5226063ed",
+  "source_commit": "2cc37efb9a3559877d7e06ec9b99c31b6b53086f",
+  "receipt": "../wincompat-aros/artifacts/w-con-virtual-protocol/result.json",
+  "receipt_sha256": "77d9df92f550ea7a9e24258839c45c357e723883ebe2e60fd5f6591bd2e8e27d",
   "source_hashes": {
-    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/virtual.c": "970869c08065638bfdcb5f7d6702087f8015a5f751f24b004b7d3ae8a999d963",
-    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/virtual.h": "35eef338af0e1667a7588614d534f8617360218967156a010f7f7c41127f7482",
-    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/tests/virtual.c": "c86106d6a3855e39aa9416831ea998d05494a29ad5384fcc7ec5f79d6af4d0b2"
+    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/virtual.c": "fd678f080f400826f048336b71ef7402d3cab29a4465eef5ffc7b7748f75a6bb",
+    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/virtual.h": "d1cea228341700b3e3b8480e1300ba4eaf6b8de5eb8c40aa8bf2eee37ea39f0b",
+    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/tests/virtual.c": "757734718ac4feca658e643c696e034de2ba25077ef8a6483c28305e81c3e738"
   },
-  "test_sha256": "09055cbe0d7e82238c498cbd13c29e1066620deaa40b43fea6b4a6c71cc1135f",
-  "aros_object_sha256": "2660b4dc2b8c596dbd625f520ae98f6f0e1f455ff8a29a6b7b7de44a690c8c45",
+  "test_sha256": "a37989ed700de4d212dd56116eb309acc5f897a61a99abd363169d079cfefdc2",
+  "aros_object_sha256": "70a56319848a43909c225eab85f73076b08aa74eff79126fd57653f9eba6ec23",
   "sdk_source_revision": "ab1924adc2e57eb8e22c30fae43a89277da9c37e",
   "replay": {
     "result": "PATCH_REPLAY_PASS_NOT_RUNTIME",
     "base": "db11d0fe6a169c457e23d007e20404643d067aa8",
-    "source_commit": "edf053e7248eb685d3d87f87140b758ea9f0dc30",
-    "replay_commit": "72b3ce028fa7f6d4271b8effbe97aca8786717fe",
-    "tree": "1200ceb0127f3613264c6712828c811e26ace5a9",
+    "source_commit": "2cc37efb9a3559877d7e06ec9b99c31b6b53086f",
+    "replay_commit": "887dc9ddc2a91126b72420ccd92a263ffc806665",
+    "tree": "1403828e7f08695b4c4ff9e2e4fb6cbce9b6d01d",
     "patches": [
       "/Users/jkn/Source/aros-project/wine-aros/patches/0001-ntdll-Add-isolated-ARM64-AROS-syscall-transport.patch",
-      "/Users/jkn/Source/aros-project/wine-aros/patches/0002-ntdll-track-aros-virtual-memory.patch"
+      "/Users/jkn/Source/aros-project/wine-aros/patches/0002-ntdll-track-aros-virtual-memory.patch",
+      "/Users/jkn/Source/aros-project/wine-aros/patches/0003-ntdll-marshal-aros-virtual-memory.patch"
     ]
   },
-  "replay_receipt_sha256": "e3aea388f71b1ce74a84df119cfdd1a12dc37466693053d79d5f93b51c40e360",
-  "patch_sha256": "9fc50a44d2ae2204535a963c0e0b2553067dcb1b96b6f1c76c00dfaaf83d96d6",
+  "replay_receipt_sha256": "09f3752c0ee14bd4de9ec635552ec95d46ef72b8be146887be703a09840f6046",
+  "patch_sha256": "ee57a04fafb7a0f2062ae1008b3c89836419221049ff7e23d7a09b8452d858f3",
+  "runtime_evidence": "../wincompat-aros/docs/console/virtual-runtime-evidence.json",
+  "runtime_evidence_sha256": "b3a75278dfd3e55a949b9127a8db0767ca02b07a01f0d6801bfd5a291591f202",
   "limits": [
-    "Native controller callbacks mocked on HOST",
-    "AROS object compiled, not executed",
-    "Dispatcher pointer marshalling and native controller callback binding are pending",
-    "No Wine heap or process initialization executed"
+    "Four real NtAllocateVirtualMemory/NtFreeVirtualMemory calls plus sixteen NtYieldExecution calls; not Wine process startup",
+    "Successful base/size parameter round-trip uses guest stack storage; arbitrary invalid pointers have no NT exception conversion yet",
+    "Only current-process ZeroBits=0 and documented private memory policies supported",
+    "No Wine heap, file operation, Windows thread, console EXE or loader_init executed",
+    "API28 coherent runtime; low-address API29 candidate is separately building"
   ]
 }

@@ -44,3 +44,12 @@ copied into the generic AROS core or MIT runtime. Native memory operations stay
 in the core; the ledger owns Wine-specific allocation state and failure policy.
 [Contract and limits](AROS-VIRTUAL.md), [HOST/replay evidence](virtual-evidence.json).
 Private downstream preparation, not submitted upstream and not guest-qualified.
+
+
+Patch0003 extends the original LGPL dispatcher and VM backend with copied
+base/size parameters for the pinned NtAllocateVirtualMemory/NtFreeVirtualMemory
+ABI. Host decode tests include wrong-process, ZeroBits, protocol and alias
+refusals. The three-patch replay matches its source tree; coherent AROS/QEMU
+executes the real DLL thunks with native mappings. Arbitrary invalid guest
+pointer exception conversion and full process startup are outside this result.
+See [evidence](virtual-evidence.json); no upstream submission.

@@ -17,7 +17,7 @@ The Wine ARM64 thunk supplies the syscall number in x8, the caller's return
 address in x9 and the thunk continuation in x30. The dispatcher restores the
 caller address into x30 and returns to the thunk continuation. It preserves
 x18, nonvolatile integer registers, SP and NZCV; it does not touch SIMD/FP state.
-It needs 64 bytes of guest stack, aligned to sixteen bytes. The private
+It needs 80 bytes of guest stack, aligned to sixteen bytes. The private
 TEB syscall-frame pointer at offset0x378 identifies a per-thread mailbox in
 a committed dynamic region. Fixed thread stacks are not admitted service
 buffers. Each active thread needs its own mailbox; a shared mailbox would race. A rejected
@@ -30,16 +30,19 @@ The 256-byte request contains little-endian 64-bit words:
 |---|---|
 | 0 | Service opcode 3 |
 | 8 | Wine syscall number |
-| 16 | Protocol version 1 |
+| 16 | Protocol version 1 (scalar) or 2 (VM parameters) |
 | 24 | Original guest stack address |
 | 32–95 | Arguments x0 through x7 |
-| 96–255 | Zero |
+| 96–111 | Protocol2: dereferenced base and size; protocol1: zero |
+| 112–255 | Zero |
 
 Reply word zero is NTSTATUS. Addresses in a request are untrusted numeric guest
-addresses. The controller must not dereference them. Stack arguments and buffer
-copying need a validated transport extension before those NT calls can execute.
-The diagnostic controller implements only NtYieldExecution, using AROS's
-scheduler, and rejects an unknown service number. This does not implement the
+addresses. The controller must not dereference them. General stack arguments and buffer copying require additional protocols.
+Protocol2 supports NtAllocateVirtualMemory and NtFreeVirtualMemory base/size
+parameter copies in the guest root; see [the VM backend](AROS-VIRTUAL.md).
+The diagnostic controller implements NtYieldExecution using AROS's scheduler;
+the optional VM backend binds private allocation/free to the domain controller.
+An unknown service number is rejected. This does not implement the
 file/thread/virtual-memory services required for Wine process initialization.
 
 The integration diagnostic and runtime receipts belong to private wincompat-aros.

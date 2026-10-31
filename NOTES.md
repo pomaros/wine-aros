@@ -43,3 +43,16 @@ full two-patch replay equals source tree1200ceb0127f3613264c6712828c811e26ace5a9
 Replay worktree cleaned. [Evidence](docs/virtual-evidence.json). Pointer marshaling,
 controller binding and actual NT/heap execution remain pending; no application
 qualification claim.
+
+
+## Real Wine NT memory calls qualified
+
+Protocol2 marshals guest base/size parameters to the native VM ledger and copies
+successful outputs back in the guest root. Coherent AROS/QEMU passes four actual
+DLL calls (allocate/decommit/recommit/release), checked zeroing on both pages,
+16 NT yields, unknown-service refusal, rc0 and zero retained resources. The
+runtime uses the qualified API28 cohort, independent of the API29 build.
+HOST packet admission/ledger fixtures and AROS object compilation pass; the
+three-patch series replays to the same tree, and replay worktree is cleaned.
+Full heap/process initialization, invalid-pointer exception conversion and
+file/two-Windows-thread console acceptance remain open.

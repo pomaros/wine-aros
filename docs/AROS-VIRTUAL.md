@@ -15,9 +15,10 @@ contents. Decommitted pages receive zero-filled backing on recommit, supplied
 by the native callback contract. First-fit allocation reuses released holes.
 
 Input/output pointers address native staging values, never Windows memory.
-The NT dispatcher must copy arguments before calling this helper and copy
-successful outputs back afterward. Current-process and ZeroBits=0 admission
-belongs to that adapter. The helper is not wired to that path yet.
+The NT dispatcher copies base/size values before calling this helper and copies
+successful outputs back afterward. Protocol2 admission checks current-process,
+ZeroBits=0, nonzero/distinct parameter addresses and supported operation flags.
+The native controller binds callbacks to the owned AROS domain API.
 
 The supported subset is private reserve/commit, page-range decommit and complete
 allocation release with size0. Read/write, read-only and no-access are supported;
@@ -44,5 +45,15 @@ The HOST fixture models callbacks with real byte storage and checks zeroing,
 reservation independence, collisions, rounding, overflow, unsupported-policy
 refusals, exhaustion, rollback and retained ownership after release failure.
 ASan/UBSan run on the host; the optional AROS object compile does not execute
-inside AROS. [Evidence](virtual-evidence.json) records this distinction. Guest
-NT calls, heap creation and complete Wine process initialization remain pending.
+inside AROS. [Evidence](virtual-evidence.json) records this distinction. The linked runtime evidence separately qualifies four actual guest NT memory
+calls, stack parameter copies and zero/recommit under coherent AROS/QEMU. Heap
+creation and complete Wine process initialization remain pending.
+
+
+Protocol2 uses the scalar packet fields plus input base/size at byte96/104.
+Success replies contain status/base/size at0/8/16. Pointer dereferences occur in
+the guest address space; the native decoder sees only copied values. Guest null
+or aliased parameter storage is rejected locally. Unmapped or read-only pointer
+storage still faults the restricted context; NTSTATUS exception conversion is
+not implemented and must not be claimed. General stack arguments, I/O buffers,
+remote process operations and recursive dispatch require additional protocols.

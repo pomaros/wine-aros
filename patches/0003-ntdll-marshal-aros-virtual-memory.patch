@@ -1,0 +1,178 @@
+From 2cc37efb9a3559877d7e06ec9b99c31b6b53086f Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 09:45:09 +0100
+Subject: [PATCH] ntdll: Marshal ARM64 NT virtual-memory arguments through AROS
+ service packets
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 46 +++++++++++++++++++++++++++++---
+ dlls/ntdll/aros/tests/virtual.c  | 19 +++++++++++++
+ dlls/ntdll/aros/virtual.c        | 25 +++++++++++++++++
+ dlls/ntdll/aros/virtual.h        |  2 ++
+ 4 files changed, 88 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index c021e98..f830986 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -31,7 +31,12 @@
+  *
+  * Copied 256-byte request, all fields little-endian uint64:
+  *   0: opcode 3; 8: syscall number; 16: protocol version 1;
+- *  24: original guest SP; 32..95: x0..x7; 96..255: zero.
++ *  24: original guest SP; 32..95: x0..x7; 96..255: zero for protocol 1.
++ * Protocol 2 marshals NtAllocateVirtualMemory / NtFreeVirtualMemory:
++ * 96: dereferenced BaseAddress; 104: dereferenced RegionSize. Successful reply
++ * words 1/2 contain the new base/size. Loads/stores occur in the guest root.
++ * Null/aliased argument storage is refused. Unmapped/read-only pointers still
++ * fault the restricted context; conversion to NTSTATUS needs exception support.
+  * Reply word 0 is NTSTATUS. Guest pointer arguments are numeric addresses,
+  * NEVER native pointers. Stack arguments and pointed-to buffers require a
+  * separate validated copy protocol before any such service is implemented.
+@@ -40,11 +45,12 @@
+ .balign 16
+ .global __wine_aros_dispatcher
+ __wine_aros_dispatcher:
+-    sub sp, sp, #64
++    sub sp, sp, #80
+     stp x9, x30, [sp]
+     stp x19, x20, [sp, #16]
+     mrs x10, NZCV
+     stp x18, x10, [sp, #32]
++    str x8, [sp, #64]
+     ldr x20, [x18, #0x378] /* Wine TEB private syscall frame / mailbox */
+     cbz x20, 3f
+     mov x10, #0
+@@ -61,8 +67,25 @@ __wine_aros_dispatcher:
+     mov x10, #3
+     stp x10, x8, [x20]
+     mov x10, #1
+-    add x11, sp, #64
++    add x11, sp, #80
+     stp x10, x11, [x20, #16]
++    cmp x8, #0x18 /* NtAllocateVirtualMemory: base=x1, size=x3 */
++    b.eq 5f
++    cmp x8, #0x1e /* NtFreeVirtualMemory: base=x1, size=x2 */
++    b.ne 6f
++    mov x3, x2
++5:
++    cbz x1, 7f
++    cbz x3, 7f
++    cmp x1, x3
++    b.eq 7f
++    stp x1, x3, [sp, #48]
++    ldr x10, [x1]
++    ldr x11, [x3]
++    stp x10, x11, [x20, #96]
++    mov x10, #2
++    str x10, [x20, #16]
++6:
+     mov x0, x20
+     mov x1, x20
+     mov x2, #256
+@@ -75,6 +98,21 @@ __wine_aros_dispatcher:
+     svc #0xa543
+     cbz x0, 2b
+     ldr w0, [x20]
++    tbnz w0, #31, 4f
++    ldr x8, [sp, #64]
++    cmp x8, #0x18
++    b.eq 8f
++    cmp x8, #0x1e
++    b.ne 4f
++8:
++    ldp x10, x11, [x20, #8]
++    ldp x12, x13, [sp, #48]
++    str x10, [x12]
++    str x11, [x13]
++    b 4f
++7:
++    mov w0, #0xc0000000
++    movk w0, #5 /* STATUS_ACCESS_VIOLATION: absent/aliased argument storage */
+     b 4f
+ 3:
+     mov w0, #0xc0000001 /* STATUS_UNSUCCESSFUL: transport rejected */
+@@ -83,5 +121,5 @@ __wine_aros_dispatcher:
+     ldp x19, x20, [sp, #16]
+     ldp x18, x10, [sp, #32]
+     msr NZCV, x10
+-    add sp, sp, #64
++    add sp, sp, #80
+     ret x16
+diff --git a/dlls/ntdll/aros/tests/virtual.c b/dlls/ntdll/aros/tests/virtual.c
+index 477f160..7e991c2 100644
+--- a/dlls/ntdll/aros/tests/virtual.c
++++ b/dlls/ntdll/aros/tests/virtual.c
+@@ -106,6 +106,25 @@ int main(void)
+     other=0;bytes=PAGE;assert(wine_aros_vm_allocate(&vm,&other,&bytes,0x2000,4)==0xc0000017 && !other && bytes==PAGE);
+     bytes=0;assert(!wine_aros_vm_free(&vm,&base,&bytes,0x4000) && bytes==COUNT*PAGE);
+     assert(wine_aros_vm_destroy(&vm) && !m.live);
++    init(&vm,&m);
++    uint64_t packet[32]={3,0x18,2,0,UINT64_MAX,0x123,0,0x456,0x3000,4,0,0,0,5000};
++    wine_aros_vm_dispatch(&vm,(unsigned char *)packet);
++    assert(packet[0]==0 && packet[1]==START && packet[2]==8192 && m.live==1);
++    memset(packet,0,sizeof(packet));packet[0]=3;packet[1]=0x1e;packet[2]=2;
++    packet[4]=UINT64_MAX;packet[5]=0x123;packet[6]=0x456;packet[7]=0x8000;packet[12]=START;
++    wine_aros_vm_dispatch(&vm,(unsigned char *)packet);
++    assert(packet[0]==0 && packet[1]==START && packet[2]==8192 && !m.live);
++    for(unsigned test=0;test<4;++test) {
++        memset(packet,0,sizeof(packet));packet[0]=3;packet[1]=0x18;packet[2]=2;
++        packet[4]=UINT64_MAX;packet[5]=0x123;packet[7]=0x456;packet[8]=0x3000;packet[9]=4;packet[13]=4096;
++        if(test==0) packet[4]=42; /* foreign process */
++        if(test==1) packet[6]=1; /* unsupported ZeroBits */
++        if(test==2) packet[2]=1; /* scalar protocol must not admit pointer values */
++        if(test==3) packet[7]=packet[5]; /* aliased output storage */
++        wine_aros_vm_dispatch(&vm,(unsigned char *)packet);
++        assert((packet[0]&0x80000000) && !packet[1] && !packet[2] && !m.live);
++    }
++    assert(wine_aros_vm_destroy(&vm));
+     puts("PASS admission failure, pool exhaustion and live-ledger reinitialization refusal");
+     return 0;
+ }
+diff --git a/dlls/ntdll/aros/virtual.c b/dlls/ntdll/aros/virtual.c
+index 4fe5961..d884617 100644
+--- a/dlls/ntdll/aros/virtual.c
++++ b/dlls/ntdll/aros/virtual.c
+@@ -183,3 +183,28 @@ int wine_aros_vm_destroy(struct wine_aros_vm *vm)
+     while (vm->regions) if (!release_region(vm,vm->regions)) return 0;
+     return 1;
+ }
++
++void wine_aros_vm_dispatch(struct wine_aros_vm *vm,unsigned char packet[256])
++{
++    uint64_t words[32],base,size;uint32_t status=UINT32_C(0xc000001c);
++    memcpy(words,packet,sizeof(words));
++    base=words[12];size=words[13];
++    if (words[0]==3 && words[2]==2 && (words[1]==0x18 || words[1]==0x1e))
++    {
++        status=INVALID_PARAMETER;
++        if (words[4]!=UINT64_MAX) status=NOT_SUPPORTED;
++        else if (words[1]==0x18 && words[5] && words[7] && words[5]!=words[7])
++        {
++            if (words[6] || words[8]>UINT32_MAX || words[9]>UINT32_MAX) status=NOT_SUPPORTED;
++            else status=wine_aros_vm_allocate(vm,&base,&size,(uint32_t)words[8],(uint32_t)words[9]);
++        }
++        else if (words[1]==0x1e && words[5] && words[6] && words[5]!=words[6])
++        {
++            if (words[7]>UINT32_MAX) status=NOT_SUPPORTED;
++            else status=wine_aros_vm_free(vm,&base,&size,(uint32_t)words[7]);
++        }
++    }
++    memset(words,0,sizeof(words));words[0]=status;
++    if (!status) {words[1]=base;words[2]=size;}
++    memcpy(packet,words,sizeof(words));
++}
+diff --git a/dlls/ntdll/aros/virtual.h b/dlls/ntdll/aros/virtual.h
+index 76cc11d..0d21d2d 100644
+--- a/dlls/ntdll/aros/virtual.h
++++ b/dlls/ntdll/aros/virtual.h
+@@ -40,4 +40,6 @@ uint32_t wine_aros_vm_free(struct wine_aros_vm *, uint64_t *base, uint64_t *size
+ /* Retain records on failed release; caller can retry even after poison.
+  * Returns one only when every native reservation was acknowledged released. */
+ int wine_aros_vm_destroy(struct wine_aros_vm *);
++/* Decode a copied protocol-2 NT packet in place; native controller only. */
++void wine_aros_vm_dispatch(struct wine_aros_vm *, unsigned char packet[256]);
+ #endif
+-- 
+2.50.1 (Apple Git-155)
+
