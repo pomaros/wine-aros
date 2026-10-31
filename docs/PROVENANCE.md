@@ -609,3 +609,15 @@ namespace with explicit references, separate from user/class atoms. No external
 patch imported; no upstream submission. HOST/layout/AROS compilation, full patch
 replay, Windows QEMU semantics and actual GUI boundary observations have distinct
 receipts. No display GUID, driver or presentation success is fabricated.
+
+
+## Copied NT atom information
+
+Patch0057 is John Knipper's LGPL-2.1-or-later native backend and ARM64 dispatcher
+extension against the locked Wine base. Source contracts: ntdll/unix/sync.c
+NtQueryInformationAtom/integral_atom_name, server/atom.c get_atom_information,
+pinned ATOM_BASIC_INFORMATION and syscall0xbf. Immutable native snapshots and
+the copied guest continuation loop retain explicit channel/token ownership.
+No external patch imported and no upstream submission. HOST, Windows layouts,
+AROS compilation, complete series replay, Windows QEMU and exploratory GUI
+observations have distinct evidence; display/presentation is not claimed.

@@ -1,0 +1,314 @@
+From 317b63238ef22cc4475ab4f33ab99a3951c84548 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 22:56:21 +0100
+Subject: [PATCH] ntdll: bridge atom information through immutable copied query
+ snapshots
+
+---
+ dlls/ntdll/aros/atom_query.c              | 87 +++++++++++++++++++++++
+ dlls/ntdll/aros/atom_query.h              | 16 +++++
+ dlls/ntdll/aros/dispatch_arm64.S          | 41 ++++++++++-
+ dlls/ntdll/aros/server_atoms.c            |  7 ++
+ dlls/ntdll/aros/server_atoms.h            |  2 +
+ dlls/ntdll/aros/tests/atom-query-layout.c | 10 +++
+ dlls/ntdll/aros/tests/atom_query.c        | 49 +++++++++++++
+ 7 files changed, 210 insertions(+), 2 deletions(-)
+ create mode 100644 dlls/ntdll/aros/atom_query.c
+ create mode 100644 dlls/ntdll/aros/atom_query.h
+ create mode 100644 dlls/ntdll/aros/tests/atom-query-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/atom_query.c
+
+diff --git a/dlls/ntdll/aros/atom_query.c b/dlls/ntdll/aros/atom_query.c
+new file mode 100644
+index 0000000..1866f5f
+--- /dev/null
++++ b/dlls/ntdll/aros/atom_query.c
+@@ -0,0 +1,87 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "atom_query.h"
++#include <stdlib.h>
++#include <string.h>
++struct wine_aros_atom_snapshot {
++    struct wine_aros_atom_snapshot *next;uint64_t channel,token,required;
++    uint32_t status;unsigned copied,cursor;unsigned char bytes[518];
++};
++static uint64_t get(const unsigned char *p)
++{uint64_t n=0;for(unsigned i=0;i<8;++i)n|=(uint64_t)p[i]<<(8*i);return n;}
++static void put(unsigned char *p,uint64_t n)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(8*i));}
++static void put16(unsigned char *p,unsigned n){p[0]=(unsigned char)n;p[1]=(unsigned char)(n>>8);}
++static int range(uint64_t p,uint64_t n){return p && p<=UINT64_MAX-n;}
++int wine_aros_atom_queries_init(struct wine_aros_atom_queries *s,struct wine_aros_atoms *atoms)
++{if(!s || s->atoms || s->head || !atoms || !atoms->entries)return 0;s->atoms=atoms;s->next=1;return 1;}
++void wine_aros_atom_queries_cancel(struct wine_aros_atom_queries *s,uint64_t channel)
++{
++    struct wine_aros_atom_snapshot **p=&s->head,*q;
++    while((q=*p)){if(!channel || q->channel==channel){*p=q->next;free(q);--s->count;}else p=&q->next;}
++}
++void wine_aros_atom_queries_destroy(struct wine_aros_atom_queries *s)
++{wine_aros_atom_queries_cancel(s,0);memset(s,0,sizeof(*s));}
++static void build(struct wine_aros_atom_queries *s,const uint64_t w[9],struct wine_aros_atom_snapshot *q)
++{
++    unsigned atom=(unsigned)w[4]&65535,cls=(uint32_t)w[5],size=(uint32_t)w[7];
++    q->required=UINT64_MAX;q->status=0xc0000003u;
++    if(cls)return;
++    q->status=0xc000000du;if(size<8)return;
++    unsigned capacity=size-8,bytes=0,count=1,pinned=1;unsigned char name[510];
++    q->required=size;
++    if(!atom)return;
++    if(atom<0xc000) {
++        unsigned char digits[8];unsigned n=atom,d=0;
++        do{digits[d++]=(unsigned char)('0'+n%10);n/=10;}while(n);
++        name[0]='#';name[1]=0;
++        for(unsigned i=0;i<d;++i){name[2+i*2]=digits[d-1-i];name[3+i*2]=0;}
++        bytes=2*(d+1);
++        unsigned units=capacity/2;
++        if(units && units<=bytes/2)bytes=(units-1)*2;
++        q->status=capacity?0:0xc0000023u;
++        q->copied=units?8+bytes:6;
++        if(units)memcpy(q->bytes+6,name,bytes);
++    } else {
++        uint32_t refs=0;q->status=wine_aros_global_atom_info(s->atoms,atom,name,&bytes,&refs);
++        q->required=8;if(q->status)return;
++        count=refs;pinned=0;
++        if(capacity) {
++            if(bytes>capacity)bytes=capacity;
++            memcpy(q->bytes+6,name,bytes);q->copied=8+(bytes&~1u);
++            /* Pinned Wine terminates at Name[name_len/2], including odd caps. */
++            q->bytes[6+(bytes&~1u)]=0;q->bytes[7+(bytes&~1u)]=0;
++        } else {q->status=0xc0000023u;q->copied=6;}
++        q->required=8+bytes;
++    }
++    put16(q->bytes,count);put16(q->bytes+2,pinned);put16(q->bytes+4,bytes);
++    if(!range(w[6],q->copied)){q->status=0xc0000005u;q->copied=0;q->required=UINT64_MAX;}
++}
++void wine_aros_atom_query_dispatch(struct wine_aros_atom_queries *s,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t w[9];for(unsigned i=0;i<9;++i)w[i]=get(packet+8*i);
++    memset(packet,0,256);put(packet,0xc000000du);put(packet+8,UINT64_MAX);
++    if(!s || !s->atoms || !channel || w[0]!=3 || w[1]!=0xbf || (w[2]!=23 && w[2]!=24))return;
++    struct wine_aros_atom_snapshot *q=s->head;
++    while(q && q->channel!=channel)q=q->next;
++    if(w[2]==24) {
++        if(!q || q->token!=w[4])return;
++        if(q->cursor!=w[5]){wine_aros_atom_queries_cancel(s,channel);return;}
++        unsigned n=q->copied-q->cursor;if(n>224)n=224;
++        put(packet,q->status);put(packet+8,q->required);put(packet+16,q->copied);
++        memcpy(packet+32,q->bytes+q->cursor,n);q->cursor+=n;
++        if(q->cursor<q->copied)put(packet+24,q->token);else wine_aros_atom_queries_cancel(s,channel);
++        return;
++    }
++    if(q)return;
++    struct wine_aros_atom_snapshot result={0};build(s,w,&result);
++    if(result.required!=UINT64_MAX && w[8] && !range(w[8],4)){put(packet,0xc0000005u);return;}
++    if(w[8] && result.copied && w[6]<w[8]+4 && w[8]<w[6]+result.copied){put(packet,0xc000000du);return;}
++    if(result.copied>224) {
++        if(s->count==64 || !s->next || s->next==UINT64_MAX || !(q=malloc(sizeof(*q)))){put(packet,0xc0000017u);return;}
++        *q=result;q->channel=channel;q->token=s->next++;q->cursor=224;
++        q->next=s->head;s->head=q;++s->count;put(packet+24,q->token);
++    }
++    put(packet,result.status);put(packet+8,result.required);put(packet+16,result.copied);
++    memcpy(packet+32,result.bytes,result.copied>224?224:result.copied);
++}
+diff --git a/dlls/ntdll/aros/atom_query.h b/dlls/ntdll/aros/atom_query.h
+new file mode 100644
+index 0000000..044e899
+--- /dev/null
++++ b/dlls/ntdll/aros/atom_query.h
+@@ -0,0 +1,16 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_ATOM_QUERY_H
++#define WINE_AROS_ATOM_QUERY_H
++#include "server_atoms.h"
++struct wine_aros_atom_snapshot;
++struct wine_aros_atom_queries {struct wine_aros_atoms *atoms;struct wine_aros_atom_snapshot *head;uint64_t next;unsigned count;};
++int wine_aros_atom_queries_init(struct wine_aros_atom_queries *,struct wine_aros_atoms *);
++void wine_aros_atom_queries_cancel(struct wine_aros_atom_queries *,uint64_t channel);
++void wine_aros_atom_queries_destroy(struct wine_aros_atom_queries *);
++/*23 begin: original arguments in words4..8.24 fetch: token/cursor4/5.
++ * Replies: status, ReturnLength(UINT64_MAX means untouched), total copied,
++ * continuation token,224 immutable data bytes. Guest writes only exact copied
++ * bytes and optional ULONG length. No native guest-pointer dereferences. */
++void wine_aros_atom_query_dispatch(struct wine_aros_atom_queries *,uint64_t channel,unsigned char packet[256]);
++#endif
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 6d44bcd..a50a51f 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -215,6 +215,22 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_token:
++    cmp x8, #0xbf /* NtQueryInformationAtom: immutable copied information */
++    b.ne .Laros_not_atom_query
++    stp x2, x4, [sp, #48] /* output and optional ULONG ReturnLength */
++    uxtw x10, w3
++    str x10, [sp, #72] /* output capacity */
++    uxth w10, w0
++    str x10, [x20, #32]
++    uxtw x10, w1
++    str x10, [x20, #40]
++    uxtw x10, w3
++    str x10, [x20, #56]
++    str xzr, [sp, #216] /* first snapshot packet */
++    mov x10, #23
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_atom_query:
+     cmp x8, #0x36 /* NtQuerySystemInformation: buffer=x1, optional ULONG length=x3 */
+     b.ne .Laros_not_system
+     stp x1, x3, [sp, #48]
+@@ -1123,6 +1139,23 @@ __wine_aros_dispatcher:
+     add x14, x14, #1
+     b .Laros_system_copy
+ .Laros_not_system_reply:
++    cmp x8, #0xbf
++    b.ne .Laros_not_atom_reply
++    ldr x10, [sp, #216]
++    tbnz x10, #63, .Laros_value_reply_again
++    ldp x10, x11, [x20, #8]
++    cmp x11, #518
++    b.hi 3f
++    ldr x12, [sp, #72]
++    cmp x11, x12
++    b.hi 3f
++    ldr x13, [sp, #56]
++    cbz x13, .Laros_value_reply_setup
++    adds x12, x10, #1 /* UINT64_MAX means leave ReturnLength untouched. */
++    b.eq .Laros_value_reply_setup
++    str w10, [x13]
++    b .Laros_value_reply_setup
++.Laros_not_atom_reply:
+     cmp x8, #0x60
+     b.eq .Laros_name_reply
+     cmp x8, #0x58
+@@ -1170,6 +1203,7 @@ __wine_aros_dispatcher:
+     ldp x12, x13, [sp, #48]
+     ldp x10, x11, [x20, #8]
+     str w10, [x13]
++.Laros_value_reply_setup:
+     stp x11, xzr, [sp, #80] /* copied total, cursor */
+     stp x0, x10, [sp, #96] /* immutable final status, required length */
+     mov x10, #0x8000000000000000
+@@ -1215,9 +1249,12 @@ __wine_aros_dispatcher:
+ .Laros_value_fetch:
+     cbz x12, 3f
+     mov x10, #3
+-    mov x13, #0x17
++    ldr x13, [sp, #64]
+     stp x10, x13, [x20]
+-    mov x10, #22
++    cmp x13, #0xbf
++    mov x10, #24
++    mov x14, #22
++    csel x10, x10, x14, eq
+     stp x10, xzr, [x20, #16]
+     stp x12, x11, [x20, #32]
+     b 6b
+diff --git a/dlls/ntdll/aros/server_atoms.c b/dlls/ntdll/aros/server_atoms.c
+index 0e24e3e..09079f6 100644
+--- a/dlls/ntdll/aros/server_atoms.c
++++ b/dlls/ntdll/aros/server_atoms.c
+@@ -79,6 +79,13 @@ void wine_aros_global_atom_release(struct wine_aros_atoms *s,uint32_t atom)
+     struct wine_aros_atom *a=s->entries[atom-0xc000];
+     if(a && !--a->count){free(a);s->entries[atom-0xc000]=NULL;--s->live;}
+ }
++uint32_t wine_aros_global_atom_info(struct wine_aros_atoms *s,uint32_t atom,unsigned char name[510],unsigned *bytes,uint32_t *count)
++{
++    if(!s || !s->entries || !name || !bytes || !count)return INVALID;
++    struct wine_aros_atom *a=atom>0xc000 && atom<=0xffff?s->entries[atom-0xc000]:NULL;
++    if(!a)return BAD_HANDLE;
++    memcpy(name,a->name,a->length);*bytes=a->length;*count=a->count;return 0;
++}
+ void wine_aros_atoms_destroy(struct wine_aros_atoms *s)
+ {
+     if(s->entries){for(unsigned i=1;i<0x4000;++i)free(s->entries[i]);free(s->entries);}
+diff --git a/dlls/ntdll/aros/server_atoms.h b/dlls/ntdll/aros/server_atoms.h
+index 45ef475..8cf2085 100644
+--- a/dlls/ntdll/aros/server_atoms.h
++++ b/dlls/ntdll/aros/server_atoms.h
+@@ -15,6 +15,8 @@ struct wine_aros_atoms {
+  * Caller serializes all operations and destroys only after clients drain. */
+ int wine_aros_atoms_init(struct wine_aros_atoms *,const unsigned char *,size_t);
+ void wine_aros_atoms_destroy(struct wine_aros_atoms *);
++/* Copy existing global string-atom metadata without changing references. */
++uint32_t wine_aros_global_atom_info(struct wine_aros_atoms *,uint32_t,unsigned char name[510],unsigned *bytes,uint32_t *count);
+ /* Window properties use the independent global atom namespace. */
+ uint32_t wine_aros_global_atom(struct wine_aros_atoms *,const unsigned char *,unsigned,int,uint32_t *);
+ uint32_t wine_aros_global_atom_retain(struct wine_aros_atoms *,uint32_t);
+diff --git a/dlls/ntdll/aros/tests/atom-query-layout.c b/dlls/ntdll/aros/tests/atom-query-layout.c
+new file mode 100644
+index 0000000..2e9684d
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/atom-query-layout.c
+@@ -0,0 +1,10 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#include <stdarg.h>
++#include <stddef.h>
++#include <windows.h>
++#include <winternl.h>
++_Static_assert(sizeof(ATOM_BASIC_INFORMATION)==8,"atom information size");
++_Static_assert(offsetof(ATOM_BASIC_INFORMATION,ReferenceCount)==0 && offsetof(ATOM_BASIC_INFORMATION,Pinned)==2 && offsetof(ATOM_BASIC_INFORMATION,NameLength)==4 && offsetof(ATOM_BASIC_INFORMATION,Name)==6,"atom information fields");
++_Static_assert(AtomBasicInformation==0 && MAXINTATOM==0xc000,"atom constants");
+diff --git a/dlls/ntdll/aros/tests/atom_query.c b/dlls/ntdll/aros/tests/atom_query.c
+new file mode 100644
+index 0000000..0c25661
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/atom_query.c
+@@ -0,0 +1,49 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../atom_query.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++static void begin(struct wine_aros_atom_queries *s,uint64_t channel,unsigned atom,unsigned cls,unsigned size,uint64_t ret,uint64_t p[32])
++{memset(p,0,256);p[0]=3;p[1]=0xbf;p[2]=23;p[4]=atom;p[5]=cls;p[6]=0x1000;p[7]=size;p[8]=ret;wine_aros_atom_query_dispatch(s,channel,(void *)p);}
++static void fetch(struct wine_aros_atom_queries *s,uint64_t channel,uint64_t token,unsigned cursor,uint64_t p[32])
++{memset(p,0,256);p[0]=3;p[1]=0xbf;p[2]=24;p[4]=token;p[5]=cursor;wine_aros_atom_query_dispatch(s,channel,(void *)p);}
++int main(int argc,char **argv)
++{
++ assert(argc==2);FILE *f=fopen(argv[1],"rb");assert(f && !fseek(f,0,SEEK_END));long size=ftell(f);rewind(f);
++ unsigned char *nls=malloc((size_t)size);assert(nls && fread(nls,1,(size_t)size,f)==(size_t)size && !fclose(f));
++ struct wine_aros_atoms atoms={0};assert(wine_aros_atoms_init(&atoms,nls,(size_t)size));free(nls);
++ struct wine_aros_atom_queries s={0};assert(wine_aros_atom_queries_init(&s,&atoms));uint64_t p[32];
++ begin(&s,1,0,0,4096,0,p);assert(p[0]==0xc000000du && p[1]==4096 && !p[2]);
++ begin(&s,1,42,1,4096,0,p);assert(p[0]==0xc0000003u && p[1]==UINT64_MAX && !p[2]);
++ begin(&s,1,42,0,7,UINT64_MAX-1,p);assert(p[0]==0xc000000du && p[1]==UINT64_MAX);
++ begin(&s,1,42,0,32,0,p);assert(!p[0] && p[1]==32 && p[2]==14);
++ const unsigned char *b=(void *)(p+4);assert(b[0]==1 && b[2]==1 && b[4]==6 && b[6]=='#' && b[8]=='4' && b[10]=='2' && !b[12]);
++ begin(&s,1,42,0,8,0,p);b=(void *)(p+4);assert(p[0]==0xc0000023u && p[1]==8 && p[2]==6 && b[4]==6);
++ begin(&s,1,42,0,9,0,p);assert(!p[0] && p[1]==9 && p[2]==6);
++ unsigned char name[510];for(unsigned i=0;i<255;++i){name[i*2]=(unsigned char)('A'+i%26);name[i*2+1]=0;}
++ uint32_t atom;assert(!wine_aros_global_atom(&atoms,name,sizeof(name),1,&atom));
++ begin(&s,1,atom,0,520,0x4000,p);assert(!p[0] && p[1]==518 && p[2]==518 && p[3] && s.count==1);
++ unsigned char all[518];memcpy(all,p+4,224);uint64_t token=p[3];
++ wine_aros_global_atom_release(&atoms,atom);
++ fetch(&s,2,token,224,p);assert(p[0]==0xc000000du && s.count==1);
++ fetch(&s,1,token+1,224,p);assert(p[0]==0xc000000du && s.count==1);
++ fetch(&s,1,token,224,p);assert(!p[0] && p[3]==token);memcpy(all+224,p+4,224);
++ fetch(&s,1,token,448,p);assert(!p[0] && !p[3] && !s.count);memcpy(all+448,p+4,70);
++ assert(all[0]==1 && !all[2] && all[4]==254 && all[5]==1 && !memcmp(all+6,name,510) && !all[516] && !all[517]);
++ begin(&s,1,atom,0,520,0,p);assert(p[0]==0xc0000008u && p[1]==8 && !p[2]);
++ assert(!wine_aros_global_atom(&atoms,name,sizeof(name),1,&atom));
++ begin(&s,1,atom,0,8,0,p);b=(void *)(p+4);assert(p[0]==0xc0000023u && p[1]==518 && p[2]==6 && b[4]==254 && b[5]==1);
++ begin(&s,1,atom,0,12,0,p);assert(!p[0] && p[1]==12 && p[2]==12);
++ begin(&s,1,atom,0,9,0,p);assert(!p[0] && p[1]==9 && p[2]==8);
++ begin(&s,1,atom,0,520,0x1010,p);assert(p[0]==0xc000000du && !s.count);
++ puts("PASS atom query: actual global metadata, integer/zero/absent/class/size semantics, bounded writes and immutable three-chunk names after atom deletion");
++ for(unsigned i=0;i<64;++i){begin(&s,100+i,atom,0,520,0,p);assert(!p[0] && p[3]);}
++ begin(&s,200,atom,0,520,0,p);assert(p[0]==0xc0000017u && s.count==64);
++ wine_aros_atom_queries_cancel(&s,0);assert(!s.count);
++ begin(&s,1,atom,0,520,0,p);token=p[3];fetch(&s,1,token,225,p);assert(p[0]==0xc000000du && !s.count);
++ s.next=UINT64_MAX;begin(&s,1,atom,0,520,0,p);assert(p[0]==0xc0000017u && !s.count);
++ wine_aros_global_atom_release(&atoms,atom);wine_aros_atom_queries_destroy(&s);assert(!s.head && !s.count && atoms.live==23);
++ wine_aros_atoms_destroy(&atoms);puts("PASS atom query: channel/token/cursor ownership, bounded snapshots, cancellation, exhaustion and complete teardown");
++}
+-- 
+2.54.0 (Apple Git-157)
+
