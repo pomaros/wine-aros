@@ -3,6 +3,15 @@
 
 # Journal
 
+## 2026-10-31 — Windows event wait releases an actual worker
+
+Patch0025 coordinates retained event/thread waits with non-consuming WaitAll
+checks, monotonic deadlines and pre-registration wake generations. HOST tests,
+AROS compilation and25-patch replay pass. The native controller creates/resumes
+both workers; actual SetEvent releases a worker, which returns0 and reaches
+ThreadAmILastThread. Thread exit and full WaitAll acceptance remain pending.
+[Contract](docs/AROS-WAITS.md).
+
 ## 2026-10-31 — Actual suspended Windows thread reaches its worker
 
 Patch0024 marshals validated thread creation and actual native resume. The

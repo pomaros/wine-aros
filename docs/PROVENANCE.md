@@ -275,3 +275,16 @@ are checked against pinned headers. Twenty-four-patch replay matches source
 layout and AROS object/assembly compilation pass. An independent native capture
 reaches the first Windows worker and its event wait through real Wine startup;
 waits/termination/full process acceptance remain incomplete.
+
+## Retained object waits
+
+Patch0025 is original LGPL-2.1-or-later wait coordination/transport and tests by
+John Knipper. Pinned Wine headers verify HANDLE, BOOLEAN, timeout and wait-type
+layout; kernel API30 provides generation waits and monotonic microseconds.
+Twenty-five-patch replay matches source 4ec7bb5e1a8c66be049862d3cdfe5d1c4183fb0b
+and tree 9cef5763434c6afbb1f32cea3d8cc47589a637ca. Four HOST suites and
+Windows/AROS compilation pass. Native exploration observes successful event
+wait and worker return0, stopping at its real exit query. The initial duplicate
+NTSTATUS-header inclusion failed compile checks before any guest launch; the
+fixture now uses the constants already supplied by winnt.h.
+[Contract](AROS-WAITS.md).

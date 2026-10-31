@@ -1,0 +1,424 @@
+From 4ec7bb5e1a8c66be049862d3cdfe5d1c4183fb0b Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 13:35:40 +0100
+Subject: [PATCH] ntdll: coordinate AROS event and thread waits with retained
+ deadlines
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S    |  94 ++++++++++++++++++++
+ dlls/ntdll/aros/tests/wait-layout.c |  12 +++
+ dlls/ntdll/aros/tests/wait.c        |  87 +++++++++++++++++++
+ dlls/ntdll/aros/wait.c              | 128 ++++++++++++++++++++++++++++
+ dlls/ntdll/aros/wait.h              |  40 +++++++++
+ 5 files changed, 361 insertions(+)
+ create mode 100644 dlls/ntdll/aros/tests/wait-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/wait.c
+ create mode 100644 dlls/ntdll/aros/wait.c
+ create mode 100644 dlls/ntdll/aros/wait.h
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index c982c37..681ad85 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -277,6 +277,55 @@ __wine_aros_dispatcher:
+     add x14, x14, #1
+     b .Laros_name_copy
+ .Laros_not_registry:
++    cmp x8, #4
++    b.eq .Laros_wait_single
++    cmp x8, #0x5b
++    b.ne .Laros_not_wait
++    mov w10, w0
++    cbz w10, 10f
++    cmp w10, #16
++    b.hi 10f
++    cbz x1, 7f
++    cmp w2, #1
++    b.hi 10f
++    cmp w2, #0
++    cset x11, eq
++    stp x10, x11, [x20, #32]
++    and w11, w3, #0xff
++    str x11, [x20, #48]
++    mov x12, #0
++    add x13, x20, #128
++.Laros_wait_handles:
++    ldr x14, [x1, x12, lsl #3]
++    str x14, [x13, x12, lsl #3]
++    add x12, x12, #1
++    cmp x12, x10
++    b.lo .Laros_wait_handles
++    mov x12, x4
++    b .Laros_wait_timeout
++.Laros_wait_single:
++    str x0, [x20, #128]
++    mov x10, #1
++    stp x10, xzr, [x20, #32]
++    and w11, w1, #0xff
++    str x11, [x20, #48]
++    mov x12, x2
++.Laros_wait_timeout:
++    mov x10, #0
++    mov x11, #0
++    cbz x12, .Laros_wait_clock_info
++    mov x10, #1
++    ldr x11, [x12]
++.Laros_wait_clock_info:
++    stp x10, x11, [x20, #56]
++    mov x10, #19
++    stp x10, xzr, [x20, #16]
++    svc #0xa54b
++    cbz x0, 3f
++    stp x0, x1, [x20, #72]
++    stp x1, x0, [sp, #128]
++    b 6f
++.Laros_not_wait:
+     cmp x8, #0x52 /* NtResumeThread, optional ULONG previous count. */
+     b.ne .Laros_not_resume_thread
+     str x1, [sp, #48]
+@@ -553,6 +602,51 @@ __wine_aros_dispatcher:
+     cbz x0, 2b
+     ldr w0, [x20]
+     ldr x8, [sp, #64]
++    cmp x8, #4
++    b.eq .Laros_wait_reply
++    cmp x8, #0x5b
++    b.ne .Laros_not_wait_reply
++.Laros_wait_reply:
++    cmp w0, #0x103
++    b.ne 4f
++    ldp x10, x11, [x20, #8]
++    stp x10, x11, [sp, #112]
++    cbz x11, .Laros_wait_infinite
++    svc #0xa54f
++    cmn x0, #1
++    b.eq 3f
++    ldr x11, [sp, #120]
++    cmp x0, x11
++    b.hs .Laros_wait_collect
++    sub x1, x11, x0
++    ldr x0, [sp, #128]
++    svc #0xa54e
++    b .Laros_wait_collect
++.Laros_wait_infinite:
++    ldr x0, [sp, #128]
++    svc #0xa54c
++.Laros_wait_collect:
++    svc #0xa54b
++    cbz x0, 3f
++    stp x1, x0, [sp, #128]
++    mov x10, #0
++.Laros_wait_clear:
++    add x11, x20, x10
++    stp xzr, xzr, [x11]
++    add x10, x10, #16
++    cmp x10, #256
++    b.lo .Laros_wait_clear
++    mov x10, #3
++    ldr x8, [sp, #64]
++    stp x10, x8, [x20]
++    mov x10, #19
++    mov x11, #1
++    stp x10, x11, [x20, #16]
++    stp x0, x1, [x20, #72]
++    ldr x10, [sp, #112]
++    str x10, [x20, #88]
++    b 6b
++.Laros_not_wait_reply:
+     cmp x8, #0x43
+     b.ne .Laros_not_continue_reply
+     cbnz w0, 4f
+diff --git a/dlls/ntdll/aros/tests/wait-layout.c b/dlls/ntdll/aros/tests/wait-layout.c
+new file mode 100644
+index 0000000..f9e150d
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/wait-layout.c
+@@ -0,0 +1,12 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include <stdarg.h>
++#include <stddef.h>
++#include "windef.h"
++#include "winternl.h"
++_Static_assert(sizeof(HANDLE)==8,"handle width");
++_Static_assert(sizeof(BOOLEAN)==1,"alertable width");
++_Static_assert(sizeof(LARGE_INTEGER)==8,"timeout width");
++_Static_assert(WaitAll==0 && WaitAny==1,"wait type");
++_Static_assert(STATUS_PENDING==0x103 && STATUS_TIMEOUT==0x102,"pending/timeout statuses");
++_Static_assert(SYNCHRONIZE==0x100000,"wait access");
+diff --git a/dlls/ntdll/aros/tests/wait.c b/dlls/ntdll/aros/tests/wait.c
+new file mode 100644
+index 0000000..684f467
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/wait.c
+@@ -0,0 +1,87 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../wait.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++struct clock_state {uint64_t now;unsigned wakes;int wake_ok;};
++static uint64_t clock_us(void *p) {return ((struct clock_state *)p)->now;}
++static int wake(void *p,uint64_t channel) {struct clock_state *s=p;assert(channel);++s->wakes;return s->wake_ok;}
++static void request(uint64_t p[32],uint64_t channel,const uint64_t *handles,unsigned count,unsigned all,int timed,int64_t timeout)
++{
++ memset(p,0,256);p[0]=3;p[1]=count==1?4:0x5b;p[2]=19;p[4]=count;p[5]=all;p[7]=timed;p[8]=(uint64_t)timeout;p[9]=channel;p[10]=5;
++ for(unsigned i=0;i<count && i<16;++i)p[16+i]=handles[i];
++}
++static uint64_t begin(struct wine_aros_waits *w,uint64_t channel,const uint64_t *h,unsigned n,unsigned all,int timed,int64_t timeout,uint32_t expected)
++{
++ uint64_t p[32];request(p,channel,h,n,all,timed,timeout);assert(wine_aros_waits_dispatch(w,channel,(void *)p));assert(p[0]==expected);return p[1];
++}
++static uint64_t collect(struct wine_aros_waits *w,uint64_t channel,uint64_t id,uint32_t expected)
++{
++ uint64_t p[32]={3,4,19,1};p[9]=channel;p[10]=8;p[11]=id;
++ assert(wine_aros_waits_dispatch(w,channel,(void *)p));assert(p[0]==expected);return p[2];
++}
++int main(void)
++{
++ struct wine_aros_handles handles={0};struct wine_aros_events events={0};struct wine_aros_threads threads={0};struct wine_aros_waits waits={0};
++ struct clock_state clock={100,0,1};struct wine_aros_wait_ops ops={&clock,clock_us,wake};
++ assert(wine_aros_events_init(&events,&handles) && wine_aros_threads_init(&threads,&handles,1));
++ assert(wine_aros_waits_init(&waits,&events,&threads,&ops));
++ uint64_t manual,automatic,other;assert(!wine_aros_event_create(&events,0x1f0003,0,0,&manual));
++ assert(!wine_aros_event_create(&events,0x1f0003,1,1,&automatic));assert(!wine_aros_event_create(&events,0x1f0003,0,0,&other));
++ uint64_t a=begin(&waits,10,&manual,1,0,1,-100,0x103),b=begin(&waits,11,&manual,1,0,1,-100,0x103);
++ assert(a && b && a!=b && waits.count==2);assert(collect(&waits,10,a,0x103)==110);
++ /* A signal before the guest parks must result in a latched completion+wake. */
++ assert(!wine_aros_event_set(&events,manual,NULL));assert(wine_aros_waits_poll(&waits) && clock.wakes==2);
++ clock.now=1000;collect(&waits,10,a,0);collect(&waits,11,b,0);assert(!waits.count);
++ assert(!wine_aros_event_reset(&events,manual,NULL));
++ uint64_t pair[2]={automatic,other};a=begin(&waits,10,pair,2,1,0,0,0x103);
++ struct wine_aros_event *ref;assert(!wine_aros_event_acquire(&events,automatic,&ref));assert(wine_aros_event_ready(ref));
++ assert(!wine_aros_event_set(&events,other,NULL));collect(&waits,10,a,0);assert(!wine_aros_event_ready(ref));wine_aros_event_release(ref);
++ uint64_t any[2]={manual,other};begin(&waits,10,any,2,0,1,0,1);
++ puts("PASS wait predicates: two manual waiters, signal-before-park, terminal success survives timeout, atomic wait-all and wait-any index");
++
++ assert(!wine_aros_event_reset(&events,other,NULL));clock.now=2000;
++ a=begin(&waits,10,&other,1,0,1,-11,0x103);assert(collect(&waits,10,a,0x103)==2002);
++ clock.now=2001;assert(wine_aros_waits_poll(&waits));assert(collect(&waits,10,a,0x103)==2002);
++ clock.now=2002;assert(!wine_aros_event_set(&events,other,NULL));collect(&waits,10,a,0x102);
++ assert(!wine_aros_event_acquire(&events,other,&ref) && wine_aros_event_ready(ref));wine_aros_event_release(ref);
++ begin(&waits,10,&manual,1,0,1,0,0x102);begin(&waits,10,&other,1,0,1,0,0);
++ begin(&waits,10,&other,1,0,1,1,0xc00000bb);
++ clock.now=UINT64_MAX-2;begin(&waits,10,&manual,1,0,1,-100,0xc000000d);clock.now=3000;
++ a=begin(&waits,10,&manual,1,0,0,0,0x103);assert(!wine_aros_handle_close(&handles,manual));
++ wine_aros_waits_cancel(&waits,10);assert(!waits.count);collect(&waits,10,a,0xc0000008);
++ uint64_t denied;assert(!wine_aros_event_create(&events,1,0,0,&denied));
++ pair[0]=other;pair[1]=denied;begin(&waits,10,pair,2,1,0,0,0xc0000022);
++ pair[0]=pair[1]=other;begin(&waits,10,pair,2,1,0,0,0xc000000d);
++ pair[1]=0xdead;begin(&waits,10,pair,2,1,0,0,0xc0000008);assert(!waits.count);
++ puts("PASS wait deadlines and ownership: ceil100ns conversion, timeout-before-late-signal, immediate polls, overflow/absolute refusal and cancellation after handle close");
++
++ assert(!wine_aros_event_reset(&events,automatic,NULL));
++ a=begin(&waits,10,&automatic,1,0,0,0,0x103);
++ assert(!wine_aros_event_set(&events,automatic,NULL));clock.wake_ok=0;
++ assert(!wine_aros_waits_poll(&waits));unsigned calls=clock.wakes;
++ assert(!wine_aros_event_acquire(&events,automatic,&ref) && !wine_aros_event_ready(ref));wine_aros_event_release(ref);
++ clock.wake_ok=1;assert(wine_aros_waits_poll(&waits) && clock.wakes==calls+1);collect(&waits,10,a,0);
++ struct wine_aros_thread *t1,*t2;
++ assert(!wine_aros_thread_prepare(&threads,0x1fffff,1,&t1,&pair[0]));assert(wine_aros_thread_bind(&threads,t1,11,0x201020000));
++ assert(!wine_aros_thread_prepare(&threads,0x1fffff,1,&t2,&pair[1]));assert(wine_aros_thread_bind(&threads,t2,12,0x201030000));
++ a=begin(&waits,10,pair,2,1,0,0,0x103);
++ assert(!wine_aros_handle_close(&handles,pair[0]) && !wine_aros_handle_close(&handles,pair[1]));
++ assert(wine_aros_thread_finish(&threads,t1,0));collect(&waits,10,a,0x103);
++ assert(wine_aros_thread_finish(&threads,t2,259));collect(&waits,10,a,0);assert(!waits.count);
++ assert(wine_aros_threads_destroy(&threads));
++ puts("PASS wait retention: failed wake retry without double consumption, wait-all of actual lifecycle records after public handle close, exit259 readiness");
++
++ uint64_t p[32];request(p,10,&automatic,1,0,0,0);p[6]=1;assert(wine_aros_waits_dispatch(&waits,10,(void *)p) && p[0]==0xc00000bb);
++ request(p,10,&automatic,1,0,0,0);p[9]=11;assert(wine_aros_waits_dispatch(&waits,10,(void *)p) && p[0]==0xc000000d);
++ request(p,10,&automatic,1,0,0,0);p[4]=17;assert(wine_aros_waits_dispatch(&waits,10,(void *)p) && p[0]==0xc000000d);
++ waits.next=UINT64_MAX;begin(&waits,10,&automatic,1,0,0,0,0xc0000017);waits.next=100;
++ a=begin(&waits,10,&automatic,1,0,0,0,0x103);begin(&waits,10,&automatic,1,0,0,0,0xc000000d);
++ collect(&waits,11,a,0xc0000008);assert(waits.count==1);
++ clock.now=UINT64_MAX;assert(!wine_aros_waits_poll(&waits));clock.now=4000;
++ wine_aros_waits_destroy(&waits);assert(!waits.count && !waits.head);
++ wine_aros_events_destroy(&events);wine_aros_handles_destroy(&handles);assert(!handles.objects);
++ puts("PASS wait admission: alert/channel/count/ID exhaustion, duplicate registration, foreign collection, unavailable clock and full teardown");
++ return 0;
++}
+diff --git a/dlls/ntdll/aros/wait.c b/dlls/ntdll/aros/wait.c
+new file mode 100644
+index 0000000..d8d37ca
+--- /dev/null
++++ b/dlls/ntdll/aros/wait.c
+@@ -0,0 +1,128 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "wait.h"
++#include <stdlib.h>
++#include <string.h>
++#define PENDING 0x103u
++#define TIMEOUT 0x102u
++#define INVALID_PARAMETER 0xc000000du
++#define INVALID_HANDLE 0xc0000008u
++#define NOT_SUPPORTED 0xc00000bbu
++#define NO_MEMORY 0xc0000017u
++struct wait_object {struct wine_aros_event *event;struct wine_aros_thread *thread;};
++struct wine_aros_wait {
++    struct wine_aros_wait *next;
++    struct wait_object objects[16];
++    uint64_t id,channel,deadline;
++    unsigned count,all,notified;
++    uint32_t status;
++};
++static uint64_t get(const unsigned char *p)
++{uint64_t v=0;for(unsigned i=0;i<8;++i)v|=(uint64_t)p[i]<<(8*i);return v;}
++static void put(unsigned char *p,uint64_t v)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(v>>(8*i));}
++static void release(struct wine_aros_wait *w)
++{
++    for(unsigned i=0;i<w->count;++i) {
++        wine_aros_event_release(w->objects[i].event);
++        wine_aros_thread_release(w->objects[i].thread);
++    }
++    free(w);
++}
++static int ready(struct wait_object *o)
++{return o->event?wine_aros_event_ready(o->event):wine_aros_thread_ready(o->thread);}
++static void consume(struct wait_object *o)
++{if(o->event)wine_aros_event_consume(o->event);}
++static uint32_t predicate(struct wine_aros_wait *w)
++{
++    if(w->all) {
++        for(unsigned i=0;i<w->count;++i)if(!ready(&w->objects[i]))return PENDING;
++        for(unsigned i=0;i<w->count;++i)consume(&w->objects[i]);
++        return 0;
++    }
++    for(unsigned i=0;i<w->count;++i)if(ready(&w->objects[i])) {consume(&w->objects[i]);return i;}
++    return PENDING;
++}
++int wine_aros_waits_init(struct wine_aros_waits *waits,struct wine_aros_events *events,
++    struct wine_aros_threads *threads,const struct wine_aros_wait_ops *ops)
++{
++    if(!waits || waits->events || !events || !threads || !events->handles ||
++       events->handles!=threads->handles || !ops || !ops->clock || !ops->wake)return 0;
++    waits->events=events;waits->threads=threads;waits->ops=*ops;waits->next=1;return 1;
++}
++static int poll_at(struct wine_aros_waits *waits,uint64_t now)
++{
++    int ok=1;
++    for(struct wine_aros_wait *w=waits->head;w;w=w->next) {
++        if(w->status==PENDING)w->status=w->deadline && now>=w->deadline?TIMEOUT:predicate(w);
++        if(w->status!=PENDING && !w->notified) {
++            if(waits->ops.wake(waits->ops.opaque,w->channel))w->notified=1;
++            else ok=0;
++        }
++    }
++    return ok;
++}
++int wine_aros_waits_poll(struct wine_aros_waits *waits)
++{
++    if(!waits || !waits->events)return 0;
++    uint64_t now=waits->ops.clock(waits->ops.opaque);
++    return now!=UINT64_MAX && poll_at(waits,now);
++}
++void wine_aros_waits_cancel(struct wine_aros_waits *waits,uint64_t channel)
++{
++    if(!waits)return;
++    struct wine_aros_wait **link=&waits->head,*w;
++    while((w=*link)) {
++        if(w->channel!=channel) {link=&w->next;continue;}
++        *link=w->next;--waits->count;release(w);
++    }
++}
++void wine_aros_waits_destroy(struct wine_aros_waits *waits)
++{
++    if(!waits)return;
++    while(waits->head)wine_aros_waits_cancel(waits,waits->head->channel);
++}
++int wine_aros_waits_dispatch(struct wine_aros_waits *waits,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t v[32];uint32_t status=NOT_SUPPORTED;struct wine_aros_wait *w=NULL;
++    for(unsigned i=0;i<32;++i)v[i]=get(packet+8*i);
++    memset(packet,0,256);
++    if(!waits || !waits->events || !channel || v[0]!=3 || (v[1]!=4 && v[1]!=0x5b) || v[2]!=19)goto done;
++    if(v[9]!=channel || v[3]>1) {status=INVALID_PARAMETER;goto done;}
++    uint64_t now=waits->ops.clock(waits->ops.opaque);
++    if(now==UINT64_MAX || !poll_at(waits,now))return 0;
++    if(v[3]) {
++        struct wine_aros_wait **link=&waits->head;
++        while(*link && ((*link)->id!=v[11] || (*link)->channel!=channel))link=&(*link)->next;
++        if(!(w=*link)) {status=INVALID_HANDLE;goto done;}
++        status=w->status;
++        if(status==PENDING) {put(packet+8,w->id);put(packet+16,w->deadline);}
++        else {*link=w->next;--waits->count;release(w);}
++        goto done;
++    }
++    if(!v[4] || v[4]>16 || v[5]>1 || v[7]>1 || (v[1]==4 && (v[4]!=1 || v[5]))) {status=INVALID_PARAMETER;goto done;}
++    if(v[6] || (v[7] && v[8] && !(v[8]>>63)))goto done;
++    for(w=waits->head;w;w=w->next)if(w->channel==channel) {status=INVALID_PARAMETER;goto done;}
++    uint64_t duration=0,deadline=0;
++    if(v[7]) {
++        uint64_t ticks=0-v[8];duration=ticks/10+(ticks%10!=0);
++        if(duration>=UINT64_MAX-now) {status=INVALID_PARAMETER;goto done;}
++        deadline=now+duration;
++    }
++    w=calloc(1,sizeof(*w));if(!w) {status=NO_MEMORY;goto done;}
++    w->count=(unsigned)v[4];w->all=(unsigned)v[5];w->channel=channel;w->deadline=deadline;
++    for(unsigned i=0;i<w->count;++i) {
++        for(unsigned j=0;j<i;++j)if(v[16+j]==v[16+i]) {status=INVALID_PARAMETER;goto failed;}
++        status=wine_aros_event_acquire(waits->events,v[16+i],&w->objects[i].event);
++        if(status==INVALID_HANDLE)status=wine_aros_thread_acquire(waits->threads,v[16+i],0x100000,&w->objects[i].thread);
++        if(status)goto failed;
++    }
++    status=predicate(w);
++    if(status!=PENDING)goto failed;
++    if(v[7] && !duration) {status=TIMEOUT;goto failed;}
++    if(!waits->next || waits->next==UINT64_MAX || waits->count==SIZE_MAX) {status=NO_MEMORY;goto failed;}
++    w->id=waits->next++;w->status=PENDING;w->next=waits->head;waits->head=w;++waits->count;
++    put(packet+8,w->id);put(packet+16,w->deadline);goto done;
++failed:release(w);
++done:put(packet,status);return 1;
++}
+diff --git a/dlls/ntdll/aros/wait.h b/dlls/ntdll/aros/wait.h
+new file mode 100644
+index 0000000..976eae0
+--- /dev/null
++++ b/dlls/ntdll/aros/wait.h
+@@ -0,0 +1,40 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_WAIT_H
++#define WINE_AROS_WAIT_H
++#include "event.h"
++#include "thread.h"
++struct wine_aros_wait;
++struct wine_aros_wait_ops {
++    void *opaque;
++    /* Same monotonic microsecond epoch as restricted CLOCK/WAIT_FOR.
++     * UINT64_MAX means unavailable. Wake advances the actual channel generation. */
++    uint64_t (*clock)(void *);
++    int (*wake)(void *,uint64_t channel);
++};
++struct wine_aros_waits {
++    struct wine_aros_events *events;
++    struct wine_aros_threads *threads;
++    struct wine_aros_wait_ops ops;
++    struct wine_aros_wait *head;
++    uint64_t next;
++    size_t count;
++};
++int wine_aros_waits_init(struct wine_aros_waits *,struct wine_aros_events *,struct wine_aros_threads *,const struct wine_aros_wait_ops *);
++/* Controller serialized. Poll commits predicates/timeouts once and wakes their
++ * owners; a wake failure preserves the terminal result for retry/cancellation.
++ * Final records retain objects until guest collection or explicit cancellation. */
++int wine_aros_waits_poll(struct wine_aros_waits *);
++void wine_aros_waits_cancel(struct wine_aros_waits *,uint64_t channel);
++void wine_aros_waits_destroy(struct wine_aros_waits *);
++/* Protocol19: syscall4(single) or5b(multiple); word3 stage0 register/1 collect.
++ * words4=count(1..16),5=wait-all,6=alertable,7=timeout-present,
++ * 8=signed Windows100ns timeout,9=actual channel,10=pre-registration generation,
++ * 11=wait ID for collection; words16..31 copied handles. Absolute/alertable
++ * waits refuse. Reply0=status; PENDING replies1=ID,2=absolute microsecond
++ * deadline (zero=infinite). Deadline starts at serialized admission.
++ * Guest captures generation before registration, parks only after collecting
++ * PENDING, then captures a fresh generation before each collection request.
++ * A kernel wake is only notification; the retained result decides success. */
++int wine_aros_waits_dispatch(struct wine_aros_waits *,uint64_t channel,unsigned char packet[256]);
++#endif
+-- 
+2.50.1 (Apple Git-155)
+

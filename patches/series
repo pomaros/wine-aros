@@ -23,3 +23,4 @@
 0022-ntdll-aros-event-transport.patch
 0023-ntdll-aros-thread-objects.patch
 0024-ntdll-aros-thread-transport.patch
+0025-ntdll-aros-object-waits.patch
