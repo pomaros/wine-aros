@@ -17,3 +17,4 @@
 0016-ntdll-aros-mapped-file-identity.patch
 0017-ntdll-aros-nls-readonly-views.patch
 0018-ntdll-aros-context-restore.patch
+0019-ntdll-aros-create-file-contract.patch

@@ -211,3 +211,14 @@ object compilation pass. Coherent QEMU checks the generic restore boundary,
 actual Wine FULL restore and the unmodified console path through NtCreateFile.
 Full Windows file/thread/stdout/shutdown acceptance remains incomplete.
 [Contract](AROS-CONTEXT.md).
+
+## File creation transport and provider contract
+
+Patch0019 is original LGPL-2.1-or-later backend, assembly and test work by
+John Knipper. Layout/constants come from pinned Windows headers; the request
+shape and stack padding were captured from the real console NtCreateFile call.
+No Wine implementation is copied into the MIT integration. Nineteen-patch replay
+matches source c6092c0022d2422a9e148af3679ada1b9f4d39a3 and tree
+622dc32b381d25a7ce55c9299396f0cb0bfc1dcc. HOST contract/regression tests pass; AROS object and transport
+compilation are distinct from execution. No native creation provider is supplied.
+[Contract](AROS-FILES.md#synchronous-create-contract).

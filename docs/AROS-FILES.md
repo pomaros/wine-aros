@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!-- Copyright (c) 2026 John Knipper -->
 
-# AROS directory services
+# AROS file services
 
 The Wine backend `dlls/ntdll/aros/file.[ch]` owns Windows directory handle
 identities and UTF-16 NT path interpretation. Native callbacks own actual AROS
@@ -11,8 +11,8 @@ serializes operations; numeric guest addresses are never native pointers.
 The initial surface admits NtOpenFile for absolute `\??\C:\` paths, case-insensitive
 object attributes, FILE_TRAVERSE|SYNCHRONIZE access and
 FILE_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT options. The service opens a
-real directory or returns a failure. It does not create files, grant data/write
-access, implement relative handles, security descriptors or arbitrary options.
+real directory or returns a failure. This directory shape does not grant file-data access or implement relative
+handles, security descriptors or arbitrary options.
 Traversal-only opens do not request file-data read/write/delete access; no
 broader Windows sharing enforcement is claimed.
 
@@ -80,3 +80,25 @@ The optional same_file callback compares native backing objects. A retained
 file can be compared after public handle close; absent or incompatible providers
 return NOT_SUPPORTED. Native object identity is distinct from path/content
 equality. [Mapped-image usage](AROS-VIEWS.md#mapped-file-identity).
+
+## Synchronous create contract
+
+Protocol4 also marshals NtCreateFile for the console request: access0xc0100080,
+normal attributes0x80, no sharing, FILE_OVERWRITE_IF and synchronous nonalert
+non-directory options0x60. Allocation size, EA and security inputs are unsupported.
+Stack CreateOptions and EaLength are ULONG: only their low32 bits are read;
+the upper halves of the eight-byte ARM64 slots are unspecified.
+
+The optional overwrite_file provider must implement exclusive, atomic
+create/truncate and supply FILE_CREATED or FILE_OVERWRITTEN with zero length.
+A separate existence check followed by Open is insufficient. The native AROS
+provider is absent, so this call returns NOT_SUPPORTED until that contract can
+be supplied. No Windows file creation or file I/O is qualified by these changes.
+
+The controller reserves all object/handle storage before invoking the provider.
+Failure removes the unpublished handle without closing an unacquired resource;
+invalid successful provider results close their backing and fail. Retained
+references survive guest handle closure. `tools/test-create-file.py` exercises
+this contract with a mock provider, sanitizers, pinned Windows layouts, ARM64
+assembly compilation and optional AROS objects. Native read-only file tests are
+separate. See wincompat-aros docs/console/create-contract-evidence.json.

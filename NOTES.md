@@ -3,6 +3,14 @@
 
 # Journal
 
+## 2026-10-31 — File creation contract
+
+Patch0019 marshals the observed NtCreateFile shape, reading ULONG stack slots
+without their undefined upper padding. Handle allocation precedes a destructive
+provider call. Mock-provider sanitizer tests and directory/read/section/view
+regressions pass; all19 patches replay identically. Native atomic create-result
+reporting is the next OS facility; no created Windows file is claimed.
+
 ## 2026-10-31 — Wine reaches the actual Windows console program
 
 Coherent API30 QEMU memory regression passes with37 required markers and no
