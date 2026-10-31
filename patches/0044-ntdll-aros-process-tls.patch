@@ -1,0 +1,541 @@
+From 00e0b30f9691b1992dc78a6273000bc3e3d005f7 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 20:27:04 +0100
+Subject: [PATCH] ntdll: clear process TLS with loader-lock ownership and
+ parked peer leases
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S   | 176 +++++++++++++++++++++++++++++
+ dlls/ntdll/aros/tests/tls-layout.c |  12 ++
+ dlls/ntdll/aros/tests/tls.c        |  66 +++++++++++
+ dlls/ntdll/aros/thread.c           |  11 ++
+ dlls/ntdll/aros/thread.h           |   3 +
+ dlls/ntdll/aros/tls.c              | 133 ++++++++++++++++++++++
+ dlls/ntdll/aros/tls.h              |  39 +++++++
+ 7 files changed, 440 insertions(+)
+ create mode 100644 dlls/ntdll/aros/tests/tls-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/tls.c
+ create mode 100644 dlls/ntdll/aros/tls.c
+ create mode 100644 dlls/ntdll/aros/tls.h
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 5fb6605..2872d24 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -102,6 +102,28 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_continue:
++    cmp x8, #0xd /* NtSetInformationThread / process-wide ThreadZeroTlsCell */
++    b.ne .Laros_not_tls_clear
++    str xzr, [sp, #112] /* phase: begin */
++    str xzr, [sp, #120] /* loader lock held */
++    mov x10, #21
++    str x10, [x20, #16]
++    str xzr, [x20, #24]
++    str xzr, [x20, #64]
++    uxtw x10, w1
++    str x10, [x20, #40] /* THREADINFOCLASS is 32 bits */
++    uxtw x10, w3
++    str x10, [x20, #56] /* ULONG length ignores ABI register padding */
++    cmp w1, #10
++    b.ne 6f
++    cmp w3, #4
++    b.ne 6f
++    cbz x2, 7f
++    ldr w10, [x2]
++    str x10, [x20, #64]
++    str x10, [sp, #48] /* captured TLS index survives nested NT calls */
++    b 6f
++.Laros_not_tls_clear:
+     cmp x8, #0x5a /* NtQuerySystemTime: signed LARGE_INTEGER output=x0 */
+     b.ne .Laros_not_realtime
+     str x0, [sp, #48]
+@@ -629,6 +651,8 @@ __wine_aros_dispatcher:
+     cbz x0, 2b
+     ldr w0, [x20]
+     ldr x8, [sp, #64]
++    cmp x8, #0xd
++    b.eq .Laros_tls_reply
+     cmp x8, #0x2c
+     b.ne .Laros_thread_terminate_reply
+     cbnz w0, 4f
+@@ -637,6 +661,150 @@ __wine_aros_dispatcher:
+     cmp x10, #1
+     b.ne 3f
+     b .Laros_native_exit
++.Laros_tls_reply:
++    ldr x10, [sp, #112]
++    cbz x10, .Laros_tls_granted
++    cmp x10, #2
++    b.eq .Laros_tls_cancelled
++    cbz w0, .Laros_tls_finished
++    tbnz w0, #31, .Laros_tls_finished
++    cmp w0, #0x103
++    b.ne .Laros_tls_bad_reply
++    ldr x10, [x20, #8] /* batch length, zero while peers are not PARKED */
++    cmp x10, #28
++    b.hi .Laros_tls_bad_reply
++    ldr x11, [sp, #88] /* acknowledged TEB count */
++    add x11, x11, x10
++    str x11, [sp, #88]
++    mov x11, #0
++.Laros_tls_batch:
++    cmp x11, x10
++    b.hs .Laros_tls_next
++    add x13, x20, #32
++    ldr x13, [x13, x11, lsl #3]
++    cbz x13, .Laros_tls_skip
++    tst x13, #0xfff
++    b.ne .Laros_tls_bad_reply
++    ldr x12, [sp, #48]
++    cmp x12, #64
++    b.hs .Laros_tls_expansion
++    add x13, x13, x12, lsl #3
++    str xzr, [x13, #0x1480] /* TEB.TlsSlots */
++    b .Laros_tls_skip
++.Laros_tls_expansion:
++    ldr x13, [x13, #0x1780] /* TEB.TlsExpansionSlots; loader lock excludes teardown */
++    cbz x13, .Laros_tls_skip
++    sub x12, x12, #64
++    str xzr, [x13, x12, lsl #3]
++.Laros_tls_skip:
++    add x11, x11, #1
++    b .Laros_tls_batch
++.Laros_tls_granted:
++    tbnz w0, #31, 4f
++    cmp w0, #0x103
++    b.ne 3f
++    ldp x10, x15, [x20, #8] /* token, real RtlEnterCriticalSection */
++    str x10, [sp, #80]
++    ldr x10, [x20, #24] /* real RtlLeaveCriticalSection */
++    str x10, [sp, #104]
++    str xzr, [sp, #88]
++    ldr x10, [x18, #0x60]
++    ldr x0, [x10, #0x110] /* PEB.LoaderLock */
++    str x0, [sp, #96]
++    cbz x0, .Laros_tls_bad_reply
++    bl .Laros_tls_call /* recursive for DLL detach; nested NT calls precede peer freezing */
++    cbnz w0, .Laros_tls_cancel
++    mov x10, #1
++    str x10, [sp, #120]
++    str x10, [sp, #112]
++.Laros_tls_next:
++    dmb ish /* clearing stores precede acknowledgement and peer resume */
++    mov x10, #3
++    mov x11, #0xd
++    stp x10, x11, [x20]
++    mov x10, #21
++    mov x11, #1
++    stp x10, x11, [x20, #16]
++    ldp x10, x11, [sp, #80]
++    stp x10, x11, [x20, #32]
++    b 6b
++.Laros_tls_bad_reply:
++    mov w0, #0xc0000001
++.Laros_tls_cancel:
++    str w0, [sp, #128]
++    mov x10, #2
++    str x10, [sp, #112]
++    mov x10, #3
++    mov x11, #0xd
++    stp x10, x11, [x20]
++    mov x10, #21
++    mov x11, #3
++    stp x10, x11, [x20, #16]
++    ldr x10, [sp, #80]
++    str x10, [x20, #32]
++    b 6b
++.Laros_tls_cancelled:
++    ldr w0, [sp, #128]
++.Laros_tls_finished:
++    str w0, [sp, #128]
++    ldr x10, [sp, #120]
++    cbz x10, .Laros_tls_return
++    str xzr, [sp, #120]
++    ldr x0, [sp, #96]
++    ldr x15, [sp, #104]
++    bl .Laros_tls_call
++.Laros_tls_return:
++    ldr w0, [sp, #128]
++    b 4f
++.Laros_tls_call:
++    /* A C RTL helper may clobber volatile SIMD/FP state. Preserve the syscall
++     * transport's complete FP/SIMD contract across both loader-lock calls. */
++    sub sp, sp, #544
++    add x12, sp, #512
++    stp x29, x30, [x12]
++    mrs x10, FPCR
++    mrs x11, FPSR
++    stp x10, x11, [x12, #16]
++    stp q0, q1, [sp, #0]
++    stp q2, q3, [sp, #32]
++    stp q4, q5, [sp, #64]
++    stp q6, q7, [sp, #96]
++    stp q8, q9, [sp, #128]
++    stp q10, q11, [sp, #160]
++    stp q12, q13, [sp, #192]
++    stp q14, q15, [sp, #224]
++    stp q16, q17, [sp, #256]
++    stp q18, q19, [sp, #288]
++    stp q20, q21, [sp, #320]
++    stp q22, q23, [sp, #352]
++    stp q24, q25, [sp, #384]
++    stp q26, q27, [sp, #416]
++    stp q28, q29, [sp, #448]
++    stp q30, q31, [sp, #480]
++    blr x15
++    ldp q0, q1, [sp, #0]
++    ldp q2, q3, [sp, #32]
++    ldp q4, q5, [sp, #64]
++    ldp q6, q7, [sp, #96]
++    ldp q8, q9, [sp, #128]
++    ldp q10, q11, [sp, #160]
++    ldp q12, q13, [sp, #192]
++    ldp q14, q15, [sp, #224]
++    ldp q16, q17, [sp, #256]
++    ldp q18, q19, [sp, #288]
++    ldp q20, q21, [sp, #320]
++    ldp q22, q23, [sp, #352]
++    ldp q24, q25, [sp, #384]
++    ldp q26, q27, [sp, #416]
++    ldp q28, q29, [sp, #448]
++    ldp q30, q31, [sp, #480]
++    add x12, sp, #512
++    ldp x10, x11, [x12, #16]
++    msr FPCR, x10
++    msr FPSR, x11
++    ldp x29, x30, [x12]
++    add sp, sp, #544
++    ret
+ .Laros_thread_terminate_reply:
+     cmp x8, #0x53
+     b.ne .Laros_not_terminate_reply
+@@ -1084,6 +1252,14 @@ __wine_aros_dispatcher:
+     movk w0, #5 /* STATUS_ACCESS_VIOLATION: absent/aliased argument storage */
+     b 4f
+ 3:
++    ldr x8, [sp, #64]
++    cmp x8, #0xd
++    b.ne .Laros_transport_failure
++    ldr x10, [sp, #120]
++    cbz x10, .Laros_transport_failure
++    mov w0, #0xc0000001
++    b .Laros_tls_finished
++.Laros_transport_failure:
+     mov w0, #0xc0000001 /* STATUS_UNSUCCESSFUL: transport rejected */
+ 4:
+     ldp x30, x16, [sp]
+diff --git a/dlls/ntdll/aros/tests/tls-layout.c b/dlls/ntdll/aros/tests/tls-layout.c
+new file mode 100644
+index 0000000..13eb016
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/tls-layout.c
+@@ -0,0 +1,12 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#include <stddef.h>
++#include <stdarg.h>
++#include <winternl.h>
++_Static_assert(offsetof(TEB,TlsSlots)==0x1480,"ordinary TLS slots");
++_Static_assert(offsetof(TEB,TlsExpansionSlots)==0x1780,"expansion slots");
++_Static_assert(offsetof(PEB,LoaderLock)==0x110,"loader lock");
++_Static_assert(TLS_MINIMUM_AVAILABLE==64,"ordinary slot count");
++_Static_assert(sizeof(((PEB *)0)->TlsExpansionBitmapBits)*8==1024,"expansion slot count");
++_Static_assert(ThreadZeroTlsCell==10,"TLS information class");
+diff --git a/dlls/ntdll/aros/tests/tls.c b/dlls/ntdll/aros/tests/tls.c
+new file mode 100644
+index 0000000..0166222
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/tls.c
+@@ -0,0 +1,66 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../tls.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#define N 35
++static unsigned active[N+1],count[N+1],parked[N+1],suspends,resumes;
++static unsigned fail_suspend,fail_resume;
++static uint64_t now;
++static int64_t suspend_peer(void *unused,uint64_t channel)
++{(void)unused;assert(channel && channel<=N);if(channel==fail_suspend)return -1;++suspends;return count[channel]++;}
++static int64_t resume_peer(void *unused,uint64_t channel)
++{(void)unused;assert(channel && channel<=N);if(channel==fail_resume)return -1;++resumes;return count[channel]?count[channel]--:0;}
++static unsigned state(void *unused,uint64_t channel)
++{(void)unused;assert(channel && channel<=N);return active[channel]?(1|(count[channel]?8|(parked[channel]?4:0):0)):0;}
++static uint64_t clock_now(void *unused){(void)unused;return now;}
++static void request(uint64_t p[32],unsigned stage,uint64_t token,uint64_t cursor)
++{
++    memset(p,0,256);p[0]=3;p[1]=0xd;p[2]=21;p[3]=stage;
++    if(!stage){p[4]=UINT64_MAX-1;p[5]=10;p[6]=0x1000;p[7]=4;p[8]=64;}
++    else {p[4]=token;p[5]=cursor;}
++}
++int main(void)
++{
++    struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
++    struct wine_aros_thread *objects[N];uint64_t handle;
++    assert(wine_aros_threads_init(&threads,&handles,1));
++    for(unsigned i=0;i<N;++i){assert(!wine_aros_thread_prepare(&threads,0,0,objects+i,&handle));assert(wine_aros_thread_bind(&threads,objects[i],i+1,0x201000000ULL+65536*i));active[i+1]=1;}
++    struct wine_aros_tls s={.threads=&threads,.ops={NULL,0x200010000,0x200020000,suspend_peer,resume_peer,state,clock_now}};
++    uint64_t p[32];
++    for(unsigned bad=0;bad<7;++bad){request(p,0,0,0);switch(bad){case 0:p[4]=0;break;case 1:p[5]=9;break;case 2:p[6]=0;break;case 3:p[7]=3;break;case 4:p[8]=1088;break;case 5:p[8]=UINT64_MAX;break;case 6:p[6]=UINT64_MAX-2;break;}wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[0] && !p[1] && !s.head && !suspends);}
++    request(p,0,0,0);wine_aros_tls_dispatch(&s,99,(void *)p);assert(p[0] && !s.head);
++    request(p,0,0,0);wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[0]==0x103 && p[1] && p[2]==0x200010000 && p[3]==0x200020000 && !s.exclusive && !suspends);uint64_t token=p[1];
++    request(p,0,0,0);wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[0] && s.head);
++    request(p,1,token,0);wine_aros_tls_dispatch(&s,2,(void *)p);assert(p[0]==0xc0000008u && !s.exclusive);
++    count[3]=2;parked[3]=1;
++    request(p,1,token,0);wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[0]==0x103 && !p[1] && s.exclusive && suspends==N-1 && count[3]==3);
++    for(unsigned i=1;i<=N;++i)parked[i]=1;
++    request(p,1,token,0);wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[0]==0x103 && p[1]==28);unsigned cursor=28;
++    for(unsigned i=0;i<28;++i)assert(p[4+i] && !(p[4+i]&4095));
++    request(p,1,token,cursor);wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[0]==0x103 && p[1]==N-28 && !resumes);
++    request(p,1,token,N);wine_aros_tls_dispatch(&s,1,(void *)p);assert(!p[0] && !s.exclusive && !s.head && s.completed==1 && resumes==N-1 && count[3]==2);
++    count[3]=0;for(unsigned i=1;i<=N;++i)assert(!count[i]);
++    puts("PASS TLS: validated grants, no premature TEB publication, actual snapshot batching/acknowledgement and balanced counted suspensions");
++    request(p,0,0,0);wine_aros_tls_dispatch(&s,1,(void *)p);token=p[1];
++    request(p,1,token,0);wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[1]==28);
++    request(p,1,token,29);wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[0]==0xc000000du && !s.head && !s.exclusive);
++    request(p,0,0,0);wine_aros_tls_dispatch(&s,1,(void *)p);token=p[1];
++    request(p,1,token,0);wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[1]==28);
++    now=30000000;unsigned previous=resumes;assert(!wine_aros_tls_poll(&s) && s.head && s.exclusive && resumes==previous);
++    active[1]=0;assert(wine_aros_tls_poll(&s) && !s.head && !s.exclusive);active[1]=1;
++    puts("PASS TLS leases: invalid acknowledgements cancel only while caller is stopped; live write-lease timeout fails closed until owner retirement");
++    for(unsigned i=1;i<=N;++i)assert(!count[i]);
++    request(p,0,0,0);wine_aros_tls_dispatch(&s,1,(void *)p);token=p[1];fail_suspend=17;
++    request(p,1,token,0);wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[0] && !s.head && !s.exclusive);fail_suspend=0;
++    for(unsigned i=1;i<=N;++i)assert(!count[i]);
++    request(p,0,0,0);wine_aros_tls_dispatch(&s,1,(void *)p);token=p[1];now+=30000000;assert(wine_aros_tls_poll(&s) && !s.head);
++    request(p,1,token,0);wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[0]==0xc0000008u);
++    request(p,0,0,0);wine_aros_tls_dispatch(&s,1,(void *)p);token=p[1];
++    request(p,1,token,0);wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[1]==28);
++    request(p,3,token,0);wine_aros_tls_dispatch(&s,1,(void *)p);assert(!p[0] && !s.head && !s.exclusive);
++    for(unsigned i=0;i<N;++i)assert(wine_aros_thread_finish(&threads,objects[i],0));
++    assert(wine_aros_tls_destroy(&s) && wine_aros_threads_destroy(&threads) && !handles.objects);
++    puts("PASS TLS rollback: partial freeze failure, unexposed-grant timeout, stale token, explicit cancellation and drained teardown");
++}
+diff --git a/dlls/ntdll/aros/thread.c b/dlls/ntdll/aros/thread.c
+index 60dfd20..902147f 100644
+--- a/dlls/ntdll/aros/thread.c
++++ b/dlls/ntdll/aros/thread.c
+@@ -97,6 +97,17 @@ uint32_t wine_aros_thread_acquire(struct wine_aros_threads *threads,uint64_t han
+     if(thread->references==UINT32_MAX)return NO_MEMORY;
+     ++thread->references;*out=thread;return 0;
+ }
++uint32_t wine_aros_threads_snapshot(struct wine_aros_threads *threads,struct wine_aros_thread_info **out,size_t *count)
++{
++    if(!threads || !out || !count || threads->live_count>SIZE_MAX/sizeof(**out))return INVALID_PARAMETER;
++    size_t n=0;
++    for(struct wine_aros_thread *p=threads->live;p;p=p->next)if(p->bound && !p->info.exited)++n;
++    struct wine_aros_thread_info *info=n?malloc(n*sizeof(*info)):NULL;
++    if(n && !info)return NO_MEMORY;
++    size_t i=0;for(struct wine_aros_thread *p=threads->live;p;p=p->next)
++        if(p->bound && !p->info.exited)info[i++]=p->info;
++    *out=info;*count=n;return 0;
++}
+ int wine_aros_thread_snapshot(const struct wine_aros_thread *thread,struct wine_aros_thread_info *out)
+ {
+     if(!thread || !thread->bound || !out)return 0;
+diff --git a/dlls/ntdll/aros/thread.h b/dlls/ntdll/aros/thread.h
+index e832c1b..eea6c79 100644
+--- a/dlls/ntdll/aros/thread.h
++++ b/dlls/ntdll/aros/thread.h
+@@ -41,6 +41,9 @@ struct wine_aros_thread *wine_aros_thread_by_id(struct wine_aros_threads *,uint6
+  * Acquired references survive public close and registry drain. */
+ uint32_t wine_aros_thread_acquire(struct wine_aros_threads *,uint64_t handle,uint32_t required,struct wine_aros_thread **);
+ void wine_aros_thread_release(struct wine_aros_thread *);
++/* Controller-owned copy of every bound live thread; caller frees the array.
++ * Registry must remain serialized while taking the snapshot. */
++uint32_t wine_aros_threads_snapshot(struct wine_aros_threads *,struct wine_aros_thread_info **,size_t *);
+ int wine_aros_thread_snapshot(const struct wine_aros_thread *,struct wine_aros_thread_info *);
+ int wine_aros_thread_ready(const struct wine_aros_thread *);
+ int wine_aros_thread_is_last(const struct wine_aros_threads *,const struct wine_aros_thread *);
+diff --git a/dlls/ntdll/aros/tls.c b/dlls/ntdll/aros/tls.c
+new file mode 100644
+index 0000000..469c084
+--- /dev/null
++++ b/dlls/ntdll/aros/tls.c
+@@ -0,0 +1,133 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "tls.h"
++#include <stdlib.h>
++#include <string.h>
++#define PENDING 0x103u
++#define INVALID 0xc000000du
++#define BAD_HANDLE 0xc0000008u
++#define UNSUCCESSFUL 0xc0000001u
++#define ACTIVE 1u
++#define PARKED 4u
++#define SUSPENDED 8u
++struct wine_aros_tls_transaction {
++    struct wine_aros_tls_transaction *next;
++    uint64_t channel,token,deadline;
++    struct wine_aros_thread_info *peers;
++    int64_t *suspensions;
++    size_t count,cursor,delivered;
++    unsigned frozen;
++};
++static uint64_t get(const unsigned char *p)
++{uint64_t n=0;for(unsigned i=0;i<8;++i)n|=(uint64_t)p[i]<<(8*i);return n;}
++static void put(unsigned char *p,uint64_t n)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(8*i));}
++static int retire(struct wine_aros_tls *s,struct wine_aros_tls_transaction **slot)
++{
++    struct wine_aros_tls_transaction *t=*slot;
++    int ok=1;
++    for(size_t i=0;i<t->count;++i)if(t->suspensions && t->suspensions[i]>=0) {
++        uint64_t channel=t->peers[i].channel;
++        int64_t prior=s->ops.resume(s->ops.opaque,channel);
++        if(prior<1 && (s->ops.state(s->ops.opaque,channel)&ACTIVE))ok=0;
++    }
++    if(!ok)s->failed_release=1;
++    if(s->exclusive==t)s->exclusive=NULL;
++    *slot=t->next;free(t->suspensions);free(t->peers);free(t);return ok;
++}
++int wine_aros_tls_cancel(struct wine_aros_tls *s,uint64_t channel)
++{
++    if(!s)return 0;
++    struct wine_aros_tls_transaction **p=&s->head;
++    while(*p){if((*p)->channel==channel){if(!retire(s,p))return 0;}else p=&(*p)->next;}
++    return !s->failed_release;
++}
++int wine_aros_tls_destroy(struct wine_aros_tls *s)
++{
++    if(!s)return 0;
++    while(s->head)retire(s,&s->head);
++    return !s->failed_release;
++}
++uint64_t wine_aros_tls_owner(const struct wine_aros_tls *s)
++{return s && s->exclusive?s->exclusive->channel:0;}
++int wine_aros_tls_poll(struct wine_aros_tls *s)
++{
++    if(!s || !s->threads || !s->ops.clock || !s->ops.state)return 0;
++    uint64_t now=s->ops.clock(s->ops.opaque);
++    struct wine_aros_tls_transaction **p=&s->head;
++    while(*p) {
++        struct wine_aros_tls_transaction *t=*p;
++        unsigned active=s->ops.state(s->ops.opaque,t->channel)&ACTIVE;
++        if((now==UINT64_MAX || now>=t->deadline) && active && t->delivered)
++            return 0; /* live guest write lease: fail-stop, never revoke and resume peers */
++        if(now==UINT64_MAX || now>=t->deadline || !wine_aros_thread_by_channel(s->threads,t->channel) || !active)retire(s,p);
++        else p=&t->next;
++    }
++    return !s->failed_release;
++}
++static uint32_t freeze(struct wine_aros_tls *s,struct wine_aros_tls_transaction *t)
++{
++    if(s->exclusive && s->exclusive!=t)return UNSUCCESSFUL;
++    uint32_t status=wine_aros_threads_snapshot(s->threads,&t->peers,&t->count);
++    if(status)return status;
++    t->suspensions=t->count?malloc(t->count*sizeof(*t->suspensions)):NULL;
++    if(!t->suspensions)return 0xc0000017u;
++    for(size_t i=0;i<t->count;++i)t->suspensions[i]=-1;
++    s->exclusive=t;t->frozen=1;
++    for(size_t i=0;i<t->count;++i) {
++        struct wine_aros_thread_info *peer=t->peers+i;
++        if(!peer->teb || (peer->teb&4095) || peer->teb>UINT64_MAX-0x2000)return INVALID;
++        if(peer->channel==t->channel)continue;
++        if(!(s->ops.state(s->ops.opaque,peer->channel)&ACTIVE)){peer->teb=0;continue;}
++        int64_t count=s->ops.suspend(s->ops.opaque,peer->channel);
++        if(count<0) {
++            if(!(s->ops.state(s->ops.opaque,peer->channel)&ACTIVE)){peer->teb=0;continue;}
++            return UNSUCCESSFUL;
++        }
++        t->suspensions[i]=count;
++    }
++    return 0;
++}
++void wine_aros_tls_dispatch(struct wine_aros_tls *s,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t h[9];for(unsigned i=0;i<9;++i)h[i]=get(packet+8*i);
++    uint32_t status=0xc00000bbu;memset(packet,0,256);
++    if(!s || !s->threads || !s->ops.suspend || !s->ops.resume || !s->ops.state || !s->ops.clock ||
++       !s->ops.enter_loader_lock || !s->ops.leave_loader_lock || s->failed_release ||
++       h[0]!=3 || h[1]!=0xd || h[2]!=21)goto done;
++    if(!wine_aros_thread_by_channel(s->threads,channel)){status=BAD_HANDLE;goto done;}
++    if(!h[3]) {
++        if(h[4]!=UINT64_MAX-1 || h[5]!=10)goto done;
++        if(h[7]!=4 || h[8]>=1088){status=INVALID;goto done;}
++        if(!h[6] || h[6]>UINT64_MAX-4){status=0xc0000005u;goto done;}
++        for(struct wine_aros_tls_transaction *t=s->head;t;t=t->next)if(t->channel==channel){status=INVALID;goto done;}
++        uint64_t now=s->ops.clock(s->ops.opaque);
++        if(s->next==UINT64_MAX || now>UINT64_MAX-30000000){status=UNSUCCESSFUL;goto done;}
++        struct wine_aros_tls_transaction *t=calloc(1,sizeof(*t));
++        if(!t){status=0xc0000017u;goto done;}
++        t->channel=channel;t->token=++s->next;t->deadline=now+30000000;t->next=s->head;s->head=t;
++        put(packet+8,t->token);put(packet+16,s->ops.enter_loader_lock);put(packet+24,s->ops.leave_loader_lock);
++        status=PENDING;
++    } else {
++        struct wine_aros_tls_transaction **slot=&s->head;
++        while(*slot && ((*slot)->channel!=channel || (*slot)->token!=h[4]))slot=&(*slot)->next;
++        if(!*slot){status=BAD_HANDLE;goto done;}
++        struct wine_aros_tls_transaction *t=*slot;
++        if(h[3]==3){status=retire(s,slot)?0:UNSUCCESSFUL;goto done;}
++        if(h[3]!=1 || h[5]!=t->cursor+t->delivered){status=INVALID;retire(s,slot);goto done;}
++        if(!t->frozen) {
++            status=freeze(s,t);if(status){retire(s,slot);goto done;}
++        }
++        for(size_t i=0;i<t->count;++i)if(t->peers[i].channel!=channel && t->peers[i].teb) {
++            unsigned state=s->ops.state(s->ops.opaque,t->peers[i].channel);
++            if(!(state&ACTIVE)){t->peers[i].teb=0;continue;}
++            if((state&(PARKED|SUSPENDED))!=(PARKED|SUSPENDED)){status=PENDING;goto done;}
++        }
++        t->cursor+=t->delivered;t->delivered=0;
++        if(t->cursor==t->count){status=retire(s,slot)?0:UNSUCCESSFUL;if(!status)++s->completed;goto done;}
++        size_t n=t->count-t->cursor;if(n>28)n=28;
++        for(size_t i=0;i<n;++i)put(packet+32+8*i,t->peers[t->cursor+i].teb);
++        t->delivered=n;put(packet+8,n);status=PENDING;
++    }
++done:put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/tls.h b/dlls/ntdll/aros/tls.h
+new file mode 100644
+index 0000000..2c3f596
+--- /dev/null
++++ b/dlls/ntdll/aros/tls.h
+@@ -0,0 +1,39 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_TLS_H
++#define WINE_AROS_TLS_H
++#include "thread.h"
++struct wine_aros_tls_transaction;
++struct wine_aros_tls_ops {
++    void *opaque;
++    uint64_t enter_loader_lock,leave_loader_lock;
++    int64_t (*suspend)(void *,uint64_t);
++    int64_t (*resume)(void *,uint64_t);
++    unsigned (*state)(void *,uint64_t);
++    uint64_t (*clock)(void *);
++};
++struct wine_aros_tls {
++    struct wine_aros_threads *threads;
++    struct wine_aros_tls_ops ops;
++    struct wine_aros_tls_transaction *head,*exclusive;
++    uint64_t next,completed;
++    unsigned failed_release;
++};
++/* Protocol21, NtSetInformationThread(0xd): begin stage0 copies index inword8;
++ * h4=-2,h5=ThreadZeroTlsCell10,h6=numeric data pointer,h7=4. PENDING reply:
++ * word1 token,word2/3 real RtlEnter/LeaveCriticalSection addresses. Guest must
++ * acquire PEB.LoaderLock before stage1(token in4, acknowledged cursor in5).
++ * Peers are suspended and PARKED before any numeric TEBs are published.
++ * Collection PENDING replies have count in1 and up to28 TEBs at32; zero count
++ * means wait for park. Acknowledge cleared batches before final SUCCESS.
++ * Stage3 cancels a grant/transaction. Native process must defer all peer work,
++ * thread publication and TEB retirement while exclusive!=NULL. Resume peers
++ * before returning final status; guest releases LoaderLock afterwards. */
++void wine_aros_tls_dispatch(struct wine_aros_tls *,uint64_t,unsigned char [256]);
++/* Poll cancellation/timeout. False means an owned suspension could not be
++ * removed: controller must fail-stop, never silently resume normal dispatch. */
++uint64_t wine_aros_tls_owner(const struct wine_aros_tls *);
++int wine_aros_tls_poll(struct wine_aros_tls *);
++int wine_aros_tls_cancel(struct wine_aros_tls *,uint64_t);
++int wine_aros_tls_destroy(struct wine_aros_tls *);
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

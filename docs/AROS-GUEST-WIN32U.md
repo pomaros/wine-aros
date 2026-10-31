@@ -106,6 +106,7 @@ The class fixture tests two shared owners with actual event rendezvous, refused
 writer acquisition, exclusive ownership after both workers join, refused readers
 while exclusive, and live/idle destruction. Its UTF-8 cases cover accents,
 surrogate pairs, embedded NUL, strict/non-strict malformed input, short output
-and overflow refusal. The DLL load/unload probe is explicit and separate; an
-unimplemented ThreadZeroTlsCell service is retained as failure evidence until
-real process-wide clearing and lifetime synchronization exist.
+and overflow refusal. The DLL load/unload probe is explicit and separate; the
+[process-wide TLS service](AROS-TLS.md) handles ordinary and expansion slots with
+loader-lock ownership, acknowledged peer suspension and mapping leases. The
+load/unload gate is distinct from GUI initialization.

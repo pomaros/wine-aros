@@ -3,6 +3,19 @@
 
 # Journal
 
+## Process TLS and actual Win32u load/unload qualified
+
+Patch0044 implements process-wide ThreadZeroTlsCell through the real loader lock,
+counted peer parking and acknowledged guest stores. HOST rollback/lease tests,
+AROS compilation and ARM64 assembly/layout checks pass. Coherent AROS/QEMU
+qualifies73 clears, ordinary/expansion values in main and two workers, maximum
+index, dirty scalar padding, SIMD/FP/NZCV preservation and actual Win32u
+load/export/RX-query/unload. Classes and W-CON pass with all resources drained.
+The full44-patch replay matches. The genuine GUI diagnostic also reaches
+Win32u init_user's SystemBasicInformation query under independent GDB; no window
+is claimed. See wincompat-aros/docs/desktop/tls-evidence.json and
+ direct-init-evidence.json for identities and scope.
+
 ## Complete Win32u DLL link and native PE-service proofs
 
 Patch0043 resolves PE font/UTF-8 paths, gates optional host-library code and adds

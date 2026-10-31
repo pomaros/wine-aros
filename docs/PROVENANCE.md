@@ -475,3 +475,16 @@ handle transfer is fabricated. No generic POSIX or Apple sources are imported.
 All43 patches replay. The full PE link and separate real Wine service tests are
 recorded in wincompat-aros; clean DLL unload is pending real TLS clearing.
 Private downstream, not submitted upstream.
+
+## Process-wide dynamic TLS
+
+Patch0044 is original John Knipper Wine backend work under LGPL-2.1-or-later.
+Its ABI references are pinned kernelbase/thread.c TlsFree, ntdll/unix/thread.c
+NtSetInformationThread, ntdll/unix/virtual.c virtual_clear_tls_index, loader.c
+LdrShutdownThread and Wine TEB/PEB definitions. It adds registry snapshots,
+channel-bound grants, real counted peer suspension and an acknowledged guest
+write protocol under the real loader lock. SIMD/FP and scalar ABI handling are
+explicit. No Unix signal/memory implementation is copied into the core or MIT
+integration. Native integration owns mapping/retirement deferral. All44 patches
+replay, and HOST/AROS/Wine evidence is recorded by wincompat-aros. Private
+downstream, not submitted upstream. [Contract](AROS-TLS.md).
