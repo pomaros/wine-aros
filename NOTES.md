@@ -32,3 +32,14 @@ Real ntdll NtYieldExecution passes16 calls under coherent two-CPU AROS/QEMU,
 with unknown-service refusal and zero ownership after close. This is not full
 process initialization or console acceptance. [Evidence](docs/dispatch-evidence.json)
 and [ABI/limits](docs/AROS-DISPATCH.md). No external upstream submission.
+
+
+## Native VM ledger prepared
+
+Added second patch for reserve/commit/decommit/full-release bookkeeping with
+native controller callbacks. HOST ASan/UBSan fixture passes, including partial
+commit rollback and failed retirement retaining ownership. AROS object compiles;
+full two-patch replay equals source tree1200ceb0127f3613264c6712828c811e26ace5a9.
+Replay worktree cleaned. [Evidence](docs/virtual-evidence.json). Pointer marshaling,
+controller binding and actual NT/heap execution remain pending; no application
+qualification claim.

@@ -1,2 +1,3 @@
 # Ordered Wine patches against upstream.lock.json
 0001-ntdll-Add-isolated-ARM64-AROS-syscall-transport.patch
+0002-ntdll-track-aros-virtual-memory.patch

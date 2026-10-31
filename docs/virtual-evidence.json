@@ -1,0 +1,34 @@
+{
+  "result": "HOST_PASS_AROS_OBJECT_NOT_EXECUTED",
+  "scope": "Test the Wine AROS reservation ledger on HOST; optionally compile for AROS.",
+  "source_commit": "edf053e7248eb685d3d87f87140b758ea9f0dc30",
+  "receipt": "../wincompat-aros/artifacts/w-con-virtual-bound/result.json",
+  "receipt_sha256": "7257c1d155cc734e6ef4160ac853f1f1134a86109fb82a129bd7bfc5226063ed",
+  "source_hashes": {
+    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/virtual.c": "970869c08065638bfdcb5f7d6702087f8015a5f751f24b004b7d3ae8a999d963",
+    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/virtual.h": "35eef338af0e1667a7588614d534f8617360218967156a010f7f7c41127f7482",
+    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/tests/virtual.c": "c86106d6a3855e39aa9416831ea998d05494a29ad5384fcc7ec5f79d6af4d0b2"
+  },
+  "test_sha256": "09055cbe0d7e82238c498cbd13c29e1066620deaa40b43fea6b4a6c71cc1135f",
+  "aros_object_sha256": "2660b4dc2b8c596dbd625f520ae98f6f0e1f455ff8a29a6b7b7de44a690c8c45",
+  "sdk_source_revision": "ab1924adc2e57eb8e22c30fae43a89277da9c37e",
+  "replay": {
+    "result": "PATCH_REPLAY_PASS_NOT_RUNTIME",
+    "base": "db11d0fe6a169c457e23d007e20404643d067aa8",
+    "source_commit": "edf053e7248eb685d3d87f87140b758ea9f0dc30",
+    "replay_commit": "72b3ce028fa7f6d4271b8effbe97aca8786717fe",
+    "tree": "1200ceb0127f3613264c6712828c811e26ace5a9",
+    "patches": [
+      "/Users/jkn/Source/aros-project/wine-aros/patches/0001-ntdll-Add-isolated-ARM64-AROS-syscall-transport.patch",
+      "/Users/jkn/Source/aros-project/wine-aros/patches/0002-ntdll-track-aros-virtual-memory.patch"
+    ]
+  },
+  "replay_receipt_sha256": "e3aea388f71b1ce74a84df119cfdd1a12dc37466693053d79d5f93b51c40e360",
+  "patch_sha256": "9fc50a44d2ae2204535a963c0e0b2553067dcb1b96b6f1c76c00dfaaf83d96d6",
+  "limits": [
+    "Native controller callbacks mocked on HOST",
+    "AROS object compiled, not executed",
+    "Dispatcher pointer marshalling and native controller callback binding are pending",
+    "No Wine heap or process initialization executed"
+  ]
+}

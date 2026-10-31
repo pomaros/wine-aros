@@ -1,0 +1,375 @@
+From edf053e7248eb685d3d87f87140b758ea9f0dc30 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 09:40:50 +0100
+Subject: [PATCH] ntdll: Track AROS native virtual-memory reservations and
+ retirement
+
+---
+ dlls/ntdll/aros/tests/virtual.c | 111 +++++++++++++++++++
+ dlls/ntdll/aros/virtual.c       | 185 ++++++++++++++++++++++++++++++++
+ dlls/ntdll/aros/virtual.h       |  43 ++++++++
+ 3 files changed, 339 insertions(+)
+ create mode 100644 dlls/ntdll/aros/tests/virtual.c
+ create mode 100644 dlls/ntdll/aros/virtual.c
+ create mode 100644 dlls/ntdll/aros/virtual.h
+
+diff --git a/dlls/ntdll/aros/tests/virtual.c b/dlls/ntdll/aros/tests/virtual.c
+new file mode 100644
+index 0000000..477f160
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/virtual.c
+@@ -0,0 +1,111 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../virtual.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#define START UINT64_C(0x220000000)
++#define PAGE 4096u
++#define COUNT 64u
++struct mock
++{
++    unsigned reserved[COUNT], committed[COUNT], lengths[COUNT];
++    unsigned char data[COUNT][PAGE];
++    unsigned fail_commit, fail_decommit, fail_release, fail_reserve, calls, live;
++};
++static unsigned index_of(uint64_t address)
++{
++    assert(address>=START && address<START+COUNT*PAGE && !(address&(PAGE-1)));
++    return (unsigned)((address-START)/PAGE);
++}
++static int reserve(void *p,uint64_t base,uint64_t size)
++{
++    struct mock *m=p;unsigned i=index_of(base),n=(unsigned)(size/PAGE);
++    assert(n && n<=COUNT-i);
++    if(m->fail_reserve) return 0;
++    for(unsigned j=0;j<n;++j) if(m->reserved[i+j]) return 0;
++    for(unsigned j=0;j<n;++j) m->reserved[i+j]=1;
++    m->lengths[i]=n;++m->live;return 1;
++}
++static int commit(void *p,uint64_t base,unsigned access)
++{
++    struct mock *m=p;unsigned i=index_of(base);assert(m->reserved[i] && !m->committed[i] && access<=3);
++    if (++m->calls==m->fail_commit) return 0;
++    m->committed[i]=access+1;memset(m->data[i],0,PAGE);return 1;
++}
++static int decommit(void *p,uint64_t base)
++{
++    struct mock *m=p;unsigned i=index_of(base);assert(m->committed[i]);
++    if(m->fail_decommit) return 0;
++    m->committed[i]=0;memset(m->data[i],0xa5,PAGE);return 1;
++}
++static int release(void *p,uint64_t base)
++{
++    struct mock *m=p;unsigned i=index_of(base),n=m->lengths[i];assert(n && m->live);
++    if(m->fail_release) return 0;
++    for(unsigned j=0;j<n;++j) {m->reserved[i+j]=0;m->committed[i+j]=0;}
++    m->lengths[i]=0;--m->live;return 1;
++}
++static void init(struct wine_aros_vm *vm,struct mock *m)
++{
++    struct wine_aros_vm_ops ops={m,reserve,commit,decommit,release};
++    memset(vm,0,sizeof(*vm));memset(m,0,sizeof(*m));assert(wine_aros_vm_init(vm,&ops,START,START+COUNT*PAGE));
++}
++int main(void)
++{
++    struct mock m;struct wine_aros_vm vm;uint64_t base,size,other,bytes;
++    init(&vm,&m);base=0;size=2*PAGE;
++    assert(!wine_aros_vm_allocate(&vm,&base,&size,0x2000,4) && base==START && size==2*PAGE && !m.committed[0]);
++    other=base;bytes=size;
++    assert(wine_aros_vm_allocate(&vm,&other,&bytes,0x2000,4)==0xc0000018 && other==base && bytes==size);
++    assert(!wine_aros_vm_allocate(&vm,&base,&size,0x1000,4) && m.committed[0]==4 && m.data[0][0]==0);
++    m.data[0][0]=0x5a;unsigned calls=m.calls;
++    assert(!wine_aros_vm_allocate(&vm,&base,&size,0x1000,4) && m.calls==calls && m.data[0][0]==0x5a);
++    bytes=PAGE;assert(!wine_aros_vm_free(&vm,&base,&bytes,0x4000) && !m.committed[0] && m.committed[1]);
++    assert(!wine_aros_vm_allocate(&vm,&base,&bytes,0x1000,4) && m.data[0][0]==0);
++    other=0;bytes=1;assert(!wine_aros_vm_allocate(&vm,&other,&bytes,0x1000,2) && other==START+65536 && bytes==PAGE);
++    assert(m.committed[16]==2);
++    bytes=0;assert(!wine_aros_vm_free(&vm,&other,&bytes,0x8000) && bytes==PAGE && m.live==1);
++    other=0;bytes=1;assert(!wine_aros_vm_allocate(&vm,&other,&bytes,0x3000,1) && other==START+65536 && m.committed[16]==1);
++    assert(wine_aros_vm_destroy(&vm) && !m.live && !vm.regions);
++    puts("PASS reserve/commit/recommit, independent reservations, reuse and acknowledged release");
++
++    init(&vm,&m);base=START+1;size=PAGE;
++    assert(!wine_aros_vm_allocate(&vm,&base,&size,0x2000,4) && base==START && size==2*PAGE);
++    other=START+PAGE-1;bytes=2;
++    assert(!wine_aros_vm_allocate(&vm,&other,&bytes,0x1000,4) && other==START && bytes==2*PAGE);
++    assert(wine_aros_vm_destroy(&vm));
++    const uint64_t invalid_sizes[]={0,UINT64_MAX};
++    for(unsigned i=0;i<2;++i) {base=0;size=invalid_sizes[i];assert(wine_aros_vm_allocate(&vm,&base,&size,0x3000,4) && !base && size==invalid_sizes[i]);}
++    base=UINT64_MAX-4095;size=8192;assert(wine_aros_vm_allocate(&vm,&base,&size,0x3000,4) && base==UINT64_MAX-4095 && size==8192);
++    base=START-65536;size=PAGE;assert(wine_aros_vm_allocate(&vm,&base,&size,0x3000,4)==0xc0000018 && !m.live);
++    base=0;size=PAGE;assert(wine_aros_vm_allocate(&vm,&base,&size,0x8000,4)==0xc00000bb && !m.live);
++    assert(wine_aros_vm_allocate(&vm,&base,&size,0x3000,0x40)==0xc00000bb && !m.live);
++    puts("PASS rounding, overflow, excluded pool and unsupported-policy refusal");
++
++    init(&vm,&m);base=0;size=3*PAGE;m.fail_commit=2;
++    assert(wine_aros_vm_allocate(&vm,&base,&size,0x3000,4)==0xc0000017 && !base && size==3*PAGE && !m.live && !vm.regions);
++    m.fail_commit=0;assert(!wine_aros_vm_allocate(&vm,&base,&size,0x2000,4));
++    bytes=PAGE;assert(!wine_aros_vm_allocate(&vm,&base,&bytes,0x1000,4));m.data[0][0]=0x5a;
++    m.fail_commit=m.calls+2;bytes=3*PAGE;
++    assert(wine_aros_vm_allocate(&vm,&base,&bytes,0x1000,4)==0xc0000017 && m.live==1 && m.committed[0] && !m.committed[1] && !m.committed[2] && m.data[0][0]==0x5a && !vm.poisoned);
++    m.fail_commit=m.calls+2;m.fail_decommit=1;
++    assert(wine_aros_vm_allocate(&vm,&base,&bytes,0x1000,4)==0xc0000001 && vm.poisoned && m.live==1 && m.committed[1]);
++    m.fail_release=1;assert(!wine_aros_vm_destroy(&vm) && vm.regions && m.live==1);
++    m.fail_release=0;assert(wine_aros_vm_destroy(&vm) && !vm.regions && !m.live);
++    puts("PASS commit rollback preserves preexisting bytes; failed retirement retains ownership for retry");
++    init(&vm,&m);m.fail_reserve=1;base=0;size=PAGE;
++    assert(wine_aros_vm_allocate(&vm,&base,&size,0x3000,4)==0xc0000017 && !vm.regions && !m.live && !base);
++    m.fail_reserve=0;m.fail_commit=2;m.fail_release=1;size=2*PAGE;
++    assert(wine_aros_vm_allocate(&vm,&base,&size,0x3000,4)==0xc0000001 && !base && size==2*PAGE && vm.poisoned && m.live);
++    m.fail_release=0;assert(wine_aros_vm_destroy(&vm) && !m.live);
++    init(&vm,&m);base=0;size=COUNT*PAGE;
++    assert(!wine_aros_vm_allocate(&vm,&base,&size,0x2000,4));
++    struct wine_aros_vm_ops ops={&m,reserve,commit,decommit,release};
++    assert(!wine_aros_vm_init(&vm,&ops,START,START+COUNT*PAGE) && m.live==1);
++    other=0;bytes=PAGE;assert(wine_aros_vm_allocate(&vm,&other,&bytes,0x2000,4)==0xc0000017 && !other && bytes==PAGE);
++    bytes=0;assert(!wine_aros_vm_free(&vm,&base,&bytes,0x4000) && bytes==COUNT*PAGE);
++    assert(wine_aros_vm_destroy(&vm) && !m.live);
++    puts("PASS admission failure, pool exhaustion and live-ledger reinitialization refusal");
++    return 0;
++}
+diff --git a/dlls/ntdll/aros/virtual.c b/dlls/ntdll/aros/virtual.c
+new file mode 100644
+index 0000000..4fe5961
+--- /dev/null
++++ b/dlls/ntdll/aros/virtual.c
+@@ -0,0 +1,185 @@
++/* AROS native virtual-memory service.
++ * Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * This library is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License as published by
++ * the Free Software Foundation; either version 2.1, or any later version.
++ * This library is distributed WITHOUT ANY WARRANTY; without even the implied
++ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See COPYING.LIB for details.
++ */
++#include "virtual.h"
++#include <stdlib.h>
++#include <string.h>
++#define PAGE UINT64_C(4096)
++#define GRANULE UINT64_C(65536)
++#define SUCCESS UINT32_C(0)
++#define INVALID_PARAMETER UINT32_C(0xc000000d)
++#define NO_MEMORY UINT32_C(0xc0000017)
++#define CONFLICT UINT32_C(0xc0000018)
++#define NOT_ALLOCATED UINT32_C(0xc00000a0)
++#define NOT_SUPPORTED UINT32_C(0xc00000bb)
++#define UNSUCCESSFUL UINT32_C(0xc0000001)
++#define MEM_COMMIT 0x1000u
++#define MEM_RESERVE 0x2000u
++#define MEM_DECOMMIT 0x4000u
++#define MEM_RELEASE 0x8000u
++struct wine_aros_vm_region
++{
++    struct wine_aros_vm_region *next;
++    uint64_t base, size;
++    unsigned char pages[]; /* zero = reserved; otherwise native permission + 1 */
++};
++static int round_range(uint64_t address,uint64_t bytes,uint64_t alignment,uint64_t *base,uint64_t *size)
++{
++    uint64_t end;
++    if (!bytes || bytes>UINT64_MAX-address || address+bytes>UINT64_MAX-(PAGE-1)) return 0;
++    end=(address+bytes+PAGE-1)&~(PAGE-1);
++    *base=address&~(alignment-1);*size=end-*base;return 1;
++}
++static int permissions(uint32_t protection,unsigned *access)
++{
++    switch (protection)
++    {
++    case 1: *access=0;return 1; /* PAGE_NOACCESS */
++    case 2: *access=1;return 1; /* PAGE_READONLY */
++    case 4: *access=3;return 1; /* PAGE_READWRITE */
++    default: return 0; /* executable/guard/cache policies need their own path */
++    }
++}
++int wine_aros_vm_init(struct wine_aros_vm *vm,const struct wine_aros_vm_ops *ops,uint64_t begin,uint64_t end)
++{
++    if (!vm || vm->regions || !ops || !ops->reserve || !ops->commit || !ops->decommit || !ops->release ||
++        !begin || begin>=end || ((begin|end)&(GRANULE-1))) return 0;
++    *vm=(struct wine_aros_vm){.ops=*ops,.begin=begin,.end=end};return 1;
++}
++static struct wine_aros_vm_region *containing(struct wine_aros_vm *vm,uint64_t base,uint64_t size)
++{
++    for (struct wine_aros_vm_region *r=vm->regions;r;r=r->next)
++        if (base>=r->base && base-r->base<r->size && size<=r->size-(base-r->base)) return r;
++    return NULL;
++}
++static void unlink_region(struct wine_aros_vm *vm,struct wine_aros_vm_region *r)
++{
++    struct wine_aros_vm_region **p=&vm->regions;
++    while (*p!=r) p=&(*p)->next;
++    *p=r->next;free(r);
++}
++static int release_region(struct wine_aros_vm *vm,struct wine_aros_vm_region *r)
++{
++    if (!vm->ops.release(vm->ops.opaque,r->base)) { vm->poisoned=1;return 0; }
++    unlink_region(vm,r);return 1;
++}
++static int choose_address(struct wine_aros_vm *vm,uint64_t size,uint64_t *base)
++{
++    uint64_t cursor=vm->begin;
++    for (struct wine_aros_vm_region *r=vm->regions;r;r=r->next)
++    {
++        if (cursor<=r->base && size<=r->base-cursor) break;
++        if (r->base+r->size>UINT64_MAX-(GRANULE-1)) return 0;
++        cursor=(r->base+r->size+GRANULE-1)&~(GRANULE-1);
++    }
++    if (cursor>=vm->end || size>vm->end-cursor) return 0;
++    *base=cursor;return 1;
++}
++uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_t *size_ptr,
++                              uint32_t type,uint32_t protection)
++{
++    uint64_t base,size;unsigned access;int created=0;
++    struct wine_aros_vm_region *r;
++    if (!vm || !base_ptr || !size_ptr || base_ptr==size_ptr) return INVALID_PARAMETER;
++    if (vm->poisoned) return UNSUCCESSFUL;
++    if (!type || (type&~(MEM_RESERVE|MEM_COMMIT)) || !permissions(protection,&access)) return NOT_SUPPORTED;
++    /* MEM_COMMIT with a null base implicitly reserves a new allocation. */
++    if (!*base_ptr) type|=MEM_RESERVE;
++    if (!round_range(*base_ptr,*size_ptr,(type&MEM_RESERVE)?GRANULE:PAGE,&base,&size)) return INVALID_PARAMETER;
++    if (type&MEM_RESERVE)
++    {
++        if (!base && !choose_address(vm,size,&base)) return NO_MEMORY;
++        if (base<vm->begin || base>=vm->end || size>vm->end-base) return CONFLICT;
++        struct wine_aros_vm_region **link=&vm->regions;
++        while (*link && (*link)->base<base)
++        {
++            if (base-(*link)->base<(*link)->size) return CONFLICT;
++            link=&(*link)->next;
++        }
++        if (*link && size>(*link)->base-base) return CONFLICT;
++        if (size/PAGE>SIZE_MAX-sizeof(*r) || !(r=calloc(1,sizeof(*r)+(size_t)(size/PAGE)))) return NO_MEMORY;
++        r->base=base;r->size=size;
++        if (!vm->ops.reserve(vm->ops.opaque,base,size)) { free(r);return NO_MEMORY; }
++        r->next=*link;*link=r;created=1;
++    }
++    else if (!(r=containing(vm,base,size))) return CONFLICT;
++    if (type&MEM_COMMIT)
++    {
++        size_t first=(size_t)((base-r->base)/PAGE),count=(size_t)(size/PAGE),done=0;
++        unsigned char *before=malloc(count);
++        if (!before)
++        {
++            if (created && !release_region(vm,r)) return UNSUCCESSFUL;
++            return NO_MEMORY;
++        }
++        memcpy(before,r->pages+first,count);
++        for (;done<count;++done)
++        {
++            if (r->pages[first+done]) continue;
++            if (!vm->ops.commit(vm->ops.opaque,base+done*PAGE,access)) break;
++            r->pages[first+done]=(unsigned char)(access+1);
++        }
++        if (done!=count)
++        {
++            if (created) release_region(vm,r);
++            else while (done)
++            {
++                --done;
++                if (before[done]) continue;
++                if (vm->ops.decommit(vm->ops.opaque,base+done*PAGE)) r->pages[first+done]=0;
++                else vm->poisoned=1;
++            }
++            free(before);return vm->poisoned?UNSUCCESSFUL:NO_MEMORY;
++        }
++        free(before);
++    }
++    *base_ptr=base;*size_ptr=size;return SUCCESS;
++}
++uint32_t wine_aros_vm_free(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_t *size_ptr,uint32_t type)
++{
++    uint64_t base,size;struct wine_aros_vm_region *r;
++    if (!vm || !base_ptr || !size_ptr || base_ptr==size_ptr) return INVALID_PARAMETER;
++    if (vm->poisoned) return UNSUCCESSFUL;
++    if (type==MEM_RELEASE)
++    {
++        if (*size_ptr) return INVALID_PARAMETER;
++        if (!(r=containing(vm,*base_ptr,1)) || r->base!=*base_ptr) return NOT_ALLOCATED;
++        size=r->size;
++        if (!release_region(vm,r)) return UNSUCCESSFUL;
++        *size_ptr=size;return SUCCESS;
++    }
++    if (type!=MEM_DECOMMIT) return NOT_SUPPORTED;
++    /* A zero size decommits the whole allocation only at its original base. */
++    if (!*size_ptr)
++    {
++        if (!(r=containing(vm,*base_ptr,1)) || r->base!=*base_ptr) return NOT_ALLOCATED;
++        base=r->base;size=r->size;
++    }
++    else
++    {
++        if (!round_range(*base_ptr,*size_ptr,PAGE,&base,&size)) return INVALID_PARAMETER;
++        if (!(r=containing(vm,base,size))) return NOT_ALLOCATED;
++    }
++    size_t first=(size_t)((base-r->base)/PAGE),count=(size_t)(size/PAGE);
++    for (size_t i=0;i<count;++i)
++    {
++        if (!r->pages[first+i]) continue;
++        if (!vm->ops.decommit(vm->ops.opaque,base+i*PAGE)) { vm->poisoned=1;return UNSUCCESSFUL; }
++        r->pages[first+i]=0;
++    }
++    *base_ptr=base;*size_ptr=size;return SUCCESS;
++}
++int wine_aros_vm_destroy(struct wine_aros_vm *vm)
++{
++    if (!vm) return 0;
++    while (vm->regions) if (!release_region(vm,vm->regions)) return 0;
++    return 1;
++}
+diff --git a/dlls/ntdll/aros/virtual.h b/dlls/ntdll/aros/virtual.h
+new file mode 100644
+index 0000000..76cc11d
+--- /dev/null
++++ b/dlls/ntdll/aros/virtual.h
+@@ -0,0 +1,43 @@
++/* AROS native virtual-memory service.
++ * Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef WINE_AROS_VIRTUAL_H
++#define WINE_AROS_VIRTUAL_H
++#include <stdint.h>
++#include <stddef.h>
++
++/* All callbacks execute on the domain's native controller. Addresses are
++ * numeric guest VAs, never pointers to dereference in the native root.
++ * reserve/commit are failure-atomic; release acknowledges complete retirement.
++ * commit supplies a zero-filled page. No callback may reenter this ledger. */
++struct wine_aros_vm_ops
++{
++    void *opaque;
++    int (*reserve)(void *, uint64_t, uint64_t);
++    int (*commit)(void *, uint64_t, unsigned);
++    int (*decommit)(void *, uint64_t);
++    int (*release)(void *, uint64_t);
++};
++struct wine_aros_vm_region;
++struct wine_aros_vm
++{
++    struct wine_aros_vm_ops ops;
++    struct wine_aros_vm_region *regions;
++    uint64_t begin, end;
++    unsigned poisoned;
++};
++/* The pool excludes all loader/TEB/mailbox mappings owned outside this ledger.
++ * begin/end are 64KiB aligned. One native controller serializes all operations.
++ * Initialize zeroed storage only; live records must be destroyed before reuse. */
++int wine_aros_vm_init(struct wine_aros_vm *, const struct wine_aros_vm_ops *, uint64_t, uint64_t);
++/* base/size point to trusted native staging, not to Windows memory. Outputs
++ * remain unchanged on failure. Only current-process, ZeroBits=0 callers are
++ * admitted by the surrounding NT adapter. Unsupported flags never succeed. */
++uint32_t wine_aros_vm_allocate(struct wine_aros_vm *, uint64_t *base, uint64_t *size,
++                              uint32_t type, uint32_t protection);
++uint32_t wine_aros_vm_free(struct wine_aros_vm *, uint64_t *base, uint64_t *size, uint32_t type);
++/* Retain records on failed release; caller can retry even after poison.
++ * Returns one only when every native reservation was acknowledged released. */
++int wine_aros_vm_destroy(struct wine_aros_vm *);
++#endif
+-- 
+2.50.1 (Apple Git-155)
+

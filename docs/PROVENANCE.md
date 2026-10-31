@@ -32,3 +32,15 @@ transport, preserving Wine's two return addresses. It does not implement Wine
 process initialization or arbitrary NT services. See [the ABI](AROS-DISPATCH.md).
 Upstream disposition: private PomAROS experiment, not submitted upstream.
 Replay and runtime validation are recorded separately in dispatch-evidence.json.
+
+
+## Native reservation ledger
+
+Patch0002 adds the AROS virtual-memory ledger and its HOST fixture. Original
+Wine-backend work by John Knipper under LGPL-2.1-or-later, following the existing
+Wine project's licensing. The NT allocation/deallocation contract was checked
+against the pinned dlls/ntdll/unix/virtual.c and heap.c. No Unix platform code is
+copied into the generic AROS core or MIT runtime. Native memory operations stay
+in the core; the ledger owns Wine-specific allocation state and failure policy.
+[Contract and limits](AROS-VIRTUAL.md), [HOST/replay evidence](virtual-evidence.json).
+Private downstream preparation, not submitted upstream and not guest-qualified.
