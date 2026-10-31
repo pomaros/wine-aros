@@ -123,3 +123,43 @@ The Windows fixture crosses name/data packet boundaries, collects long success
 and overflow results, checks case folding, replacement and denied writes, then
 runs TLS/class/Win32u/W-CON regression. Evidence belongs in wincompat-aros
  docs/desktop/registry-values-evidence.json.
+
+
+## Key metadata and enumeration
+
+Protocol27 implements NtQueryKey and NtEnumerateKey over the owned key tree.
+The request carries handle, DWORD index/class, output address, DWORD capacity
+and required-length address. Basic, Node, Full, Name and Cached information use
+the pinned Windows layouts. Enumeration requires KEY_ENUMERATE_SUB_KEYS;
+querying metadata requires a valid key without an additional query-value grant.
+An index of UINT32_MAX returns NO_MORE_ENTRIES before handle validation, as in
+the pinned NT frontend. Other out-of-range indices and invalid handles preserve
+both output and required length. Unsupported classes return INVALID_PARAMETER.
+
+Stored ASCII names preserve their creation spelling while lookup remains case
+insensitive. Direct children are enumerated in case-insensitive lexical order;
+subkey/value counts, maximum name/data lengths and full names derive from actual
+owned records. Nonempty creation classes remain unsupported, so class lengths
+and maximum class lengths are zero and absent class offsets are UINT32_MAX.
+LastWriteTime is retained at provisioning/creation/value replacement. Creating a
+child updates its parent. The native controller installs CLOCK_REALTIME before
+provisioning, using the same checked Windows1601 conversion as NtQuerySystemTime.
+A failed clock read prevents the mutation. Legacy HOST fixtures without a clock
+can exercise existing value APIs but metadata explicitly refuses that profile.
+
+Replies share the immutable224-byte collection contract with value queries;
+protocol22 continuation additionally binds the original NT service, preventing
+cross-service snapshot collection. Snapshot ownership survives public handle
+close and is released on completion/cancellation/thread retirement. Successful
+selection writes the fitting prefix and required total before reporting short
+buffer status. Basic/Node NameLength describes the returned name prefix,
+including an odd byte, matching the pinned Wine frontend/server path. Cached
+information uses its complete padded structure size. Required-length aliases
+with copied output are refused; arbitrary pointer faults require the separate
+Windows exception bridge.
+
+The HOST metadata fixture covers case, actual counts/order, mutation clocks,
+clock failure, rights, short/error outputs and channel/service-bound snapshots.
+Windows checks include native time bounds, metadata through real DLL exports,
+384-byte enumeration and odd-length overflow replies. Qualification evidence
+belongs in wincompat-aros/docs/desktop/key-metadata-evidence.json.

@@ -633,3 +633,13 @@ mutex ownership. Names use the established copied protocol and real directory
 metadata. No external patch imported and no upstream submission. HOST,
 PE/layout/AROS compilation, full replay, real Windows workers and GUI boundary
 inspection are recorded separately from presentation/editor qualification.
+
+
+## Native key metadata and modification timestamps
+
+Patch0059 is John Knipper's LGPL-2.1-or-later backend/ARM64 bridge. Contracts
+were inspected in pinned ntdll/unix/registry.c enumerate_key, server/registry.c
+enum_key/touch_key and ntdll/tests/reg.c. No external patch imported; no upstream
+submission. Metadata derives from owned records and a native clock provider;
+clock conversion is shared with the qualified realtime API. HOST, layout,
+AROS compilation, full replay and real Windows/QEMU evidence are distinct.
