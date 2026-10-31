@@ -682,3 +682,13 @@ set_value, server/object.c lookup_named_object, ntdll/unix/registry.c NtOpenKeyE
 and ntdll/tests/reg.c symbolic-link cases. No external patch imported and no
 upstream submission. Targets and handles remain owned native records; no dummy
 adapter keys or GUIDs are supplied by the compatibility backend.
+
+
+## Registry value deletion
+
+Patch0064 is John Knipper's LGPL-2.1-or-later native backend/ARM64 bridge.
+Pinned contracts are ntdll/unix/registry.c NtDeleteValueKey and server/registry.c
+delete_key_value/delete_value. It uses owned counted names, genuine value
+accounting and the native timestamp provider; no external patch imported and
+no upstream submission. HOST snapshot interleaving and actual Windows deletion
+have separate evidence.

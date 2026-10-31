@@ -1,0 +1,180 @@
+From 4f72551fd06b5d020d90b9e626376c825a3ce318 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 00:29:11 +0100
+Subject: [PATCH] ntdll: Delete owned AROS registry values without invalidating
+ snapshots.
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S        |  9 ++++
+ dlls/ntdll/aros/registry.c              | 12 ++++-
+ dlls/ntdll/aros/registry.h              |  2 +-
+ dlls/ntdll/aros/tests/registry-delete.c | 61 +++++++++++++++++++++++++
+ dlls/ntdll/aros/tests/registry-links.c  |  7 +++
+ 5 files changed, 89 insertions(+), 2 deletions(-)
+ create mode 100644 dlls/ntdll/aros/tests/registry-delete.c
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 002b15c..ddeee2c 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -359,6 +359,11 @@ __wine_aros_dispatcher:
+     mov x12, x1
+     b .Laros_name_begin
+ .Laros_not_value_set:
++    cmp x8, #0x8f /* NtDeleteValueKey: copied counted name, status only. */
++    b.ne .Laros_not_value_delete
++    mov x12, x1
++    b .Laros_name_begin
++.Laros_not_value_delete:
+     cmp x8, #0x58 /* NtOpenDirectoryObject */
+     b.eq .Laros_key_open
+     cmp x8, #0x37 /* NtOpenSection */
+@@ -1287,6 +1292,8 @@ __wine_aros_dispatcher:
+     str w10, [x13]
+     b .Laros_value_reply_setup
+ .Laros_not_atom_reply:
++    cmp x8, #0x8f
++    b.eq .Laros_name_reply
+     cmp x8, #0x7e
+     b.eq .Laros_name_reply
+     cmp x8, #0xb4
+@@ -1332,6 +1339,8 @@ __wine_aros_dispatcher:
+     str x10, [x12]
+     b 4f
+ .Laros_not_mutant_handle_reply:
++    cmp x8, #0x8f
++    b.eq 4f
+     cmp x8, #0x60
+     b.eq 4f
+     cmp x8, #0x17
+diff --git a/dlls/ntdll/aros/registry.c b/dlls/ntdll/aros/registry.c
+index 378c99d..8336983 100644
+--- a/dlls/ntdll/aros/registry.c
++++ b/dlls/ntdll/aros/registry.c
+@@ -173,7 +173,7 @@ void wine_aros_registry_dispatch_channel(struct wine_aros_registry *r,uint64_t c
+ {
+     uint32_t status=0xc00000bbu;char *name=NULL;const uint64_t *h=in->header;
+     memset(reply,0,256);
+-    if(!channel || !r->handles || h[0]!=3 || h[2]!=6 || (h[1]!=0x12 && h[1]!=0x17 && h[1]!=0x1d && h[1]!=0xb0 && h[1]!=0x60))goto done;
++    if(!channel || !r->handles || h[0]!=3 || h[2]!=6 || (h[1]!=0x12 && h[1]!=0x17 && h[1]!=0x1d && h[1]!=0xb0 && h[1]!=0x60 && h[1]!=0x8f))goto done;
+     struct wine_aros_name part=*in;
+     if(h[1]==0x60) {
+         if(h[11]>65534 || (h[11]&1) || h[9]>65534 || h[11]+h[9]!=in->length || h[14]!=in->length) {status=0xc000000du;goto done;}
+@@ -243,6 +243,16 @@ void wine_aros_registry_dispatch_channel(struct wine_aros_registry *r,uint64_t c
+     } else {
+         struct key *key=wine_aros_handle_get(r->handles,h[4],WINE_AROS_KEY);
+         if(!key) {status=0xc0000008u;goto done;}
++        if(h[1]==0x8f) {
++            if(!(key->access&2)) {status=0xc0000022u;goto done;}
++            struct value **slot=&key->node->values;
++            while(*slot && compare((*slot)->name,name))slot=&(*slot)->next;
++            if(!*slot) {status=0xc0000034u;goto done;}
++            uint64_t modified;if(!timestamp(r,&modified)) {status=0xc0000001u;goto done;}
++            struct value *v=*slot;*slot=v->next;
++            r->value_bytes-=strlen(v->name)+1+v->length;key->node->modified=modified;
++            free(v->name);free(v->data);free(v);status=0;goto done;
++        }
+         if(h[1]==0x60) {
+             if(!(key->access&2)) {status=0xc0000022u;goto done;}
+             if(h[6] || h[7]>UINT32_MAX)goto done;
+diff --git a/dlls/ntdll/aros/registry.h b/dlls/ntdll/aros/registry.h
+index cd821fc..8686257 100644
+--- a/dlls/ntdll/aros/registry.h
++++ b/dlls/ntdll/aros/registry.h
+@@ -32,7 +32,7 @@ int wine_aros_registry_key_access(struct wine_aros_registry *,const char *key,ui
+ int wine_aros_registry_dword(struct wine_aros_registry *,const char *key,const char *value,uint32_t data);
+ void wine_aros_registry_destroy(struct wine_aros_registry *);
+ /* Complete protocol6 name from admitted transport. NtOpenKey, NtOpenKeyEx(normal/open-link options), NtCreateKey(normal/volatile/link creation) and
+- * NtSetValueKey (copied raw bytes) and NtQueryValueKey(KeyValuePartialInformation).
++ * NtSetValueKey (copied raw bytes), NtDeleteValueKey and NtQueryValueKey(KeyValuePartialInformation).
+  * Values <=65534 bytes; resident names/data <=4MiB; at most4096 values.
+  * Query packets return status/required/copied/token then224 immutable bytes. */
+ void wine_aros_registry_dispatch(struct wine_aros_registry *,const struct wine_aros_name *,unsigned char reply[256]);
+diff --git a/dlls/ntdll/aros/tests/registry-delete.c b/dlls/ntdll/aros/tests/registry-delete.c
+new file mode 100644
+index 0000000..4619ee9
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/registry-delete.c
+@@ -0,0 +1,61 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../registry.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++static uint64_t ticks=133000000000000000ULL;static int failed;
++static int clock_read(void *unused,uint64_t *out) {(void)unused;*out=ticks;return !failed;}
++static uint64_t get(const void *p) {uint64_t v;memcpy(&v,p,8);return v;}
++static unsigned get32(const void *p) {unsigned v;memcpy(&v,p,4);return v;}
++static void call(struct wine_aros_registry *r,uint64_t channel,const uint64_t h[16],const char *name,const unsigned char *data,size_t length,unsigned char reply[256])
++{
++    struct wine_aros_name n={0};size_t bytes=strlen(name)*2;n.length=bytes+length;n.bytes=calloc(1,n.length+1);assert(n.bytes);
++    for(size_t i=0;i<bytes/2;++i)n.bytes[2*i]=(unsigned char)name[i];if(length)memcpy(n.bytes+bytes,data,length);
++    memcpy(n.header,h,128);if(h[1]==0x60) {n.header[9]=length;n.header[11]=bytes;n.header[14]=n.length;}
++    wine_aros_registry_dispatch_channel(r,channel,&n,reply);free(n.bytes);
++}
++static uint64_t open_key(struct wine_aros_registry *r,const char *path,unsigned rights)
++{
++    uint64_t h[16]={3,0xb0,6,0,0x1000,rights};unsigned char reply[256];call(r,7,h,path,NULL,0,reply);assert(!get(reply));return get(reply+8);
++}
++static unsigned values(struct wine_aros_registry *r,uint64_t key,uint64_t expected_time)
++{
++    uint64_t h[32]={3,0x16,27,0,key,0,2,0x2000,44,0x3000};wine_aros_registry_metadata(r,7,(void *)h);
++    assert(!h[0] && get((unsigned char *)h+32)==expected_time);return get32((unsigned char *)h+64);
++}
++int main(void)
++{
++    struct wine_aros_handles handles={0};struct wine_aros_registry r={0};unsigned char reply[256];
++    const char *path="\\Registry\\User\\Delete";
++    assert(wine_aros_registry_init(&r,&handles));assert(wine_aros_registry_clock(&r,NULL,clock_read));
++    assert(wine_aros_registry_key(&r,path) && wine_aros_registry_key_access(&r,path,0xf003f));
++    assert(wine_aros_registry_dword(&r,path,"Alpha",1) && wine_aros_registry_dword(&r,path,"",42));
++    uint64_t key=open_key(&r,path,0xf003f),readonly=open_key(&r,path,1),h[16]={3,0x8f,6,0,readonly};
++    size_t baseline=r.value_bytes;assert(values(&r,key,ticks)==2);
++    call(&r,8,h,"Alpha",NULL,0,reply);assert(get(reply)==0xc0000022u && r.value_bytes==baseline);
++    h[4]=0;call(&r,8,h,"Alpha",NULL,0,reply);assert(get(reply)==0xc0000008u);
++    h[4]=key;call(&r,8,h,"Absent",NULL,0,reply);assert(get(reply)==0xc0000034u && r.value_bytes==baseline);
++    failed=1;call(&r,8,h,"Alpha",NULL,0,reply);assert(get(reply)==0xc0000001u && r.value_bytes==baseline);failed=0;
++    assert(values(&r,key,ticks)==2);
++    ticks+=100;call(&r,8,h,"aLPHa",NULL,0,reply);assert(!get(reply) && r.value_bytes==baseline-10 && values(&r,key,ticks)==1);
++    for(unsigned i=8;i<256;++i)assert(!reply[i]);
++    call(&r,8,h,"Alpha",NULL,0,reply);assert(get(reply)==0xc0000034u);
++    unsigned char original[513],assembled[525];for(unsigned i=0;i<sizeof(original);++i)original[i]=(unsigned char)(i*23);
++    uint64_t set[16]={3,0x60,6,0,key,0,0,3};call(&r,8,set,"Long",original,sizeof(original),reply);assert(!get(reply));
++    uint64_t query[16]={3,0x17,6,0,key,0,2,0x2000,525,0x3000};call(&r,7,query,"Long",NULL,0,reply);
++    assert(!get(reply) && r.query_count==1);uint64_t token=get(reply+24);memcpy(assembled,reply+32,224);
++    call(&r,8,h,"LONG",NULL,0,reply);assert(!get(reply) && r.query_count==1 && r.value_bytes==5);
++    call(&r,8,query,"Long",NULL,0,reply);assert(get(reply)==0xc0000034u && r.query_count==1);
++    for(size_t cursor=224;cursor<sizeof(assembled);cursor+=224) {
++        uint64_t fetch[32]={3,0x17,22,0,token,cursor};memcpy(reply,fetch,256);wine_aros_registry_fetch(&r,7,reply);
++        assert(!get(reply) && get(reply+8)==sizeof(assembled));size_t n=sizeof(assembled)-cursor;if(n>224)n=224;
++        memcpy(assembled+cursor,reply+32,n);
++    }
++    assert(!r.query_count && get32(assembled+8)==513 && !memcmp(assembled+12,original,513));
++    call(&r,8,h,"",NULL,0,reply);assert(!get(reply) && !r.value_bytes && !values(&r,key,ticks));
++    call(&r,8,h,"",NULL,0,reply);assert(get(reply)==0xc0000034u);
++    wine_aros_registry_destroy(&r);wine_aros_handles_destroy(&handles);assert(!r.nodes && !r.queries && !r.query_count && !r.value_bytes);
++    puts("PASS registry value deletion: rights/absence/default/case, failure-atomic clock/accounting, metadata and live immutable snapshot across another channel's deletion");
++}
+diff --git a/dlls/ntdll/aros/tests/registry-links.c b/dlls/ntdll/aros/tests/registry-links.c
+index 8dbd1e8..29d0d84 100644
+--- a/dlls/ntdll/aros/tests/registry-links.c
++++ b/dlls/ntdll/aros/tests/registry-links.c
+@@ -74,6 +74,13 @@ int main(void)
+     assert(named(&r,0x1d,root,"Alias\\Denied",0,0,&alias)==0xc0000022u);
+     assert(!target(&r,a,"SymbolicLinkValue",6,two,0)); /* REG_LINK on normal key is only data. */
+     assert(!named(&r,0x12,root,"One",0,0,&alias) && marker(&r,alias)==1);
++    struct wine_aros_name deletion={0};unsigned char deletion_reply[256];
++    const char *symbol="SymbolicLinkValue";deletion.length=strlen(symbol)*2;deletion.bytes=calloc(1,deletion.length);assert(deletion.bytes);
++    for(size_t j=0;j<deletion.length/2;++j)deletion.bytes[2*j]=(unsigned char)symbol[j];
++    deletion.header[0]=3;deletion.header[1]=0x8f;deletion.header[2]=6;deletion.header[4]=link;
++    wine_aros_registry_dispatch_channel(&r,8,&deletion,deletion_reply);free(deletion.bytes);assert(!get(deletion_reply));
++    assert(named(&r,0x12,root,"Alias",0,0,&alias)==0xc0000034u && !alias);
++    assert(!named(&r,0x12,root,"Alias",0x100,0,&alias) && marker(&r,old)==1);
+     wine_aros_registry_destroy(&r);wine_aros_handles_destroy(&handles);assert(!r.nodes && !r.queries);
+     puts("PASS registry links: volatile creation/collision, OPENLINK versus ignored OPEN_LINK, retargeted and retained handles, intermediate/create-through paths, malformed/dangling/cyclic targets, target rights and normal REG_LINK data");
+ }
+-- 
+2.54.0 (Apple Git-157)
+

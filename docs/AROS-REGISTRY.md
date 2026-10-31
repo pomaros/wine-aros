@@ -219,3 +219,24 @@ checks exercise creation, OPENLINK versus OPEN_LINK, copied target values,
 retargeted handles, intermediate traversal, collision and cycle refusal.
 This is process-owned registry behavior; cross-process registry persistence and
 links into other NT object namespaces are separate work.
+
+
+## Value deletion
+
+NtDeleteValueKey uses the existing copied counted-name protocol6 and returns
+status only. It requires a live typed key and KEY_SET_VALUE. Lookup is case
+insensitive and includes the default empty value name. Missing names return
+OBJECT_NAME_NOT_FOUND; invalid handles and denied access preserve storage.
+A successful clock sample is required before mutation in a clock-bound profile.
+The value is unlinked, its name/data storage accounted and freed, and the key's
+LastWriteTime updated. A failed clock read leaves the value, timestamp and byte
+accounting intact. There is no implicit creation or absent-value success.
+
+Deleting SymbolicLinkValue leaves the link node present with no destination;
+following it fails until another target is set. Handles previously opened to
+its target remain valid. Immutable query snapshots own their copied bytes and
+survive deletion from another channel, completing through their original token.
+The HOST fixture verifies those interleavings and failure cases. Actual Windows
+checks a260-byte counted name,513-byte data, case/default values, actual time
+bounds, rights/absence, and deleted-link behavior before the original console
+regressions. Key deletion is a separate operation.
