@@ -442,3 +442,13 @@ implementation belongs to wincompat-aros; no core or Apple code is imported.
 HOST sanitizers, AROS object compilation, complete40-patch replay and runtime
 receipts are recorded in wincompat-aros/docs/desktop/shared-view-evidence.json.
 Private PomAROS downstream; not submitted upstream.
+
+## Shared class objects
+
+Patch0041 is original John Knipper Wine backend work under LGPL-2.1-or-later.
+The ABI and ownership references are pinned server/class.c, server/mapping.c,
+server/file.h, dlls/win32u/winstation.c and include/wine/server_protocol.h.
+It adds class metadata, user-atom ownership helpers and native shared publication;
+no Unix server process or Apple source is copied into the MIT integration/core.
+Private downstream, not submitted upstream. [Contract](AROS-CLASSES.md);
+HOST/AROS/replay/runtime evidence lives in wincompat-aros.

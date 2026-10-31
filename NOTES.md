@@ -3,6 +3,14 @@
 
 # Journal
 
+## Shared class object provider
+
+Patch0041 handles genuine Wine create/destroy class requests with per-class user
+atom references and real shared_object_t/class_shm_t backing. HOST sanitizer
+checks, Windows layout assertions, AROS compilation and full41-patch replay
+pass. Runtime scope and identities are in
+wincompat-aros/docs/desktop/class-evidence.json. No window or GUI completion.
+
 ## Read-only shared view integration
 
 Patch0040 maps retained shared sections through the native provider and skips
