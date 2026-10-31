@@ -564,3 +564,13 @@ our existing backing writer and retains native ownership separately. Exhausted
 generations retire instead of wrapping. No external patch imported; no upstream
 submission. HOST sanitizer/layout checks and AROS object compilation are
 separate from future guest/window qualification; see AROS-USER-HANDLES.md.
+
+
+## Class metadata retained by windows
+
+Patch0053 is John Knipper's LGPL-2.1-or-later backend extension against the locked
+Wine base. It follows server/class.c grab_class/release_class/destroy_class and
+its versioned-atom/instance rules, retaining native references and copied real
+shared locators. No external patch imported; no upstream submission. HOST tests
+and pinned Windows status/layout assertions cover the ownership boundary;
+window creation requires separate integration.

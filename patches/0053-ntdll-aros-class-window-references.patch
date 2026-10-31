@@ -1,0 +1,155 @@
+From 82ed53a1c15e531c1664825c12e1a60fa3f7ca4f Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 22:27:49 +0100
+Subject: [PATCH] ntdll: retain class metadata for real window owners
+
+---
+ dlls/ntdll/aros/server_classes.c              | 24 +++++++++++++++++--
+ dlls/ntdll/aros/server_classes.h              | 13 ++++++++++
+ dlls/ntdll/aros/tests/server-classes-layout.c |  3 +++
+ dlls/ntdll/aros/tests/server_classes.c        | 19 +++++++++++++++
+ 4 files changed, 57 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_classes.c b/dlls/ntdll/aros/server_classes.c
+index 989ff9d..c1f4b57 100644
+--- a/dlls/ntdll/aros/server_classes.c
++++ b/dlls/ntdll/aros/server_classes.c
+@@ -17,7 +17,7 @@ struct wine_aros_class {
+     struct wine_aros_shared_slot *slot;
+     uint64_t instance,client;
+     uint32_t atom,base_atom;
+-    unsigned local;
++    unsigned local,windows,win_extra;
+ };
+ static uint32_t get32(const unsigned char *p)
+ {uint32_t n=0;for(unsigned i=0;i<4;++i)n|=(uint32_t)p[i]<<(8*i);return n;}
+@@ -43,11 +43,30 @@ static struct wine_aros_class **find(struct wine_aros_classes *s,uint32_t atom,u
+     }
+     return p;
+ }
++uint32_t wine_aros_class_acquire(struct wine_aros_classes *s,uint32_t atom,uint64_t instance,
++                               struct wine_aros_class **out,struct wine_aros_class_view *view)
++{
++    if(!s || !s->shared || s->shared->poisoned || !out || !view)return INVALID;
++    struct wine_aros_class *c=*find(s,atom,instance);
++    if(!c)return 0xc0000008u;
++    if(c->windows==UINT32_MAX)return NO_MEMORY;
++    struct wine_aros_class_view v={c->slot->id,c->slot->offset,c->base_atom,c->win_extra,c->local};
++    ++c->windows;*out=c;*view=v;return 0;
++}
++int wine_aros_class_release(struct wine_aros_classes *s,struct wine_aros_class *c)
++{
++    if(!s || !s->shared || !c)return 0;
++    struct wine_aros_class *p=s->classes;while(p && p!=c)p=p->next;
++    if(!p || !p->windows)return 0;
++    --p->windows;return 1;
++}
+ static void release_atoms(struct wine_aros_classes *s,struct wine_aros_class *c)
+ {wine_aros_user_atom_release(s->atoms,c->atom);wine_aros_user_atom_release(s->atoms,c->base_atom);}
+ int wine_aros_classes_destroy(struct wine_aros_classes *s)
+ {
+     if(!s || !s->shared)return 0;
++    /* Window owners must drain first, even on poisoned-session teardown. */
++    for(struct wine_aros_class *c=s->classes;c;c=c->next)if(c->windows)return 0;
+     int ok=!s->shared->poisoned;
+     struct wine_aros_class *c=s->classes;
+     while(c) {
+@@ -94,7 +113,7 @@ static uint32_t create(struct wine_aros_classes *s,const unsigned char *req,size
+         put64(data+16,instance);put32(data+24,name_offset);put32(data+28,bytes);memcpy(data+32,name,bytes);
+         status=wine_aros_shared_alloc(s->shared,data,needed,&c->slot);
+         if(!status) {
+-            c->atom=atom;c->base_atom=base_atom;c->local=local;c->instance=instance;c->client=client;
++            c->atom=atom;c->base_atom=base_atom;c->local=local;c->instance=instance;c->client=client;c->win_extra=(unsigned)win_extra;
+             struct wine_aros_class **slot=&s->classes;
+             if(!local)while(*slot)slot=&(*slot)->next;
+             c->next=*slot;*slot=c;++s->live;
+@@ -123,6 +142,7 @@ uint32_t wine_aros_classes_execute(void *opaque,uint64_t channel,const unsigned
+         if(!status) {
+             struct wine_aros_class **slot=find(s,atom,get64(req+16)),*c=*slot;
+             if(!c)status=NO_CLASS;
++            else if(c->windows)status=WINE_AROS_CLASS_HAS_WINDOWS;
+             else if(!wine_aros_shared_release(s->shared,c->slot))status=0xc0000001u;
+             else {put64(reply+8,c->client);*slot=c->next;--s->live;release_atoms(s,c);free(c);}
+         }
+diff --git a/dlls/ntdll/aros/server_classes.h b/dlls/ntdll/aros/server_classes.h
+index 94cebbd..cc9d65b 100644
+--- a/dlls/ntdll/aros/server_classes.h
++++ b/dlls/ntdll/aros/server_classes.h
+@@ -5,6 +5,12 @@
+ #include "server_atoms.h"
+ #include "server_shared.h"
+ struct wine_aros_class;
++#define WINE_AROS_CLASS_HAS_WINDOWS (0xc0010000u|1412u)
++struct wine_aros_class_view {
++    uint64_t id,offset;
++    uint32_t atom,win_extra;
++    unsigned local;
++};
+ struct wine_aros_classes {
+     struct wine_aros_atoms *atoms;
+     struct wine_aros_shared_objects *shared;
+@@ -14,6 +20,13 @@ struct wine_aros_classes {
+ int wine_aros_classes_init(struct wine_aros_classes *,struct wine_aros_atoms *,struct wine_aros_shared_objects *);
+ /* Destroy while all guest clients are stopped. Releases native ownership even
+  * on publication failure; poison requires session termination before resume. */
++/* Acquire one window reference. Outputs change only on success. The native
++ * class pointer is borrowed until matching release; serialize all operations.
++ * The immutable view holds guest locator/creation data, never native pointers. */
++uint32_t wine_aros_class_acquire(struct wine_aros_classes *,uint32_t atom,uint64_t instance,
++                               struct wine_aros_class **,struct wine_aros_class_view *);
++int wine_aros_class_release(struct wine_aros_classes *,struct wine_aros_class *);
++/* Refuses before modifying any class if windows still hold references. */
+ int wine_aros_classes_destroy(struct wine_aros_classes *);
+ uint32_t wine_aros_classes_execute(void *,uint64_t,const unsigned char *,size_t,
+                                    unsigned char *,size_t,size_t *);
+diff --git a/dlls/ntdll/aros/tests/server-classes-layout.c b/dlls/ntdll/aros/tests/server-classes-layout.c
+index 78e257d..4736de8 100644
+--- a/dlls/ntdll/aros/tests/server-classes-layout.c
++++ b/dlls/ntdll/aros/tests/server-classes-layout.c
+@@ -2,6 +2,7 @@
+  * SPDX-License-Identifier: LGPL-2.1-or-later */
+ #define __WINESRC__
+ #include <stddef.h>
++#include "../server_classes.h"
+ #include <wine/server.h>
+ _Static_assert(REQ_create_class==203 && REQ_destroy_class==204,"class request IDs");
+ _Static_assert(offsetof(struct create_class_request,local)==12,"local");
+@@ -19,3 +20,5 @@ _Static_assert(offsetof(shared_object_t,seq)==0 && offsetof(shared_object_t,id)=
+ _Static_assert(sizeof(shared_object_t)==560,"shared extent");
+ _Static_assert(sizeof(class_shm_t)==544 && offsetof(class_shm_t,extra)==544,"class extent");
+ _Static_assert(offsetof(class_shm_t,instance)==16 && offsetof(class_shm_t,name_offset)==24 && offsetof(class_shm_t,name_len)==28 && offsetof(class_shm_t,name)==32,"class offsets");
++
++_Static_assert(WINE_AROS_CLASS_HAS_WINDOWS==(0xc0010000u|ERROR_CLASS_HAS_WINDOWS),"busy class error");
+diff --git a/dlls/ntdll/aros/tests/server_classes.c b/dlls/ntdll/aros/tests/server_classes.c
+index 3bb5852..9198fbb 100644
+--- a/dlls/ntdll/aros/tests/server_classes.c
++++ b/dlls/ntdll/aros/tests/server_classes.c
+@@ -47,6 +47,25 @@ int main(int argc,char **argv)
+     uint64_t external_id=external->id,external_offset=external->offset;
+     assert(external_id>id && external_offset>=offset+16+576 && shared.live==2);
+     n=request(req,203,"V1!EDITOR",0x12340001,1);assert(call(&s,req,n,reply)==(0xc0010000u|1410));assert(s.live==1 && atoms.user_live==baseline+2);
++    uint32_t version_atom=0;unsigned char version_name[18];
++    for(unsigned i=0;i<9;++i){version_name[i*2]=(unsigned char)"v1!Editor"[i];version_name[i*2+1]=0;}
++    assert(!wine_aros_user_atom(&atoms,version_name,sizeof(version_name),0,&version_atom));
++    struct wine_aros_class *held=NULL,*second=NULL;struct wine_aros_class_view cv={0};
++    assert(!wine_aros_class_acquire(&s,version_atom,0x12340002,&held,&cv));
++    assert(cv.id==id && cv.offset==offset && cv.atom==atom && cv.win_extra==16 && cv.local);
++    assert(!wine_aros_class_acquire(&s,version_atom,0x12340003,&second,&cv) && second==held);
++    unsigned before_writes=writes;unsigned before_atoms=atoms.user_live;
++    n=request(req,204,"v1!editor",0x12340002,0);
++    assert(call(&s,req,n,reply)==WINE_AROS_CLASS_HAS_WINDOWS && !get64(reply+8));
++    assert(writes==before_writes && atoms.user_live==before_atoms && s.live==1);
++    assert(!wine_aros_classes_destroy(&s) && s.live==1 && shared.live==2);
++    assert(wine_aros_class_release(&s,held));
++    assert(call(&s,req,n,reply)==WINE_AROS_CLASS_HAS_WINDOWS);
++    assert(wine_aros_class_release(&s,second));
++    assert(!wine_aros_class_release(&s,second));
++    struct wine_aros_class *unchanged=held;struct wine_aros_class_view prior=cv;
++    assert(wine_aros_class_acquire(&s,0x1111,0,&unchanged,&cv)==0xc0000008u);
++    assert(unchanged==held && !memcmp(&cv,&prior,sizeof(cv)));
+     n=request(req,204,"v1!editor",0x12340002,0);assert(!call(&s,req,n,reply) && get64(reply+8)==0xabcdef0123456789);
+     assert(!s.live && atoms.user_live==baseline && get64(memory+offset)==4 && !get64(memory+offset+8));
+     assert(call(&s,req,n,reply)==(0xc0010000u|1411));
+-- 
+2.54.0 (Apple Git-157)
+

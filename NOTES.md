@@ -3,6 +3,18 @@
 
 # Journal
 
+## Window references retain actual class metadata
+
+Patch0053 adds class acquisition/release with real shared locators and creation
+metadata. Two HOST references block removal with the pinned class-has-windows
+error, preserving atoms, backing and client pointer. Manager teardown preflights
+live references. The test also distinguishes versioned registration atoms from
+base atoms. HOST sanitizers, Windows layouts, AROS object compilation and full
+53-patch replay pass. Coherent AROS/QEMU preserves existing desktop, class,
+registry65534-byte, TLS73, Win32u and W-CON gates with clean teardown. No actual
+Windows window exercises the new retention branch yet; USER integration and
+root HWND creation are pending. Evidence: wincompat-aros/docs/desktop/class-window-evidence.json.
+
 ## USER handle ownership mechanism
 
 Patch0052 adds the native USER table needed by window roots, with actual pinned

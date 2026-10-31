@@ -44,3 +44,26 @@ file/thread/stdout/exit workload. Runtime evidence belongs to
 wincompat-aros/docs/desktop/class-evidence.json. Serial observation after server
 replies does not establish a stress test of readers racing a writer on the same
 object; that is a separate concurrency gate.
+
+
+## Window-owned class references
+
+The private class_acquire API resolves the same registered atom and module
+instance rules as destroy_class. It returns a counted native class reference
+and an immutable copied view containing the real shared id/offset, base atom,
+local flag and window-extra size. The caller matches every acquire with a
+release after its window stops using that metadata. Versioned classes must be
+looked up by the registered version atom; the reply's base atom can differ.
+
+A class with window references rejects destroy_class with the pinned
+ERROR_CLASS_HAS_WINDOWS encoding and leaves atoms, shared bytes and client
+pointer ownership unchanged. Manager destruction preflights every class and
+refuses before mutation if any window references remain. Windows must drain
+before classes even during poisoned-session cleanup; releasing existing native
+references remains possible after poison. Unknown acquisitions do not alter
+outputs. A release validates membership and a positive reference count.
+
+This API prepares actual window ownership. HOST tests retain two references,
+check no writes/atom releases on a busy destroy, verify manager teardown refusal,
+release them separately and then exercise real invalidation. No native HWND is
+created by this API or its HOST test.
