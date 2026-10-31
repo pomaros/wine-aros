@@ -39,8 +39,8 @@ payloads, empty segments, overflow, malformed sizes, truncation, overlap,
 unchanged outputs after rejection and preservation of server errors.
 
 The guest profile connects the codec to wine_server_call through the optional
-packet channel below. AROS providers are explicit: the global atom provider
-supplies four operations when enabled; other operations remain unsupported.
+packet channel below. AROS providers are explicit: the atom provider
+supplies six operations when enabled; other operations remain unsupported.
 The channel/codec alone is not a server implementation or GUI acceptance.
 Server object/session semantics, shared section mapping and the transport remain
 separate implementation work. Win32u startup additionally maps
@@ -114,10 +114,10 @@ on the main thread and both console workers. Without a provider it must return
 STATUS_NOT_SUPPORTED, preserve the request and permit a subsequent call. This
 qualifies the call/transport refusal path, not successful atom operations or GUI.
 
-## Global atom provider
+## Global and user atom provider
 
 `server_atoms.c` handles Wine add_atom, find_atom, delete_atom and
-get_atom_information requests. The maintained Windows layout fixture checks
+get_atom_information, add_user_atom and get_user_atom_name requests. The maintained Windows layout fixture checks
 request IDs and all consumed/produced field offsets against pinned Wine headers.
 `--wine-server-atoms` additionally requires transport and pinned NLS staging;
 without this option the channel retains its missing-provider refusal profile.
@@ -135,9 +135,16 @@ can accept, including an odd-byte truncated buffer. Wine's incomplete final
 request WCHAR is ignored. Empty/oversized names and absent atoms return real
 server errors in a valid reply, not transport errors.
 
-The native controller owns one table shared by its admitted thread channels and
-destroys it after they drain. This establishes one-process session behavior;
-a shared multi-process session service is separate work. User atoms, class/window
+The native controller owns separate global and user tables sharing one validated
+case map. The user table starts with Wine's28 standard names in their original
+order. Numeric atom IDs intentionally overlap between namespaces:0xc001 names
+StdExit globally and USER32 in the user table. User additions preserve first
+spelling and references, and name queries return total and copied byte counts.
+There is no public server request to delete a user atom; session teardown frees
+its entries. Window/class-owned atom release will require their object lifetimes.
+Both tables are shared by admitted thread channels and destroyed after they
+drain. This establishes one-process session behavior;
+a shared multi-process session service is separate work. Class/window
 objects, shared-session mappings and desktop initialization are not implemented
 by this provider. Table initialization is bound to the same pinned NLS file
 staged for Wine; corrupt index structures fail before publishing the table.
@@ -151,3 +158,8 @@ fragmentation, case identity, shared references across Windows threads, partial
 queries and removal through actual AROS services. Evidence and exact limits:
 wincompat-aros/docs/desktop/server-atoms-evidence.json. This is not a completed
 Wine server or GUI qualification.
+
+User namespace extension evidence is recorded separately in
+wincompat-aros/docs/desktop/user-atoms-evidence.json. The same fixture retains
+the global-atom workload and checks predefined overlapping IDs, long Unicode
+user names, partial replies and persistence after the global atom is deleted.

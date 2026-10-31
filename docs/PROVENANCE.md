@@ -408,3 +408,13 @@ an external source input. Three sanitized HOST suites and the PE layout gate
 pass. The37-patch replay matches tree84dcd19e4531d91898a483f2bfc26acbb1cf5893.
 Native operation evidence lives in wincompat-aros. User atoms and shared
 multi-process sessions are outside this provider. Private downstream only.
+
+## Separate user atom namespace
+
+Patch0038 extends the original LGPL-2.1-or-later provider by John Knipper with
+Wine's distinct user namespace and28 initial names from server/atom.c. The shared
+case map is owned once; entry arrays and lifetimes remain separate. Four HOST
+sanitizer suites and PE protocol layout checks cover both namespaces. Native
+runtime evidence is in wincompat-aros/docs/desktop/user-atoms-evidence.json.
+No class/window lifetime or shared multi-process session claim. Private downstream.
+The38-patch replay matches tree08520270c41ebd279112f9fd777edfb663a35dbf.

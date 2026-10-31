@@ -1,0 +1,194 @@
+From 898b92c2f0937467b77a9e952b17c77e6719b356 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 17:57:42 +0100
+Subject: [PATCH] ntdll: Add the separate Wine user atom namespace
+
+---
+ dlls/ntdll/aros/server_atoms.c              | 43 +++++++++++++++------
+ dlls/ntdll/aros/server_atoms.h              |  8 +++-
+ dlls/ntdll/aros/tests/server-atoms-layout.c |  4 ++
+ dlls/ntdll/aros/tests/server_atoms.c        | 16 +++++++-
+ 4 files changed, 55 insertions(+), 16 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_atoms.c b/dlls/ntdll/aros/server_atoms.c
+index 58ae340..3129bbb 100644
+--- a/dlls/ntdll/aros/server_atoms.c
++++ b/dlls/ntdll/aros/server_atoms.c
+@@ -17,15 +17,17 @@ static unsigned integer(const unsigned char *name,unsigned size)
+     {unsigned ch=get16(name+i);if(ch<'0' || ch>'9')return 0;n=n*10+ch-'0';if(n>=0xc000)return 0;}
+     return n;
+ }
+-static uint32_t lookup(struct wine_aros_atoms *s,const unsigned char *name,unsigned size,int add,uint32_t *atom)
++static uint32_t lookup(struct wine_aros_atoms *s,const unsigned char *name,unsigned size,int add,int user,uint32_t *atom)
+ {
+     unsigned slot=0,n;
++    struct wine_aros_atom **entries=user?s->user_entries:s->entries;
++    unsigned *live=user?&s->user_live:&s->live;
+     if(!size)return 0xc0000033u;
+     if(size>510)return INVALID;
+     if((n=integer(name,size))){*atom=n;return 0;}
+     for(unsigned i=1;i<0x4000;++i)
+     {
+-        struct wine_aros_atom *a=s->entries[i];
++        struct wine_aros_atom *a=entries[i];
+         if(!a){if(!slot)slot=i;continue;}
+         if(a->length!=size)continue;
+         unsigned j=0;for(;j<size;j+=2)if(s->lower[get16(a->name+j)]!=s->lower[get16(name+j)])break;
+@@ -36,24 +38,26 @@ static uint32_t lookup(struct wine_aros_atoms *s,const unsigned char *name,unsig
+     if(!add)return 0xc0000034u;
+     if(!slot)return NO_MEMORY;
+     struct wine_aros_atom *a=malloc(sizeof(*a));if(!a)return NO_MEMORY;
+-    a->count=1;a->length=size;memcpy(a->name,name,size);s->entries[slot]=a;++s->live;
++    a->count=1;a->length=size;memcpy(a->name,name,size);entries[slot]=a;++*live;
+     *atom=0xc000+slot;return 0;
+ }
+ void wine_aros_atoms_destroy(struct wine_aros_atoms *s)
+ {
+     if(s->entries){for(unsigned i=1;i<0x4000;++i)free(s->entries[i]);free(s->entries);}
++    if(s->user_entries){for(unsigned i=1;i<0x4000;++i)free(s->user_entries[i]);free(s->user_entries);}
+     free(s->lower);memset(s,0,sizeof(*s));
+ }
+ int wine_aros_atoms_init(struct wine_aros_atoms *s,const unsigned char *nls,size_t bytes)
+ {
+     size_t words=bytes/2,offset,count;struct wine_aros_atoms candidate={0};
+-    if(!s || s->entries || s->lower || !nls || bytes<2 || (bytes&1))return 0;
++    if(!s || s->entries || s->user_entries || s->lower || !nls || bytes<2 || (bytes&1))return 0;
+     offset=get16(nls);if(!offset || offset>=words)return 0;
+     count=get16(nls+2*offset);if(!count || count>=words-offset)return 0;offset+=count;
+     count=get16(nls+2*offset);if(count<257 || count>words-offset)return 0;++offset;--count;
+     candidate.lower=malloc(65536*sizeof(*candidate.lower));
+     candidate.entries=calloc(0x4000,sizeof(*candidate.entries));
+-    if(!candidate.lower || !candidate.entries)goto fail;
++    candidate.user_entries=calloc(0x4000,sizeof(*candidate.user_entries));
++    if(!candidate.lower || !candidate.entries || !candidate.user_entries)goto fail;
+     for(unsigned ch=0;ch<65536;++ch)
+     {
+         size_t a=get16(nls+2*(offset+(ch>>8)))+((ch>>4)&15);
+@@ -70,7 +74,19 @@ int wine_aros_atoms_init(struct wine_aros_atoms *s,const unsigned char *nls,size
+     {
+         unsigned char name[128];unsigned length=(unsigned)strlen(names[i]);uint32_t atom;
+         for(unsigned j=0;j<length;++j){name[2*j]=(unsigned char)names[i][j];name[2*j+1]=0;}
+-        if(lookup(&candidate,name,length*2,1,&atom))goto fail;
++        if(lookup(&candidate,name,length*2,1,0,&atom))goto fail;
++    }
++    /* Separate Wine user atom namespace; values intentionally overlap globals. */
++    static const char *const user_names[]={"USER32","ObjectLink","OwnerLink","Native","Binary","FileName",
++      "FileNameW","NetworkName","DataObject","Embedded Object","Embed Source","Custom Link Source",
++      "Link Source","Object Descriptor","Link Source Descriptor","OleDraw","PBrush","MSDraw",
++      "Ole Private Data","Screen Picture","OleClipboardPersistOnFlush","MoreOlePrivateData",
++      "Button","Edit","Static","ListBox","ScrollBar","ComboBox"};
++    for(unsigned i=0;i<sizeof(user_names)/sizeof(user_names[0]);++i)
++    {
++        unsigned char name[128];unsigned length=(unsigned)strlen(user_names[i]);uint32_t atom;
++        for(unsigned j=0;j<length;++j){name[2*j]=(unsigned char)user_names[i][j];name[2*j+1]=0;}
++        if(lookup(&candidate,name,length*2,1,1,&atom))goto fail;
+     }
+     *s=candidate;return 1;
+  fail:wine_aros_atoms_destroy(&candidate);return 0;
+@@ -79,29 +95,32 @@ uint32_t wine_aros_atoms_execute(void *opaque,uint64_t channel,const unsigned ch
+                                  unsigned char *reply,size_t capacity,size_t *written)
+ {
+     struct wine_aros_atoms *s=opaque;uint32_t op,status=0,atom=0;size_t returned=64;
+-    if(!s || !s->entries || !s->lower || !channel || !req || !reply || !written || size<64 || capacity<64 ||
++    if(!s || !s->entries || !s->user_entries || !s->lower || !channel || !req || !reply || !written || size<64 || capacity<64 ||
+        get32(req+4)!=size-64 || get32(req+8)!=capacity-64)return INVALID;
+-    op=get32(req);if(op<107 || op>110)return 0xc00000bbu;
++    op=get32(req);if(op<107 || op>112)return 0xc00000bbu;
+     memset(reply,0,64);
+-    if(op==107 || op==109)
++    if(op==107 || op==109 || op==111)
+     {
+         /* Wine get_req_unicode_str ignores an incomplete final WCHAR. */
+         size_t length=(size-64)&~(size_t)1;
+         if(length>510)status=INVALID;
+-        else status=lookup(s,req+64,(unsigned)length,op==107,&atom);
++        else status=lookup(s,req+64,(unsigned)length,op!=109,op==111,&atom);
+         put32(reply+8,atom);
+     }
+     else
+     {
+         atom=get32(req+12);
+-        struct wine_aros_atom *a=atom>0xc000 && atom<=0xffff?s->entries[atom-0xc000]:NULL;
++        struct wine_aros_atom **entries=op==112?s->user_entries:s->entries;
++        struct wine_aros_atom *a=atom>0xc000 && atom<=0xffff?entries[atom-0xc000]:NULL;
+         if(!a){status=BAD_HANDLE;if(op==110)put32(reply+8,UINT32_MAX);}
+         else if(op==108)
+         {if(!--a->count){free(a);s->entries[atom-0xc000]=NULL;--s->live;}}
+         else
+         {
+             size_t count=a->length;if(count>capacity-64)count=capacity-64;
+-            put32(reply+8,a->count);put32(reply+16,a->length);put32(reply+4,(uint32_t)count);
++            if(op==112)put32(reply+8,a->length);
++            else {put32(reply+8,a->count);put32(reply+16,a->length);}
++            put32(reply+4,(uint32_t)count);
+             if(count)memcpy(reply+64,a->name,count);returned+=count;
+         }
+     }
+diff --git a/dlls/ntdll/aros/server_atoms.h b/dlls/ntdll/aros/server_atoms.h
+index 575c298..511c3c5 100644
+--- a/dlls/ntdll/aros/server_atoms.h
++++ b/dlls/ntdll/aros/server_atoms.h
+@@ -5,9 +5,13 @@
+ #include <stdint.h>
+ #include <stddef.h>
+ struct wine_aros_atom;
+-struct wine_aros_atoms {uint16_t *lower;struct wine_aros_atom **entries;unsigned live;};
++struct wine_aros_atoms {
++    uint16_t *lower;
++    struct wine_aros_atom **entries,**user_entries;
++    unsigned live,user_live;
++};
+ /* Initialize from pinned Wine l_intl.nls, validating every UTF16 table lookup.
+- * One table is owned by a compatibility session, not by individual channels.
++ * Both distinct atom tables are owned by a compatibility session, not by individual channels.
+  * Caller serializes all operations and destroys only after clients drain. */
+ int wine_aros_atoms_init(struct wine_aros_atoms *,const unsigned char *,size_t);
+ void wine_aros_atoms_destroy(struct wine_aros_atoms *);
+diff --git a/dlls/ntdll/aros/tests/server-atoms-layout.c b/dlls/ntdll/aros/tests/server-atoms-layout.c
+index f11ebf8..cf94b0f 100644
+--- a/dlls/ntdll/aros/tests/server-atoms-layout.c
++++ b/dlls/ntdll/aros/tests/server-atoms-layout.c
+@@ -11,3 +11,7 @@ _Static_assert(offsetof(struct find_atom_reply,atom)==8,"find reply");
+ _Static_assert(offsetof(struct get_atom_information_reply,count)==8,"count");
+ _Static_assert(offsetof(struct get_atom_information_reply,pinned)==12,"pinned");
+ _Static_assert(offsetof(struct get_atom_information_reply,total)==16,"name size");
++_Static_assert(REQ_add_user_atom==111 && REQ_get_user_atom_name==112,"user atom IDs");
++_Static_assert(offsetof(struct get_user_atom_name_request,atom)==12,"user atom query");
++_Static_assert(offsetof(struct add_user_atom_reply,atom)==8,"user atom result");
++_Static_assert(offsetof(struct get_user_atom_name_reply,total)==8,"user atom name length");
+diff --git a/dlls/ntdll/aros/tests/server_atoms.c b/dlls/ntdll/aros/tests/server_atoms.c
+index 7232dfb..2fd6931 100644
+--- a/dlls/ntdll/aros/tests/server_atoms.c
++++ b/dlls/ntdll/aros/tests/server_atoms.c
+@@ -19,7 +19,7 @@ int main(int argc,char **argv)
+     unsigned char *nls=malloc((size_t)n);assert(nls && fread(nls,1,(size_t)n,f)==(size_t)n);fclose(f);
+     struct wine_aros_atoms s={0},bad={0};assert(!wine_aros_atoms_init(&bad,nls,1));
+     unsigned char saved[2]={nls[0],nls[1]};nls[0]=nls[1]=255;assert(!wine_aros_atoms_init(&bad,nls,(size_t)n));nls[0]=saved[0];nls[1]=saved[1];
+-    assert(wine_aros_atoms_init(&s,nls,(size_t)n) && s.live==23);
++    assert(wine_aros_atoms_init(&s,nls,(size_t)n) && s.live==23 && s.user_live==28);
+     assert(s.lower[0xc9]==0xe9 && s.lower[0x3a3]==0x3c3);
+     assert(!wine_aros_atoms_init(&s,nls,(size_t)n));free(nls);
+     puts("PASS pinned NLS validation, Unicode mapping and Wine bootstrap atoms");
+@@ -37,6 +37,18 @@ int main(int argc,char **argv)
+     assert(call(&s,108,42,NULL,0,0,reply)==0xc0000008u);
+     assert(call(&s,107,0,NULL,0,0,reply)==0xc0000033u);
+     unsigned char longname[512]={0};assert(call(&s,107,0,longname,512,0,reply)==0xc000000du);
+-    wine_aros_atoms_destroy(&s);assert(!s.entries && !s.lower && !s.live);
++    assert(!call(&s,112,0xc001,NULL,0,12,reply));
++    const unsigned char user32[]={'U',0,'S',0,'E',0,'R',0,'3',0,'2',0};
++    assert(get(reply+8)==12 && !memcmp(reply+64,user32,12));
++    assert(!call(&s,110,0xc001,NULL,0,14,reply));
++    const unsigned char stdexit[]={'S',0,'t',0,'d',0,'E',0,'x',0,'i',0,'t',0};
++    assert(get(reply+16)==14 && !memcmp(reply+64,stdexit,14));
++    assert(!call(&s,111,0,upper,6,0,reply));unsigned user_atom=get(reply+8);
++    assert(!call(&s,111,0,lower,6,0,reply) && get(reply+8)==user_atom);
++    assert(call(&s,109,0,lower,6,0,reply)==0xc0000034u);
++    assert(!call(&s,112,user_atom,NULL,0,5,reply) && get(reply+8)==6 && !memcmp(reply+64,upper,5));
++    assert(s.live==23 && s.user_live==29);
++    puts("PASS distinct user namespace, overlapping IDs, Unicode identity and partial names");
++    wine_aros_atoms_destroy(&s);assert(!s.entries && !s.user_entries && !s.lower && !s.live && !s.user_live);
+     puts("PASS integer names, refusal and complete table drain");
+ }
+-- 
+2.54.0 (Apple Git-157)
+

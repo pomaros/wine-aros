@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 John Knipper
-"""Test global atom semantics with pinned Wine NLS on HOST."""
+"""Test global/user atom semantics with pinned Wine NLS on HOST."""
 import argparse,hashlib,json,subprocess
 from pathlib import Path
 p=argparse.ArgumentParser(description=__doc__)
@@ -22,7 +22,7 @@ try:
   (out/f'step-{i}.log').write_text(run.stdout+run.stderr)
   result['commands'].append({'argv':cmd,'exit':run.returncode})
   if run.returncode or run.stderr:raise RuntimeError(f'step {i} failed or emitted diagnostics')
-  if i==1 and run.stdout.count('PASS ')!=3:raise RuntimeError('missing workload markers')
+  if i==1 and run.stdout.count('PASS ')!=4:raise RuntimeError('missing workload markers')
  if result['wine_headers']!={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}:raise RuntimeError('headers changed')
  if result['inputs']!={str(f):sha(f) for f in files}:raise RuntimeError('inputs changed')
  result['test_sha256']=sha(out/'test')
