@@ -672,3 +672,13 @@ server/token.c allocate_locally_unique_id and the Windows8-byte LUID layout.
 Native allocation delegates to the common core's utility API; no external
 implementation imported and no upstream submission. Bridge HOST tests and
 native/Windows qualification are separate evidence classes.
+
+
+## Owned registry symbolic links
+
+Patch0063 is John Knipper's LGPL-2.1-or-later backend and ARM64 reply extension.
+Contracts were inspected in pinned server/registry.c key_lookup_name/create_key/
+set_value, server/object.c lookup_named_object, ntdll/unix/registry.c NtOpenKeyEx,
+and ntdll/tests/reg.c symbolic-link cases. No external patch imported and no
+upstream submission. Targets and handles remain owned native records; no dummy
+adapter keys or GUIDs are supplied by the compatibility backend.

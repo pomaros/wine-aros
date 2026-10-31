@@ -61,3 +61,4 @@
 0060-ntdll-aros-value-enumeration.patch
 0061-ntdll-aros-system-entropy.patch
 0062-ntdll-aros-luid-provider.patch
+0063-ntdll-aros-registry-links.patch

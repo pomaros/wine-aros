@@ -185,3 +185,37 @@ value replacement and public handle closure; thread cancellation/teardown drains
 them. The HOST metadata fixture exercises these ownership and boundary cases;
 the Windows fixture checks all three classes, default names,543-byte results,
 249-byte overflow, tiny buffers and refusal output preservation.
+
+
+## Owned symbolic links
+
+NtCreateKey supports CREATE_LINK and VOLATILE independently (options0..3).
+The link is a key node with its own handles, access grant, timestamp and values;
+creating it over any existing key returns OBJECT_NAME_COLLISION. Only REG_LINK
+SymbolicLinkValue writes are permitted on a link node, matched case insensitively.
+REG_LINK values on ordinary keys remain ordinary data. Invalid/dangling target
+bytes can be stored, as in the pinned Wine path; following them returns an error
+rather than inventing a target. Counted target data excludes its terminator.
+Relative targets and embedded/trailing NULs refuse lookup; non-ASCII target names
+remain outside this ASCII registry profile. An odd trailing data byte is ignored
+when decoding, matching the pinned server's WCHAR-length truncation.
+
+Resolution walks components of the owned key tree and substitutes absolute
+counted targets with their remaining path suffix. OBJ_OPENLINK selects the final
+link object; intermediate links still follow. REG_OPTION_OPEN_LINK on NtOpenKeyEx
+is accepted but ignored, matching Wine's Unix frontend. Case matching, target
+access grants, parent creation grants, volatile inheritance and existing quotas
+remain enforced. Chains are bounded to32 substitutions; cycles/excessive depth
+return INVALID_PARAMETER. Final dangling targets can be created through an
+ordinary NtCreateKey if their actual parent exists, as in Wine. Existing handles
+retain the originally selected node when a link target changes. Query snapshots
+remain immutable, and raw target bytes create no native reference cycle.
+
+The guest reply path clears NtOpenKey output on a native error, as it already does for
+NtOpenKeyEx/NtCreateKey. HOST tests cover intermediate/final traversal, create-
+through dangling links, collision, retargeted and retained handles, target rights,
+malformed/relative/self-loop targets and normal REG_LINK data. Actual Windows
+checks exercise creation, OPENLINK versus OPEN_LINK, copied target values,
+retargeted handles, intermediate traversal, collision and cycle refusal.
+This is process-owned registry behavior; cross-process registry persistence and
+links into other NT object namespaces are separate work.
