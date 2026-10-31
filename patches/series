@@ -6,3 +6,4 @@
 0005-ntdll-serialize-aros-process-parameters.patch
 0006-ntdll-marshal-aros-directory-handles.patch
 0007-ntdll-shared-handles-and-fragmented-registry.patch
+0008-ntdll-aros-system-version-metadata.patch

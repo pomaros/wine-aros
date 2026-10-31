@@ -30,7 +30,7 @@ The 256-byte request contains little-endian 64-bit words:
 |---|---|
 | 0 | Service opcode 3 |
 | 8 | Wine syscall number |
-| 16 | Protocol:1 scalar,2 VM parameters,3 VM query,4 directory open,5 volume query,6 counted registry names |
+| 16 | Protocol:1 scalar,2 VM parameters,3 VM query,4 directory open,5 volume query,6 counted registry names,7 system output |
 | 24 | Original guest stack address |
 | 32–95 | Arguments x0 through x7 |
 | 96–111 | Protocol2: base/size; protocols4/6: root handle/attributes; protocol1: zero |
@@ -72,3 +72,11 @@ assembly. See [registry and shared handles](AROS-REGISTRY.md) for framing, bound
 copyback, cancellation and profile semantics. Its128-byte chunks accommodate
 names larger than one service packet without exposing guest pointers to native
 code. File/directory protocol4 retains its smaller one-packet bound.
+
+## System-information output
+
+Protocol7 supports bounded system-information output and optional ULONG length.
+The Wine-version extension uses actual pinned version/build and native OS
+metadata. [Contract and short-buffer behavior](AROS-SYSTEM.md). Other system
+classes are explicitly unsupported; successful metadata does not imply token,
+process-information or full system-query support.

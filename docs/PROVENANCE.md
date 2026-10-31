@@ -95,3 +95,13 @@ server implementation is copied into MIT/APL sources. The integration provisions
 explicit profile values and uses existing native directory services. Seven-patch
 replay matches its source tree. Private downstream work, no upstream submission.
 [Contract](AROS-REGISTRY.md), [evidence](registry-evidence.json).
+
+## Wine system version metadata
+
+Patch0008 is original LGPL-2.1-or-later backend/transport work by John Knipper.
+The four-string extension and short-buffer behavior were checked against pinned
+ntdll/unix/system.c; the class/ULONG ABI is compile-checked against winternl.h.
+Native OS metadata uses the existing AROS POSIX uname provider in the canonical
+SDK. No OS implementation is copied into Wine/MIT integration. Eight-patch replay
+matches the source tree. Private downstream work, no upstream submission.
+[Contract](AROS-SYSTEM.md), [evidence](system-evidence.json).

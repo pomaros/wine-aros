@@ -24,7 +24,8 @@ See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [native reservation/query ledger](docs/AROS-VIRTUAL.md),
 [initial process parameters](docs/AROS-PROCESS.md),
 [directory handles](docs/AROS-FILES.md),
-[registry and shared handles](docs/AROS-REGISTRY.md), and [journal](NOTES.md).
+[registry and shared handles](docs/AROS-REGISTRY.md),
+[Wine system metadata](docs/AROS-SYSTEM.md), and [journal](NOTES.md).
 
 ## License
 

@@ -1,0 +1,204 @@
+From 20c76e92dad68435c517ff831bd9b898543a9f11 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 10:56:32 +0100
+Subject: [PATCH] ntdll: marshal Wine system version metadata on AROS
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S      | 34 ++++++++++++++++++++++++
+ dlls/ntdll/aros/system.c              | 36 +++++++++++++++++++++++++
+ dlls/ntdll/aros/system.h              | 19 ++++++++++++++
+ dlls/ntdll/aros/tests/system-layout.c |  8 ++++++
+ dlls/ntdll/aros/tests/system.c        | 38 +++++++++++++++++++++++++++
+ 5 files changed, 135 insertions(+)
+ create mode 100644 dlls/ntdll/aros/system.c
+ create mode 100644 dlls/ntdll/aros/system.h
+ create mode 100644 dlls/ntdll/aros/tests/system-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/system.c
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 906e69b..a303277 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -48,6 +48,8 @@
+  * chunks. The224-byte frame retains the original128-byte header and name cursor
+  * across STATUS_PENDING acknowledgements. NtOpenKey returns a handle;
+  * NtQueryValueKey partial-info replies include required length and copied bytes.
++ * Protocol7 returns bounded system-information output plus optional ULONG
++ * required length. Supported Wine metadata comes from the actual native provider.
+  * Reply word 0 is NTSTATUS. Guest pointer arguments are numeric addresses,
+  * NEVER native pointers. Stack arguments and pointed-to buffers require a
+  * separate validated copy protocol before any such service is implemented.
+@@ -80,6 +82,13 @@ __wine_aros_dispatcher:
+     mov x10, #1
+     add x11, sp, #224
+     stp x10, x11, [x20, #16]
++    cmp x8, #0x36 /* NtQuerySystemInformation: buffer=x1, optional ULONG length=x3 */
++    b.ne .Laros_not_system
++    stp x1, x3, [sp, #48]
++    mov x10, #7
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_system:
+     cmp x8, #0x12 /* NtOpenKey: copied object name, handle output */
+     b.eq .Laros_key_open
+     cmp x8, #0x17 /* NtQueryValueKey: copied value name, partial-info output */
+@@ -243,6 +252,31 @@ __wine_aros_dispatcher:
+     cbz x0, 2b
+     ldr w0, [x20]
+     ldr x8, [sp, #64]
++    cmp x8, #0x36
++    b.ne .Laros_not_system_reply
++    cbz w0, .Laros_system_reply
++    mov w10, #0xc0000000
++    movk w10, #4
++    cmp w0, w10
++    b.ne 4f
++.Laros_system_reply:
++    ldp x12, x13, [sp, #48]
++    ldp x10, x11, [x20, #8]
++    cbz x13, .Laros_system_bytes
++    str w10, [x13]
++.Laros_system_bytes:
++    cmp x11, #232
++    b.hi 3f
++    add x13, x20, #24
++    mov x14, #0
++.Laros_system_copy:
++    cmp x14, x11
++    b.hs 4f
++    ldrb w15, [x13, x14]
++    strb w15, [x12, x14]
++    add x14, x14, #1
++    b .Laros_system_copy
++.Laros_not_system_reply:
+     cmp x8, #0x12
+     b.eq .Laros_name_reply
+     cmp x8, #0x17
+diff --git a/dlls/ntdll/aros/system.c b/dlls/ntdll/aros/system.c
+new file mode 100644
+index 0000000..31af0d0
+--- /dev/null
++++ b/dlls/ntdll/aros/system.c
+@@ -0,0 +1,36 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "system.h"
++#include <string.h>
++int wine_aros_system_init(struct wine_aros_system *system,const char *version,const char *build,
++                         const char *sysname,const char *release)
++{
++    struct wine_aros_system staged={0};const char *strings[]={version,build,sysname,release};
++    if(!system)return 0;
++    for(unsigned i=0;i<4;++i) {
++        size_t n=0;if(!strings[i] || !strings[i][0])return 0;
++        while(n<sizeof(staged.version) && strings[i][n])++n;
++        if(n==sizeof(staged.version) || n+1>sizeof(staged.version)-staged.length)return 0;
++        memcpy(staged.version+staged.length,strings[i],n+1);staged.length+=n+1;
++    }
++    *system=staged;return 1;
++}
++static uint64_t get(const unsigned char *p)
++{ uint64_t value=0;for(unsigned i=0;i<8;++i)value|=(uint64_t)p[i]<<(i*8);return value; }
++static void put(unsigned char *p,uint64_t v)
++{ for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(v>>(8*i)); }
++static int range(uint64_t p,uint64_t n) {return p && p<=UINT64_MAX-n;}
++void wine_aros_system_dispatch(const struct wine_aros_system *system,unsigned char packet[256])
++{
++    uint64_t h[8];for(unsigned i=0;i<8;++i)h[i]=get(packet+8*i);
++    uint32_t status=0xc00000bbu;memset(packet,0,256);
++    if(!system || !system->length || system->length>232 || h[0]!=3 || h[1]!=0x36 || h[2]!=7 || h[4]!=1000)goto done;
++    if(h[6]>UINT32_MAX) {status=0xc000000du;goto done;}
++    size_t copied=h[6]<system->length?(size_t)h[6]:system->length;
++    if((copied && !range(h[5],copied)) || (h[7] && !range(h[7],4))) {status=0xc0000005u;goto done;}
++    if(copied && h[7] && h[5]<h[7]+4 && h[7]<h[5]+copied) {status=0xc000000du;goto done;}
++    put(packet+8,system->length);put(packet+16,copied);
++    if(copied) {memcpy(packet+24,system->version,copied);if(copied<system->length)packet[24+copied-1]=0;}
++    status=h[6]<system->length?0xc0000004u:0;
++done:put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/system.h b/dlls/ntdll/aros/system.h
+new file mode 100644
+index 0000000..cc7ee95
+--- /dev/null
++++ b/dlls/ntdll/aros/system.h
+@@ -0,0 +1,19 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SYSTEM_H
++#define WINE_AROS_SYSTEM_H
++#include <stddef.h>
++#include <stdint.h>
++struct wine_aros_system { size_t length; unsigned char version[232]; };
++/* Actual Wine version/build and native uname sysname/release. Four counted
++ * NUL-terminated strings, no truncation on initialization. Failure leaves the
++ * previous snapshot untouched. Provider strings must be stable native buffers. */
++int wine_aros_system_init(struct wine_aros_system *,const char *version,const char *build,
++                         const char *sysname,const char *release);
++/* Protocol7 NtQuerySystemInformation: original x0..x3 in words4..7.
++ * Only Wine class1000 is implemented. Reply words0..2=status,required,copied;
++ * bytes24..255=output. Optional ULONG return length is copied in the guest.
++ * Short buffers receive a NUL-terminated prefix and INFO_LENGTH_MISMATCH,
++ * matching the pinned Wine metadata extension. No native guest dereference. */
++void wine_aros_system_dispatch(const struct wine_aros_system *,unsigned char packet[256]);
++#endif
+diff --git a/dlls/ntdll/aros/tests/system-layout.c b/dlls/ntdll/aros/tests/system-layout.c
+new file mode 100644
+index 0000000..e7dc47e
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/system-layout.c
+@@ -0,0 +1,8 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#include <stdarg.h>
++#include "windef.h"
++#include "winternl.h"
++_Static_assert(SystemWineVersionInformation==1000,"Wine version class");
++_Static_assert(sizeof(ULONG)==4,"returned length");
+diff --git a/dlls/ntdll/aros/tests/system.c b/dlls/ntdll/aros/tests/system.c
+new file mode 100644
+index 0000000..bdc54af
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/system.c
+@@ -0,0 +1,38 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../system.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++int main(void)
++{
++    struct wine_aros_system system={0},before;uint64_t packet[32];
++    assert(wine_aros_system_init(&system,"11.0","wine-11.0-aros-test","AROS","1.2"));
++    /* Four strings each include their terminator; no fifth empty string. */
++    const char *parts[]={"11.0","wine-11.0-aros-test","AROS","1.2"};size_t n=0;
++    for(unsigned i=0;i<4;++i) {assert(!strcmp((char *)system.version+n,parts[i]));n+=strlen(parts[i])+1;}
++    assert(system.length==n);before=system;
++    char huge[234];memset(huge,'x',233);huge[233]=0;
++    assert(!wine_aros_system_init(&system,huge,"b","c","d") && !memcmp(&system,&before,sizeof(system)));
++    assert(!wine_aros_system_init(&system,"","b","c","d"));
++    assert(!wine_aros_system_init(&system,"a",NULL,"c","d"));
++    for(size_t capacity=0;capacity<=n+2;++capacity) {
++        memset(packet,0,256);packet[0]=3;packet[1]=0x36;packet[2]=7;packet[4]=1000;packet[5]=capacity?0x1000:0;packet[6]=capacity;packet[7]=0x2000;
++        wine_aros_system_dispatch(&system,(void *)packet);
++        size_t copied=capacity<n?capacity:n;
++        assert(packet[0]==(capacity<n?0xc0000004u:0) && packet[1]==n && packet[2]==copied);
++        unsigned char *p=(void *)packet;
++        if(copied) {assert(!memcmp(p+24,system.version,copied-1));assert(!p[24+copied-1]);}
++        for(size_t i=24+copied;i<256;++i)assert(!p[i]);
++    }
++    puts("PASS Wine metadata: four actual provider strings, failure-atomic initialization, all short lengths and NUL boundaries");
++    for(unsigned test=0;test<9;++test) {
++        memset(packet,0,256);packet[0]=3;packet[1]=0x36;packet[2]=7;packet[4]=1000;packet[5]=0x1000;packet[6]=256;packet[7]=0x2000;
++        switch(test) {case 0:packet[4]=0;break;case 1:packet[2]=1;break;case 2:packet[5]=0;break;case 3:packet[5]=UINT64_MAX-4;break;case 4:packet[7]=UINT64_MAX-2;break;case 5:packet[7]=0x1001;break;case 6:packet[6]=UINT64_MAX;break;case 7:packet[7]=0;break;case 8:packet[7]=packet[5]+n;break;}
++        wine_aros_system_dispatch(&system,(void *)packet);
++        if(test>=7)assert(!packet[0] && packet[1]==n && packet[2]==n);
++        else assert(packet[0] && !packet[1] && !packet[2]);
++    }
++    puts("PASS metadata admission: unsupported class/protocol, numeric overflow/alias, optional return length");
++    return 0;
++}
+-- 
+2.50.1 (Apple Git-155)
+
