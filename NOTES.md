@@ -3,6 +3,15 @@
 
 # Journal
 
+## 2026-10-31 — SEC_IMAGE creation and query
+
+Patch0014 snapshots real file backing, validates PE through a native callback,
+retains file lifetime and implements SectionImageInformation via protocol11.
+HOST sanitizer tests, pinned layout checks and AROS compilation pass;14-patch
+replay matches. Actual Wine under AROS creates section24, queries matching DLL
+metadata, closes original file20 and requests mapping of24. No mapping/console
+claim. Evidence: wincompat-aros docs/console/section-evidence.json.
+
 ## 2026-10-31 — Read-only file backing for image sections
 
 Patch0013 adds actual provider-backed files and retained references for section

@@ -152,3 +152,14 @@ headers; the triggering calls are inspected in loader.c open_dll_file. No Wine
 implementation is copied into MIT/APL integration. Thirteen-patch replay matches
 tree f0a51a0b095f1802d4e228d4c2fd74cf535c61a5 from source ee33b7a6baa22509b058ad3809599e1a42720699.
 Private downstream work, no upstream submission. [Contract](AROS-FILES.md).
+
+## Image section objects
+
+Patch0014 is original LGPL-2.1-or-later backend/transport/test work by John
+Knipper. NtCreateSection/NtQuerySection semantics and call shapes are inspected
+in pinned ntdll loader.c and unix/virtual.c; ABI constants are compile-checked
+against Wine headers. Native integration reuses its own MIT PE parser through
+a callback, with no Wine source copied into MIT/APL. Fourteen-patch replay
+matches source4080130695395fcde4c57de70c9ad17f96828940 and tree
+cd1448cfd1408eba267ba69197fddbf3ee2f1471. Private downstream work only.
+[Contract](AROS-SECTIONS.md).
