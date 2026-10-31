@@ -9,3 +9,4 @@
 0008-ntdll-aros-system-version-metadata.patch
 0009-ntdll-aros-user-token-and-registry.patch
 0010-ntdll-aros-object-namespace.patch
+0011-ntdll-aros-process-image-information.patch

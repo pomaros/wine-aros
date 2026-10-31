@@ -124,3 +124,13 @@ No Wine implementation is copied into MIT/APL integration. The integration
 provisions actual directory state, independently of DOS filesystem objects.
 Ten-patch replay matches the editing tree. Private downstream work, no upstream
 submission. [Contract](AROS-NAMESPACE.md).
+
+## Process image information
+
+Patch0011 is original LGPL-2.1-or-later backend/transport work by John Knipper.
+PE metadata semantics are inspected in pinned server/mapping.c and
+ntdll/unix/virtual.c; query behavior in ntdll/unix/process.c. Structure layout is
+compile-checked against Wine winternl.h. No Wine implementation is copied into
+MIT/APL integration. The controller supplies its actual immutable PE bytes and
+published base. Eleven-patch replay matches the editing tree. Private downstream
+work, no upstream submission. [Contract](AROS-IMAGE-INFO.md).

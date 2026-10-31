@@ -1,0 +1,201 @@
+From f73f1a48162b467aa620f5a6767bc9dd3d2ed2e9 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 11:11:56 +0100
+Subject: [PATCH] ntdll: Query AROS process image information from the loaded
+ PE.
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S          | 16 ++++++++
+ dlls/ntdll/aros/image_info.c              | 48 +++++++++++++++++++++++
+ dlls/ntdll/aros/image_info.h              | 15 +++++++
+ dlls/ntdll/aros/tests/image-info-layout.c | 15 +++++++
+ dlls/ntdll/aros/tests/image-info.c        | 44 +++++++++++++++++++++
+ 5 files changed, 138 insertions(+)
+ create mode 100644 dlls/ntdll/aros/image_info.c
+ create mode 100644 dlls/ntdll/aros/image_info.h
+ create mode 100644 dlls/ntdll/aros/tests/image-info-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/image-info.c
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index edb26ac..42a4ce8 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -84,6 +84,13 @@ __wine_aros_dispatcher:
+     mov x10, #1
+     add x11, sp, #224
+     stp x10, x11, [x20, #16]
++    cmp x8, #0x19 /* NtQueryInformationProcess, buffer=x2, optional ULONG length=x4 */
++    b.ne .Laros_not_process_info
++    stp x2, x4, [sp, #48]
++    mov x10, #9
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_process_info:
+     cmp x8, #0x21 /* NtQueryInformationToken: buffer=x2, ULONG length=x4 */
+     b.ne .Laros_not_token
+     stp x2, x4, [sp, #48]
+@@ -269,6 +276,15 @@ __wine_aros_dispatcher:
+     cbz x0, 2b
+     ldr w0, [x20]
+     ldr x8, [sp, #64]
++    cmp x8, #0x19
++    b.ne .Laros_not_process_info_reply
++    cbz w0, .Laros_system_reply
++    mov w10, #0xc0000000
++    movk w10, #4
++    cmp w0, w10
++    b.eq .Laros_system_reply
++    b 4f
++.Laros_not_process_info_reply:
+     cmp x8, #0x21
+     b.ne .Laros_not_token_reply
+     cbz w0, .Laros_system_reply
+diff --git a/dlls/ntdll/aros/image_info.c b/dlls/ntdll/aros/image_info.c
+new file mode 100644
+index 0000000..27c540a
+--- /dev/null
++++ b/dlls/ntdll/aros/image_info.c
+@@ -0,0 +1,48 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "image_info.h"
++#include <string.h>
++static uint64_t get(const unsigned char *p,unsigned n)
++{uint64_t v=0;for(unsigned i=0;i<n;++i)v|=(uint64_t)p[i]<<(8*i);return v;}
++static void put(unsigned char *p,uint64_t v,unsigned n)
++{for(unsigned i=0;i<n;++i)p[i]=(unsigned char)(v>>(8*i));}
++static int range(uint64_t p,uint64_t n) {return p && p<=UINT64_MAX-n;}
++int wine_aros_image_info_init(struct wine_aros_image_info *out,const void *file,size_t size,uint64_t base)
++{
++    const unsigned char *f=file;struct wine_aros_image_info staged={0};
++    if(!out || !f || size<64 || size>UINT32_MAX || get(f,2)!=0x5a4d)return 0;
++    size_t at=(size_t)get(f+60,4);
++    if(at>size || size-at<24 || get(f+at,4)!=0x4550 || get(f+at+4,2)!=0xaa64)return 0;
++    unsigned opt=(unsigned)get(f+at+20,2);if(opt<240 || opt>size-at-24)return 0;
++    const unsigned char *o=f+at+24;
++    if(get(o,2)!=0x20b || get(o+108,4)!=16 || get(o+32,4)<4096 || (get(o+32,4)&4095))return 0;
++    if(get(o+224,4) || get(o+228,4))return 0; /* no CLR metadata support */
++    uint64_t entry=get(o+16,4),image_size=get(o+56,4);
++    if(!image_size || entry>=image_size || (base&65535) || !range(base,image_size))return 0;
++    unsigned char *b=staged.bytes;
++    put(b,base+entry,8); /* actual transfer address */
++    put(b+16,get(o+72,8),8);put(b+24,get(o+80,8),8);
++    put(b+32,get(o+68,2),4);
++    put(b+36,get(o+50,2),2);put(b+38,get(o+48,2),2);
++    put(b+40,get(o+40,2),2);put(b+42,get(o+42,2),2);
++    put(b+44,get(f+at+22,2),2);put(b+46,get(o+70,2),2);put(b+48,get(f+at+4,2),2);
++    b[50]=!!(get(o+4,4) || entry);
++    int reloc=get(o+152,4) && get(o+156,4) && !(get(f+at+22,2)&1);
++    if((get(o+70,2)&0x40) && (reloc || b[50]))b[51]=4;
++    put(b+56,size,4);put(b+60,get(o+64,4),4);
++    staged.initialized=1;*out=staged;return 1;
++}
++void wine_aros_image_info_dispatch(const struct wine_aros_image_info *image,unsigned char packet[256])
++{
++    uint64_t h[9];for(unsigned i=0;i<9;++i)h[i]=get(packet+8*i,8);
++    uint32_t status=0xc00000bbu;memset(packet,0,256);
++    if(!image || !image->initialized || h[0]!=3 || h[1]!=0x19 || h[2]!=9 || h[5]!=37)goto done;
++    if(h[4]!=UINT64_MAX) {status=0xc0000008u;goto done;}
++    if(h[7]>UINT32_MAX) {status=0xc000000du;goto done;}
++    if(h[8] && !range(h[8],4)) {status=0xc0000005u;goto done;}
++    if(h[7]!=64) {put(packet+8,64,8);status=0xc0000004u;goto done;}
++    if(!range(h[6],64)) {status=0xc0000005u;goto done;}
++    if(h[8] && h[6]<h[8]+4 && h[8]<h[6]+64) {status=0xc000000du;goto done;}
++    put(packet+8,64,8);put(packet+16,64,8);memcpy(packet+24,image->bytes,64);status=0;
++done:put(packet,status,8);
++}
+diff --git a/dlls/ntdll/aros/image_info.h b/dlls/ntdll/aros/image_info.h
+new file mode 100644
+index 0000000..88d61ca
+--- /dev/null
++++ b/dlls/ntdll/aros/image_info.h
+@@ -0,0 +1,15 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_IMAGE_INFO_H
++#define WINE_AROS_IMAGE_INFO_H
++#include <stdint.h>
++#include <stddef.h>
++struct wine_aros_image_info { unsigned char bytes[64];unsigned initialized; };
++/* Snapshot metadata from a native, already validated PE32+ ARM64 file and its
++ * actual published image base. This does not validate sections or map/relocate
++ * a PE. Native managed/flat images are unsupported. Failure leaves out intact. */
++int wine_aros_image_info_init(struct wine_aros_image_info *,const void *file,size_t,uint64_t base);
++/* Protocol9, NtQueryInformationProcess(ProcessImageInformation), current process
++ * only. Exactly64 output bytes; optional ULONG return length. */
++void wine_aros_image_info_dispatch(const struct wine_aros_image_info *,unsigned char packet[256]);
++#endif
+diff --git a/dlls/ntdll/aros/tests/image-info-layout.c b/dlls/ntdll/aros/tests/image-info-layout.c
+new file mode 100644
+index 0000000..7bfbff6
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/image-info-layout.c
+@@ -0,0 +1,15 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include <stdarg.h>
++#include <stddef.h>
++#include "windef.h"
++#include "winternl.h"
++#define FIELD(n,o) _Static_assert(offsetof(SECTION_IMAGE_INFORMATION,n)==o,#n)
++_Static_assert(ProcessImageInformation==37,"process class");
++_Static_assert(sizeof(SECTION_IMAGE_INFORMATION)==64,"section image size");
++FIELD(TransferAddress,0);FIELD(ZeroBits,8);FIELD(MaximumStackSize,16);FIELD(CommittedStackSize,24);
++FIELD(SubSystemType,32);FIELD(MinorSubsystemVersion,36);FIELD(MajorSubsystemVersion,38);
++FIELD(MajorOperatingSystemVersion,40);FIELD(MinorOperatingSystemVersion,42);
++FIELD(ImageCharacteristics,44);FIELD(DllCharacteristics,46);FIELD(Machine,48);
++FIELD(ImageContainsCode,50);FIELD(ImageFlags,51);FIELD(LoaderFlags,52);FIELD(ImageFileSize,56);FIELD(CheckSum,60);
++_Static_assert(sizeof(ULONG)==4,"return length");
+diff --git a/dlls/ntdll/aros/tests/image-info.c b/dlls/ntdll/aros/tests/image-info.c
+new file mode 100644
+index 0000000..64a54c6
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/image-info.c
+@@ -0,0 +1,44 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../image_info.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static void put(unsigned char *p,uint64_t v,unsigned n) {for(unsigned i=0;i<n;++i)p[i]=(unsigned char)(v>>(i*8));}
++static uint64_t get(const unsigned char *p,unsigned n) {uint64_t v=0;for(unsigned i=0;i<n;++i)v|=(uint64_t)p[i]<<(i*8);return v;}
++int main(void)
++{
++    unsigned char pe[512]={0},*o=pe+88;
++    put(pe,0x5a4d,2);put(pe+60,64,4);put(pe+64,0x4550,4);put(pe+68,0xaa64,2);put(pe+84,240,2);put(pe+86,0x22,2);
++    put(o,0x20b,2);put(o+4,4096,4);put(o+16,0x1000,4);put(o+24,0x140000000,8);put(o+32,4096,4);
++    put(o+40,6,2);put(o+42,2,2);put(o+48,7,2);put(o+50,1,2);put(o+56,0x5000,4);put(o+64,0x12345678,4);
++    put(o+68,3,2);put(o+70,0x8160,2);put(o+72,0x200000,8);put(o+80,0x3000,8);put(o+108,16,4);
++    struct wine_aros_image_info info={0};assert(wine_aros_image_info_init(&info,pe,sizeof(pe),0x204000000));
++    const unsigned char *b=info.bytes;
++    assert(get(b,8)==0x204001000 && !get(b+8,8));
++    assert(get(b+16,8)==0x200000 && get(b+24,8)==0x3000);
++    assert(get(b+32,4)==3 && get(b+36,2)==1 && get(b+38,2)==7 && get(b+40,2)==6 && get(b+42,2)==2);
++    assert(get(b+44,2)==0x22 && get(b+46,2)==0x8160 && get(b+48,2)==0xaa64);
++    assert(b[50]==1 && b[51]==4 && !get(b+52,4) && get(b+56,4)==512 && get(b+60,4)==0x12345678);
++    struct wine_aros_image_info saved=info;
++    for(size_t size=0;size<328;++size) {assert(!wine_aros_image_info_init(&info,pe,size,0x204000000));assert(!memcmp(&info,&saved,sizeof(info)));}
++    put(o+224,0x2000,4);assert(!wine_aros_image_info_init(&info,pe,sizeof(pe),0x204000000));put(o+224,0,4);
++    put(o+56,0x20000,4);assert(!wine_aros_image_info_init(&info,pe,sizeof(pe),UINT64_MAX-65535));put(o+56,0x5000,4);
++    assert(!wine_aros_image_info_init(&info,pe,sizeof(pe),0x204000001));
++    put(o+16,0x5000,4);assert(!wine_aros_image_info_init(&info,pe,sizeof(pe),0x204000000));put(o+16,0x1000,4);
++    assert(!memcmp(&info,&saved,sizeof(info)));
++    puts("PASS image metadata: actual relocated base, all header fields, zero padding, bounded parsing and failure-atomic refusal");
++    for(unsigned size=0;size<100;++size) {
++        uint64_t p[32]={3,0x19,9,0,UINT64_MAX,37,0x1000,size,0x2000};
++        wine_aros_image_info_dispatch(&info,(void *)p);
++        assert(p[0]==(size==64?0:0xc0000004u) && p[1]==64 && p[2]==(size==64?64:0));
++        if(size==64)assert(!memcmp((unsigned char *)p+24,info.bytes,64));
++    }
++    for(unsigned test=0;test<7;++test) {
++        uint64_t p[32]={3,0x19,9,0,UINT64_MAX,37,0x1000,64,0x2000};
++        switch(test) {case 0:p[4]=4;break;case 1:p[5]=0;break;case 2:p[6]=0;break;case 3:p[8]=UINT64_MAX;break;case 4:p[8]=0x103f;break;case 5:p[7]=UINT64_MAX;break;case 6:p[8]=0;break;}
++        wine_aros_image_info_dispatch(&info,(void *)p);
++        if(test==6)assert(!p[0] && p[2]==64);else assert(p[0] && !p[1] && !p[2]);
++    }
++    puts("PASS process query: exact64 output, all length mismatches, optional ULONG, handle/class/pointer/alias refusal");
++}
+-- 
+2.50.1 (Apple Git-155)
+
