@@ -643,3 +643,12 @@ enum_key/touch_key and ntdll/tests/reg.c. No external patch imported; no upstrea
 submission. Metadata derives from owned records and a native clock provider;
 clock conversion is shared with the qualified realtime API. HOST, layout,
 AROS compilation, full replay and real Windows/QEMU evidence are distinct.
+
+
+## Native value enumeration
+
+Patch0060 is John Knipper's LGPL-2.1-or-later Wine backend and ARM64 bridge.
+Pinned contracts were inspected in ntdll/unix/registry.c NtEnumerateValueKey/
+copy_key_value_info and server/registry.c enum_value/enum_key_value. Returned-
+prefix lengths, unaligned full data offset and short-buffer OVERFLOW follow
+those sources. No external patch imported and no upstream submission.

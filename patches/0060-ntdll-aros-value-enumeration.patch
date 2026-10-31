@@ -1,0 +1,221 @@
+From e935605f0ed7d015a6284ea414b32ba8523c844d Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 23:43:08 +0100
+Subject: [PATCH] ntdll: Enumerate owned AROS registry values through copied
+ snapshots.
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S          |  7 +++
+ dlls/ntdll/aros/registry.c                | 52 ++++++++++++++++++++++-
+ dlls/ntdll/aros/registry.h                |  1 +
+ dlls/ntdll/aros/tests/registry-layout.c   |  6 +++
+ dlls/ntdll/aros/tests/registry-metadata.c | 49 +++++++++++++++++++++
+ 5 files changed, 113 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 07a1796..59eda70 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -217,8 +217,11 @@ __wine_aros_dispatcher:
+ .Laros_not_token:
+     cmp x8, #0x16 /* NtQueryKey */
+     b.eq .Laros_key_query
++    cmp x8, #0x13 /* NtEnumerateValueKey: same six-argument packet */
++    b.eq .Laros_key_enum
+     cmp x8, #0x32 /* NtEnumerateKey */
+     b.ne .Laros_not_key_metadata
++.Laros_key_enum:
+     stp x3, x5, [sp, #48]
+     uxtw x10, w4
+     str x10, [sp, #72]
+@@ -1241,6 +1244,8 @@ __wine_aros_dispatcher:
+     cbz w0, .Laros_system_reply
+     b 4f
+ .Laros_not_mutant_query_reply:
++    cmp x8, #0x13
++    b.eq .Laros_metadata_reply
+     cmp x8, #0x16
+     b.eq .Laros_metadata_reply
+     cmp x8, #0x32
+@@ -1328,6 +1333,8 @@ __wine_aros_dispatcher:
+     b.ne 4f
+ .Laros_value_reply:
+     ldp x12, x13, [sp, #48]
++    cmp x8, #0x13
++    b.eq .Laros_metadata_capacity
+     cmp x8, #0x16
+     b.eq .Laros_metadata_capacity
+     cmp x8, #0x32
+diff --git a/dlls/ntdll/aros/registry.c b/dlls/ntdll/aros/registry.c
+index 0d069dd..63de000 100644
+--- a/dlls/ntdll/aros/registry.c
++++ b/dlls/ntdll/aros/registry.c
+@@ -249,7 +249,7 @@ void wine_aros_registry_fetch(struct wine_aros_registry *r,uint64_t channel,unsi
+ {
+     uint64_t h[6];for(unsigned i=0;i<6;++i)h[i]=get(packet+8*i);
+     memset(packet,0,256);uint32_t status=0xc000000du;
+-    if(h[0]!=3 || (h[1]!=0x17 && h[1]!=0x16 && h[1]!=0x32) || h[2]!=22 || !channel)goto done;
++    if(h[0]!=3 || (h[1]!=0x17 && h[1]!=0x16 && h[1]!=0x32 && h[1]!=0x13) || h[2]!=22 || !channel)goto done;
+     struct wine_aros_registry_query *q=r->queries;
+     while(q && q->channel!=channel)q=q->next;
+     if(!q || q->token!=h[4] || q->service!=h[1])goto done;
+@@ -262,6 +262,53 @@ void wine_aros_registry_fetch(struct wine_aros_registry *r,uint64_t channel,unsi
+ done:put(packet,status,8);
+ }
+ 
++/* NtEnumerateValueKey uses the pinned frontend's returned name/data lengths,
++ * and BUFFER_OVERFLOW even below the fixed header, unlike QueryValueKey. */
++static uint32_t enumerate_values(struct wine_aros_registry *r,uint64_t channel,const uint64_t h[10],unsigned char packet[256])
++{
++    unsigned kind=(uint32_t)h[6];size_t fixed;
++    switch(kind) {case 0:case 2:fixed=12;break;case 1:fixed=20;break;default:return 0xc000000du;}
++    struct key *key=wine_aros_handle_get(r->handles,h[4],WINE_AROS_KEY);
++    if(!key)return 0xc0000008u;
++    if(!(key->access&1))return 0xc0000022u;
++    struct value *value=NULL;
++    for(struct value *v=key->node->values;v;v=v->next) {
++        uint32_t rank=0;
++        for(struct value *p=key->node->values;p;p=p->next)if(compare(p->name,v->name)<0)++rank;
++        if(rank==(uint32_t)h[5]) {value=v;break;}
++    }
++    if(!value)return 0x8000001au;
++    size_t name=kind==2?0:strlen(value->name)*2,data=kind==0?0:value->length;
++    size_t required=fixed+name+data,capacity=(uint32_t)h[8],copied=capacity<required?capacity:required;
++    if(!range(h[9],4) || (copied && !range(h[7],copied)))return 0xc0000005u;
++    if(copied && h[7]<h[9]+4 && h[9]<h[7]+copied)return 0xc000000du;
++    wine_aros_registry_cancel(r,channel);
++    if(copied>224 && (r->query_count>=64 || r->next_query==UINT64_MAX))return 0xc0000017u;
++    unsigned char *bytes=calloc(1,required);if(!bytes)return 0xc0000017u;
++    size_t returned=capacity>fixed?capacity-fixed:0;
++    size_t returned_name=returned<name?returned:name;
++    size_t returned_data=returned>name?returned-name:0;if(returned_data>data)returned_data=data;
++    put(bytes+4,value->type,4);
++    if(kind==0)put(bytes+8,returned_name,4);
++    else if(kind==1) {
++        put(bytes+8,fixed+returned_name,4);put(bytes+12,returned_data,4);put(bytes+16,returned_name,4);
++    } else put(bytes+8,returned_data,4);
++    for(size_t i=0;i<name/2;++i)put(bytes+fixed+2*i,(unsigned char)value->name[i],2);
++    if(data)memcpy(bytes+fixed+name,value->data,data);
++    uint32_t status=capacity<required?0x80000005u:0;
++    if(copied>224) {
++        struct wine_aros_registry_query *q=calloc(1,sizeof(*q));
++        if(!q) {free(bytes);return 0xc0000017u;}
++        q->channel=channel;q->service=h[1];q->token=++r->next_query;q->required=required;q->copied=copied;
++        q->cursor=224;q->status=status;q->bytes=bytes;q->next=r->queries;r->queries=q;++r->query_count;
++        put(packet+24,q->token,8);
++    }
++    put(packet+8,required,8);put(packet+16,copied,8);
++    if(copied)memcpy(packet+32,bytes,copied<224?copied:224);
++    if(copied<=224)free(bytes);
++    return status;
++}
++
+ /* Protocol27: h4 handle,h5 index,h6 class,h7 buffer,h8 DWORD capacity,h9 length.
+  * QueryKey ignores h5. Protocol22 collects by channel, service, token and cursor.
+  * Empty class metadata is real: this profile refuses nonempty creation classes. */
+@@ -269,7 +316,8 @@ void wine_aros_registry_metadata(struct wine_aros_registry *r,uint64_t channel,u
+ {
+     uint64_t h[10];for(unsigned i=0;i<10;++i)h[i]=get(packet+8*i);
+     memset(packet,0,256);uint32_t status=0xc000000du;
+-    if(!r || !r->handles || !channel || h[0]!=3 || h[2]!=27 || (h[1]!=0x16 && h[1]!=0x32))goto done;
++    if(!r || !r->handles || !channel || h[0]!=3 || h[2]!=27 || (h[1]!=0x16 && h[1]!=0x32 && h[1]!=0x13))goto done;
++    if(h[1]==0x13) {status=enumerate_values(r,channel,h,packet);goto done;}
+     if(h[1]==0x32 && (uint32_t)h[5]==UINT32_MAX) {status=0x8000001au;goto done;}
+     unsigned kind=(uint32_t)h[6];size_t fixed;
+     switch(kind) {case 0:fixed=16;break;case 1:fixed=24;break;case 2:fixed=44;break;
+diff --git a/dlls/ntdll/aros/registry.h b/dlls/ntdll/aros/registry.h
+index 5d46913..c0fd444 100644
+--- a/dlls/ntdll/aros/registry.h
++++ b/dlls/ntdll/aros/registry.h
+@@ -23,6 +23,7 @@ struct wine_aros_registry
+ int wine_aros_registry_init(struct wine_aros_registry *,struct wine_aros_handles *);
+ /* Install before provisioning to retain actual Windows1601 modification times. */
+ int wine_aros_registry_clock(struct wine_aros_registry *,void *,int (*)(void *,uint64_t *));
++/* Protocol27: QueryKey, EnumerateKey and EnumerateValueKey copied snapshots. */
+ void wine_aros_registry_metadata(struct wine_aros_registry *,uint64_t,unsigned char packet[256]);
+ int wine_aros_registry_key(struct wine_aros_registry *,const char *absolute_name);
+ /* Trusted profile provisioning may grant rights on one existing key. No
+diff --git a/dlls/ntdll/aros/tests/registry-layout.c b/dlls/ntdll/aros/tests/registry-layout.c
+index fa192ef..4cf6651 100644
+--- a/dlls/ntdll/aros/tests/registry-layout.c
++++ b/dlls/ntdll/aros/tests/registry-layout.c
+@@ -25,3 +25,9 @@ _Static_assert(sizeof(KEY_CACHED_INFORMATION)==40,"cached padded size");
+ _Static_assert(offsetof(KEY_CACHED_INFORMATION,NameLength)==32,"cached name length");
+ _Static_assert(KeyBasicInformation==0 && KeyNodeInformation==1 && KeyFullInformation==2 && KeyNameInformation==3 && KeyCachedInformation==4,"key classes");
+ _Static_assert(KEY_ENUMERATE_SUB_KEYS==8,"enumeration right");
++
++_Static_assert(offsetof(KEY_VALUE_BASIC_INFORMATION,Name)==12,"value basic name");
++_Static_assert(offsetof(KEY_VALUE_FULL_INFORMATION,Name)==20,"value full name");
++_Static_assert(offsetof(KEY_VALUE_FULL_INFORMATION,DataOffset)==8,"value data offset");
++_Static_assert(offsetof(KEY_VALUE_FULL_INFORMATION,DataLength)==12,"value full length");
++_Static_assert(KeyValueBasicInformation==0 && KeyValueFullInformation==1,"value enumeration classes");
+diff --git a/dlls/ntdll/aros/tests/registry-metadata.c b/dlls/ntdll/aros/tests/registry-metadata.c
+index c7b8831..101cb16 100644
+--- a/dlls/ntdll/aros/tests/registry-metadata.c
++++ b/dlls/ntdll/aros/tests/registry-metadata.c
+@@ -25,6 +25,54 @@ static void query(struct wine_aros_registry *r,uint64_t service,uint64_t key,uns
+ }
+ static void text(const unsigned char *p,const char *name,size_t n)
+ {for(size_t i=0;i<n;++i)assert(p[2*i]==(unsigned char)name[i] && !p[2*i+1]);}
++static void set_value(struct wine_aros_registry *r,uint64_t key,const char *name,const unsigned char *bytes,size_t length)
++{
++    struct wine_aros_name n={0};unsigned char reply[256];size_t namesize=strlen(name)*2;
++    n.length=namesize+length;n.bytes=calloc(1,n.length?n.length:1);assert(n.bytes);
++    for(size_t i=0;i<namesize/2;++i)n.bytes[2*i]=(unsigned char)name[i];
++    if(length)memcpy(n.bytes+namesize,bytes,length);
++    n.header[0]=3;n.header[1]=0x60;n.header[2]=6;n.header[4]=key;n.header[7]=3;
++    n.header[9]=length;n.header[11]=namesize;n.header[14]=n.length;
++    wine_aros_registry_dispatch_channel(r,7,&n,reply);free(n.bytes);assert(!u64(reply));
++}
++static void enumeration_tests(struct wine_aros_registry *r,struct wine_aros_handles *handles)
++{
++    const char *path="\\Registry\\Machine\\Values";unsigned char packet[256],data[1025],assembled[1055];
++    assert(wine_aros_registry_key(r,path));assert(wine_aros_registry_key_access(r,path,0xf003f));
++    assert(wine_aros_registry_dword(r,path,"",42));assert(wine_aros_registry_dword(r,path,"Zulu",123));
++    uint64_t key=open_key(r,path,0xf003f),denied=open_key(r,path,8);
++    for(size_t i=0;i<sizeof(data);++i)data[i]=(unsigned char)(i*17);
++    set_value(r,key,"Alpha",data,sizeof(data));
++    query(r,0x13,key,0,0,100,packet);assert(!u64(packet) && u64(packet+8)==12 && !u32(packet+40));
++    query(r,0x13,key,1,0,100,packet);assert(!u64(packet) && u64(packet+8)==22 && u32(packet+36)==3 && u32(packet+40)==10);text(packet+44,"Alpha",5);
++    query(r,0x13,key,1,1,24,packet);assert(u64(packet)==0x80000005u && u64(packet+8)==1055);
++    assert(u32(packet+40)==24 && !u32(packet+44) && u32(packet+48)==4);text(packet+52,"Al",2);
++    query(r,0x13,key,1,1,33,packet);assert(u64(packet)==0x80000005u && u32(packet+40)==30 && u32(packet+44)==3 && u32(packet+48)==10);
++    text(packet+52,"Alpha",5);assert(!memcmp(packet+62,data,3));
++    for(unsigned size=0;size<12;++size) {
++        query(r,0x13,key,1,2,size,packet);assert(u64(packet)==0x80000005u && u64(packet+8)==1037 && u64(packet+16)==size);
++    }
++    query(r,0x13,key,1,2,16,packet);assert(u64(packet)==0x80000005u && u32(packet+40)==4 && !memcmp(packet+44,data,4));
++    query(r,0x13,0,0,1,100,packet);assert(u64(packet)==0xc0000008u && !u64(packet+8));
++    query(r,0x13,0,UINT32_MAX,1,100,packet);assert(u64(packet)==0xc0000008u);
++    query(r,0x13,key,UINT32_MAX,1,100,packet);assert(u64(packet)==0x8000001au);
++    query(r,0x13,key,3,1,100,packet);assert(u64(packet)==0x8000001au && !u64(packet+8));
++    query(r,0x13,key,0,3,100,packet);assert(u64(packet)==0xc000000du);
++    query(r,0x13,denied,0,1,100,packet);assert(u64(packet)==0xc0000022u);
++    query(r,0x13,key,1,1,1055,packet);assert(!u64(packet) && r->query_count==1);
++    uint64_t token=u64(packet+24);memcpy(assembled,packet+32,224);
++    unsigned char replacement=77;set_value(r,key,"alpha",&replacement,1);
++    assert(!wine_aros_handle_close(handles,key)); /* close returns NT success */
++    for(size_t cursor=224;cursor<sizeof(assembled);cursor+=224) {
++        uint64_t fetch[32]={3,0x13,22,0,token,cursor};memcpy(packet,fetch,256);wine_aros_registry_fetch(r,7,packet);
++        assert(!u64(packet) && u64(packet+8)==sizeof(assembled));
++        size_t n=sizeof(assembled)-cursor;if(n>224)n=224;memcpy(assembled+cursor,packet+32,n);
++    }
++    assert(!r->query_count && !memcmp(assembled+30,data,sizeof(data)));
++    key=open_key(r,path,1);query(r,0x13,key,1,1,100,packet);assert(!u64(packet) && u64(packet+8)==31 && u32(packet+44)==1);
++    text(packet+52,"Alpha",5);assert(packet[62]==77);
++    puts("PASS value enumeration: real ordered/default names, Basic/Full/Partial, returned-prefix metadata, overflow, rights and replacement/close-retained snapshots");
++}
+ int main(void)
+ {
+     struct wine_aros_handles h={0};struct wine_aros_registry r={0};unsigned char reply[256],saved[256];
+@@ -74,6 +122,7 @@ int main(void)
+     memcpy(reply,fetch,256);wine_aros_registry_fetch(&r,7,reply);assert(!u64(reply) && u64(reply+8)==required && !u64(reply+24) && !r.query_count);
+     unsigned char complete[512];memcpy(complete,saved+32,224);memcpy(complete+224,reply+32,(size_t)required-224);
+     assert(u32(complete)==strlen(longpath)*2);text(complete+4,longpath,strlen(longpath));
++    enumeration_tests(&r,&h);
+     wine_aros_registry_destroy(&r);wine_aros_handles_destroy(&h);
+     assert(!r.nodes && !r.queries && !r.query_count);
+     puts("PASS registry metadata: genuine owned children/statistics, preserved case, clock mutations, short buffers, rights and immutable service-bound snapshots");
+-- 
+2.54.0 (Apple Git-157)
+

@@ -163,3 +163,25 @@ clock failure, rights, short/error outputs and channel/service-bound snapshots.
 Windows checks include native time bounds, metadata through real DLL exports,
 384-byte enumeration and odd-length overflow replies. Qualification evidence
 belongs in wincompat-aros/docs/desktop/key-metadata-evidence.json.
+
+
+## Value enumeration
+
+NtEnumerateValueKey shares protocol27's six arguments and protocol22's service-
+bound immutable collection. Basic, Full and Partial information select actual
+owned values in case-insensitive lexical order, including the default empty
+name. KEY_QUERY_VALUE is required. Unsupported classes are rejected before
+lookup; invalid handles, denied access and exhausted indices preserve outputs.
+Unlike key enumeration, UINT32_MAX does not bypass handle validation.
+
+The pinned frontend returns BUFFER_OVERFLOW whenever capacity is below the
+required record, including below the fixed header. The required total includes
+the complete original name/data. Basic NameLength, Full NameLength/DataLength
+and Partial DataLength describe returned bytes. Full DataOffset follows the
+returned name prefix; data immediately follows the complete name without extra
+alignment. An odd-sized name prefix is retained exactly. No absent value or
+empty-success result is invented. Pending snapshots remain immutable across
+value replacement and public handle closure; thread cancellation/teardown drains
+them. The HOST metadata fixture exercises these ownership and boundary cases;
+the Windows fixture checks all three classes, default names,543-byte results,
+249-byte overflow, tiny buffers and refusal output preservation.

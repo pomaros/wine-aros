@@ -58,3 +58,4 @@
 0057-ntdll-aros-atom-query.patch
 0058-ntdll-aros-native-mutants.patch
 0059-ntdll-aros-key-metadata.patch
+0060-ntdll-aros-value-enumeration.patch
