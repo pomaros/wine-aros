@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!-- Copyright (c) 2026 John Knipper -->
 
-# AROS image sections
+# AROS sections
 
 Patch0014 implements anonymous SEC_IMAGE creation with an existing read-only
 file. Protocol11 copies optional MaximumSize (zero for the supported complete
@@ -14,7 +14,7 @@ The section snapshots actual backing through retained file reads, handling
 partial reads and premature EOF. Admission is bounded to64 MiB. The native
 validator checks the complete PE and supplies preferred base/image extent;
 image_info.c derives SECTION_IMAGE_INFORMATION from the validated bytes.
-Snapshot and file lease survive the original handle close. Section close frees
+Snapshot and file lease survive the original handle close. Final reference release frees
 both; map views require independent ownership before outliving that handle.
 The native getters are borrowed and are not guest pointers.
 
@@ -27,3 +27,25 @@ integration uses the full PE parser and real DLL files.
 [AROS runtime evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/console/section-evidence.json)
 confirms Wine create/query, file close and subsequent map request. Mapping,
 console execution and complete process shutdown are separate requirements.
+
+
+Named shared data sections retain an opaque native backing lease. The namespace,
+open handles and independent mapping owners retain references; the final release
+invokes the provider callback. Mapping owners must acknowledge native unmapping
+before releasing their section reference. No native pointer is returned to Wine.
+The native provider owns backing destruction and its acknowledgment.
+
+Each handle stores its own access grant. Querying either BasicInformation or
+ImageInformation requires SECTION_QUERY. BasicInformation returns the real size,
+SEC_COMMIT for data or SEC_IMAGE for images, a null BaseAddress and zero padding.
+Data sections refuse ImageInformation with STATUS_SECTION_NOT_IMAGE. Read-only
+session sections grant QUERY and MAP_READ only. Private image-view admission
+checks read/execute rights and refuses shared objects; a separate shared-view
+path is required before Wine can read the backing directly.
+
+The native session profile uses the pinned server/mapping.c initial allocation:
+session_shm_t plus512 object_shm_t entries, rounded to4K. The PE layout gate checks
+both type sizes against server_session.h. This supplies backing geometry, not
+class objects, seqlocks or user handle entries. [Native open/query evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/named-section-evidence.json)
+covers three Windows threads, separate handle grants, closure and full console
+regression. It does not qualify shared mapping or GUI initialization.

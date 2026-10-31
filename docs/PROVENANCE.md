@@ -418,3 +418,16 @@ sanitizer suites and PE protocol layout checks cover both namespaces. Native
 runtime evidence is in wincompat-aros/docs/desktop/user-atoms-evidence.json.
 No class/window lifetime or shared multi-process session claim. Private downstream.
 The38-patch replay matches tree08520270c41ebd279112f9fd777edfb663a35dbf.
+
+
+## Named shared data sections
+
+Patch0039 extends the original LGPL-2.1-or-later section and namespace backends
+by John Knipper. Each handle owns its grant/reference; named shared objects hold
+an opaque native backing lease. BasicInformation and data/image distinction
+follow pinned Wine11.0 virtual.c, with initial session geometry from mapping.c
+and protocol types. No Wine-derived implementation is moved into MIT/APL files.
+Three sanitized HOST suites, PE layout checks and AROS object compilation pass.
+Native Windows open/query and console evidence lives in wincompat-aros.
+The39-patch replay matches tree1a1f749d964fbfd7cc146361eefe9d067526c0a3.
+Shared view mapping/class initialization remain separate. Private downstream only.

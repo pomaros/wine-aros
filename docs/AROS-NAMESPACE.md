@@ -23,14 +23,22 @@ directory and registry handles cannot be used as namespace roots. NtClose and
 typed teardown release handles before namespace nodes; unrelated handles survive
 typed cleanup. This is not a full Windows security/ACL implementation.
 
-Section lookup in this directory-only namespace returns OBJECT_NAME_NOT_FOUND
-or OBJECT_PATH_NOT_FOUND for absent names, and OBJECT_TYPE_MISMATCH for a name
-that actually denotes a directory. It never fabricates a section mapping.
-Wine can therefore attempt its normal filesystem DLL search when KnownDlls has
-no matching section. Creating/querying/enumerating NT objects, named sections,
-symlinks and cross-process namespace sharing are separate work.
+Trusted provisioning can bind an existing section object to an absolute name.
+The namespace retains one reference; each successful NtOpenSection creates a
+separate SECTION handle with its own granted rights and reference. Removing
+namespace nodes does not invalidate open section handles or independent view
+references. A directory cannot be used as a section, and a section cannot be a
+namespace parent. Missing names retain NAME_NOT_FOUND/PATH_NOT_FOUND behavior.
+
+The explicit native session profile provisions `\KernelObjects\__wine_session`
+using actual owned shared backing. Read/query grants do not permit write or
+execute access. It supplies a real named section object; shared view mapping,
+class allocation and cross-process session sharing are separate capabilities.
+The default empty KnownDlls directory remains unchanged.
 
 `tools/test-namespace.py` checks real state lookup, case rules, relative roots,
-rights, type separation, missing section names, stale handles and cleanup under
+per-handle rights, type separation, missing section names, stale handles,
+shared section basic information and retained ownership after name/handle
+closure under
 HOST sanitizers. Pinned Windows layout/constant assertions and AROS compilation
 are separate from real Wine execution. [Evidence](namespace-evidence.json).

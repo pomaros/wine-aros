@@ -3,6 +3,17 @@
 
 # Journal
 
+## Named shared data sections qualified
+
+Patch0039 adds named shared data section ownership and per-handle rights without
+replacing the existing object table. Basic query returns real extent/flags;
+read-only handles cannot query without QUERY rights, and data is not an image.
+Three HOST sanitizer suites, layout gates and AROS compilation pass. All39 patches
+replay identically. The native fixture opens/queries through real Wine calls on
+main and both Windows workers, then checks resource drain alongside W-CON.
+See wincompat-aros/docs/desktop/named-section-evidence.json. Mapping shared views
+and allocating Wine class metadata remain pending; no GUI claim.
+
 ## Separate user atoms qualified under AROS
 
 Patch0038 adds Wine's separate user atom namespace and28 standard names, sharing
