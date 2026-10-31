@@ -21,7 +21,8 @@ live in wincompat-aros. Read them before adding build or runtime code.
 
 See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [provenance](docs/PROVENANCE.md), [AROS NT transport](docs/AROS-DISPATCH.md),
-[native reservation/query ledger](docs/AROS-VIRTUAL.md), and [journal](NOTES.md).
+[native reservation/query ledger](docs/AROS-VIRTUAL.md),
+[initial process parameters](docs/AROS-PROCESS.md), and [journal](NOTES.md).
 
 ## License
 

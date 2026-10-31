@@ -3,3 +3,4 @@
 0002-ntdll-track-aros-virtual-memory.patch
 0003-ntdll-marshal-aros-virtual-memory.patch
 0004-ntdll-query-aros-virtual-memory.patch
+0005-ntdll-serialize-aros-process-parameters.patch

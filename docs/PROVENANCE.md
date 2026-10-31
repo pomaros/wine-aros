@@ -64,3 +64,13 @@ No Unix implementation is copied into AROS or MIT integration sources. The
 four-patch replay matches its source tree. HOST sanitizer and AROS object checks
 pass, and actual ntdll queries execute under coherent QEMU. [Evidence](query-evidence.json).
 Private PomAROS downstream work; no external upstream submission.
+
+## Initial process parameter serialization
+
+Patch0005 is original LGPL-2.1-or-later Wine-backend work by John Knipper.
+Its field layout and allocation ownership were checked against pinned
+include/winternl.h and dlls/ntdll/env.c. No Wine implementation is copied into
+MIT/APL sources. Five-patch replay matches the editing tree. HOST sanitizers,
+Windows ARM64 layout assertions and AROS object compilation pass; guest startup
+integration is pending. [Contract](AROS-PROCESS.md), [evidence](process-evidence.json).
+Private downstream preparation, not submitted upstream.
