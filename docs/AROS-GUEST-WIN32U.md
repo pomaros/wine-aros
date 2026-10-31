@@ -44,3 +44,36 @@ adapter using genuine ntdll and then executes the existing console workload.
 It checks repeated once calls, static mutex initialization, recursive ownership,
 invalid attributes and destruction. It does not exercise contention or SEH.
 See wincompat-aros/docs/desktop/guest-profile-evidence.json for runtime evidence.
+
+## Direct PE implementation module
+
+`aros/guest_module.c` replaces both `main.c` syscall thunks and `syscall.c`
+Unix table registration in the guest implementation build. The DLL exports the
+implementation functions directly. Its process attach disables thread callouts;
+actual GUI initialization belongs to NtUserInitializeClientPfnArrays/init_user.
+The pinned unsupported-call stubs retain Wine's explicit exception path. This
+entry object does not imply a linked or runtime-qualified Win32u DLL.
+
+The guest profile exposes the implementation-side Vulkan wrapper structures,
+as it does for the GDI/OpenGL structures. That supplies consistent compilation
+interfaces; it neither loads a Vulkan library nor qualifies a graphics driver.
+
+`tools/build-guest-win32u-module.py` compiles the complete profile and records
+all per-file outcomes, instead of stopping at the first error. It generates
+D3D11/D3D12 and SDK-layer headers with the supplied pinned Wine WIDL into its
+own output directory. The original console build's generated headers are read
+only. The receipt binds the WIDL/compiler, source commit/tree, included inputs
+and generated headers. `PARTIAL_OBJECT_BUILD_NOT_LINKED` is an inventory result,
+not a successful module build. Use fresh output paths:
+
+```sh
+python3 tools/build-guest-win32u-module.py --wine ../Build/w-gui-win32u-source \
+  --generated-include ../Build/w-con-wine-tools/include \
+  --widl ../Build/w-con-wine-tools/tools/widl/widl \
+  --out ../wincompat-aros/artifacts/win32u-module-fresh
+```
+
+The profile has46 source files because one guest module replaces two Unix/PE
+entry files. The remaining host-library and private-ntdll dependencies require
+actual PE/native providers before linking and execution. Evidence and the
+unresolved-provider inventory live in wincompat-aros/docs/desktop/module-evidence.json.

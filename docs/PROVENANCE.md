@@ -452,3 +452,13 @@ It adds class metadata, user-atom ownership helpers and native shared publicatio
 no Unix server process or Apple source is copied into the MIT integration/core.
 Private downstream, not submitted upstream. [Contract](AROS-CLASSES.md);
 HOST/AROS/replay/runtime evidence lives in wincompat-aros.
+
+## Direct Win32u implementation entry
+
+Patch0042 adds the original AROS PE entry with the unsupported-call exception
+path derived from pinned Wine syscall.c (Alexandre Julliard2021), preserving
+LGPL-2.1-or-later and attribution. Vulkan wrapper type visibility follows the
+existing guest GDI/OpenGL profile; no Apple graphics sources are included.
+The WIDL-generated D3D headers stay in ignored build output with source/tool
+identities. All42 patches replay; compilation/link inventory is explicitly
+partial, with no DLL/runtime claim. Private downstream, not submitted upstream.

@@ -1,0 +1,97 @@
+From c29237fc7575854d1f0d77bb6e6090801a6502f2 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 20:00:05 +0100
+Subject: [PATCH] win32u: define guest PE module entry and implementation
+ interfaces
+
+---
+ dlls/win32u/aros/guest_module.c | 55 +++++++++++++++++++++++++++++++++
+ include/wine/vulkan_driver.h    |  4 +--
+ 2 files changed, 57 insertions(+), 2 deletions(-)
+ create mode 100644 dlls/win32u/aros/guest_module.c
+
+diff --git a/dlls/win32u/aros/guest_module.c b/dlls/win32u/aros/guest_module.c
+new file mode 100644
+index 0000000..ccc94a5
+--- /dev/null
++++ b/dlls/win32u/aros/guest_module.c
+@@ -0,0 +1,55 @@
++/*
++ * AROS isolated Win32u implementation module.
++ * Copyright 2026 John Knipper
++ * Stub exception path derived from syscall.c, Copyright 2021 Alexandre Julliard.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#if !defined(WINE_AROS_GUEST) || !defined(__WINE_PE_BUILD) || !defined(__aarch64__)
++#error This module requires the AROS ARM64 guest PE profile
++#endif
++#include <stdarg.h>
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winnt.h"
++#include "winternl.h"
++#include "ntgdi_private.h"
++#include "ntuser_private.h"
++#include "win32syscalls.h"
++
++/* Direct PE implementation exports replace the Unix syscall-service table.
++ * Win32u's actual init_user still runs from NtUserInitializeClientPfnArrays;
++ * loading the module does not manufacture initialized GUI state. */
++ULONG_PTR zero_bits;
++BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,void *reserved)
++{
++    (void)reserved;
++    if(reason==DLL_PROCESS_ATTACH)return !LdrDisableThreadCalloutsForDll(instance);
++    return TRUE;
++}
++
++static void stub_syscall( const char *name )
++{
++    CONTEXT context = { .ContextFlags = CONTEXT_FULL };
++    EXCEPTION_RECORD rec =
++    {
++        .ExceptionCode = EXCEPTION_WINE_STUB,
++        .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
++        .NumberParameters = 2,
++        .ExceptionInformation[0] = (ULONG_PTR)"win32u",
++        .ExceptionInformation[1] = (ULONG_PTR)name,
++    };
++    NtGetContextThread( GetCurrentThread(), &context );
++#ifdef __i386__
++    rec.ExceptionAddress = (void *)context.Eip;
++#elif defined __x86_64__
++    rec.ExceptionAddress = (void *)context.Rip;
++#elif defined __arm__ || defined __aarch64__
++    rec.ExceptionAddress = (void *)context.Pc;
++#endif
++    NtRaiseException( &rec, &context, TRUE );
++}
++
++#define SYSCALL_STUB(name) void name(void) { stub_syscall( #name ); }
++ALL_SYSCALL_STUBS
++
+diff --git a/include/wine/vulkan_driver.h b/include/wine/vulkan_driver.h
+index d2e2db3..8c5446c 100644
+--- a/include/wine/vulkan_driver.h
++++ b/include/wine/vulkan_driver.h
+@@ -83,7 +83,7 @@ struct VkDevice_T
+     struct VkQueue_T queues[1];
+ };
+ 
+-#ifdef WINE_UNIX_LIB
++#if defined(WINE_UNIX_LIB) || defined(WINE_AROS_GUEST)
+ 
+ #include "wine/rbtree.h"
+ #include "wine/list.h"
+@@ -363,6 +363,6 @@ struct vulkan_driver_funcs
+     void (*p_map_device_extensions)( struct vulkan_device_extensions *extensions );
+ };
+ 
+-#endif /* WINE_UNIX_LIB */
++#endif /* WINE_UNIX_LIB || WINE_AROS_GUEST */
+ 
+ #endif /* __WINE_VULKAN_DRIVER_H */
+-- 
+2.54.0 (Apple Git-157)
+

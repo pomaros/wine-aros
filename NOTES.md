@@ -3,6 +3,16 @@
 
 # Journal
 
+## Direct PE module entry and complete input inventory
+
+Patch0042 defines Win32u's guest implementation entry and exposes its Vulkan
+wrapper types. The complete builder generates D3D headers using Wine WIDL and
+compiles43 of46 sources. FreeType/OpenGL/Vulkan host-library loading remains
+unresolved; a link diagnostic lists nine missing providers after real Wine
+transport/callback objects and ntdll/ucrtbase/kernel32 import libraries are
+included. All42 patches replay identically. This is partial compilation, not a
+linked or executed DLL. See wincompat-aros/docs/desktop/module-evidence.json.
+
 ## Shared class object provider
 
 Patch0041 handles genuine Wine create/destroy class requests with per-class user
