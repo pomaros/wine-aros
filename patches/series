@@ -46,3 +46,4 @@
 0045-ntdll-aros-system-basic.patch
 0046-ntdll-aros-open-key-ex.patch
 0047-ntdll-aros-create-registry-keys.patch
+0048-ntdll-aros-registry-values.patch

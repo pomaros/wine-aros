@@ -5,8 +5,8 @@
 
 The AROS Wine backend owns a process-local, volatile registry profile. Native
 provisioning creates keys (including parents) and DWORD values before guest
-execution. NtOpenKey and normal-option NtOpenKeyEx search that state, check the provisioned per-key rights, and
-returns a shared-table key handle. The default grant is KEY_READ. NtCreateKey
+execution. NtOpenKey and normal-option NtOpenKeyEx search that state, check
+the provisioned per-key rights and return a shared-table key handle. The default grant is KEY_READ. NtCreateKey
 opens existing keys or creates an absent final component with normal or volatile
 options, no class/title, and an optional created/existing disposition. Missing
 intermediate keys return OBJECT_NAME_NOT_FOUND so Wine's recursive helper can
@@ -15,10 +15,14 @@ KEY_CREATE_SUB_KEY on a supplied root handle; children inherit the parent grant.
 A normal child of an explicitly volatile parent returns CHILD_MUST_BE_VOLATILE;
 opening an existing volatile key does not change its storage flag.
 Guest growth is bounded to4096 nodes and1MiB of key names, with a32767-character
-resolved path limit. Failed rights checks or handle allocation publish no key. Missing keys/parents/values fail in lookup operations. NtQueryValueKey supports
-KeyValuePartialInformation for DWORDs, with required length, short-buffer and
-partial-copy behavior. Value mutations, other information classes and persistence are not
-implemented. Key/value lookup is ASCII case-insensitive; other Unicode names
+resolved path limit. Failed rights checks or handle allocation publish no key.
+Missing keys/parents/values fail in lookup operations. NtSetValueKey stores raw
+bytes and a32-bit type, with query/set rights checked
+on the actual typed handle. NtQueryValueKey supports KeyValuePartialInformation
+with required length, short-buffer and partial-copy behavior. Value types and
+bytes are preserved, including empty/default names, zero lengths, odd binary
+lengths and strings without synthesized terminators. Other information classes
+and persistence are not implemented. Key/value lookup is ASCII case-insensitive; other Unicode names
 return NOT_SUPPORTED rather than incorrect case folding.
 
 The console bootstrap profile provisions Session Manager SafeProcessSearchMode
@@ -26,7 +30,7 @@ and SafeDllSearchMode as DWORD1. These are actual entries in the profile, not
 responses selected solely by syscall number. The real Wine loader reads them
 and closes its key. The current user key is provisioned with KEY_ALL_ACCESS
 for RtlOpenCurrentUser; parent and machine-key grants remain KEY_READ.
-Granting rights does not implement mutation operations. [User identity](AROS-TOKEN.md).
+These grants do not implement a Windows security-descriptor evaluator. [User identity](AROS-TOKEN.md).
 This profile is not a complete Wine prefix or Windows registry.
 
 `object.[ch]` owns a shared process handle namespace. Directory and key IDs are
@@ -88,3 +92,34 @@ so later value-query authorization is identical to ordinary handles. Relative
 lookup validates a live typed root. No absent key is synthesized.
 The GUI font initialization's captured call opens the native user's existing
 key with MAXIMUM_ALLOWED, zero object flags and zero options.
+
+## Copied values and query snapshots
+
+For NtSetValueKey, protocol6 concatenates the counted UTF-16 name and raw data.
+Word11 is name length, word9 data length, word14 their sum and word15 the chunk
+offset. Each length is at most65534; only the raw data may have odd length.
+The existing per-channel transfer validates the complete immutable header and
+sequential fragments before a write. The controller never reads the guest data
+pointer. TitleIndex0 is supported. Replacement allocates the complete value
+before publishing it. Resident value names/data are bounded to4MiB and4096
+entries per process; nodes/key names have their separate limits above.
+
+A query builds an immutable partial-information snapshot. Replies contain
+status, required bytes, copied bytes and continuation token in words0..3,
+followed by up to224 data bytes. Large results retain a native snapshot owned
+by the admitted thread channel. Protocol22 fetches identify token and exact
+next cursor; they cannot borrow a foreign channel's snapshot. Completion frees
+the snapshot, as do cancellation and thread/process teardown. There are at most
+64 snapshots, and token IDs never wrap or reuse. A concurrent value replacement
+does not alter an in-flight query. ReturnLength is required; aliases with
+copied output are refused. Even a buffer smaller than the12-byte header receives the prefix that fits, matching
+the pinned Wine path, then returns BUFFER_TOO_SMALL. Arbitrary invalid guest
+mappings still require
+exception-to-NTSTATUS conversion.
+
+HOST tests exercise65534 bytes, replacement during collection, foreign/stale
+identities, wrong cursors, short buffers, default/empty values and cleanup.
+The Windows fixture crosses name/data packet boundaries, collects long success
+and overflow results, checks case folding, replacement and denied writes, then
+runs TLS/class/Win32u/W-CON regression. Evidence belongs in wincompat-aros
+ docs/desktop/registry-values-evidence.json.

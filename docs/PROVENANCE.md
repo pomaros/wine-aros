@@ -515,3 +515,12 @@ ntdll/unix/registry.c NtCreateKey and server/registry.c create_key_object.
 It extends the existing process-owned native profile; no registry hive or
 Windows security database is imported. Private PomAROS change, not submitted
 upstream. Evidence: wincompat-aros/docs/desktop/create-key-evidence.json.
+
+## Typed registry values and copied snapshots
+
+Patch0048 is original John Knipper LGPL-2.1-or-later backend code against the
+locked Wine11.0 base. Layout and short-buffer semantics reference winternl.h
+and ntdll/unix/registry.c NtQueryValueKey/NtSetValueKey. The transport uses the
+existing admitted native channel, copied buffers and process-owned profile.
+No guest pointer is dereferenced by native registry code. Private PomAROS
+change, not submitted upstream. Evidence: wincompat-aros/docs/desktop/registry-values-evidence.json.
