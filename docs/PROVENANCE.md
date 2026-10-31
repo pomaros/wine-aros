@@ -431,3 +431,14 @@ Three sanitized HOST suites, PE layout checks and AROS object compilation pass.
 Native Windows open/query and console evidence lives in wincompat-aros.
 The39-patch replay matches tree1a1f749d964fbfd7cc146361eefe9d067526c0a3.
 Shared view mapping/class initialization remain separate. Private downstream only.
+
+## Retained read-only shared views
+
+Patch0040 is original John Knipper Wine backend work, LGPL-2.1-or-later,
+against the pinned Wine11.0 source and patch0039. It adds direct native shared
+view publication, range/rights admission and retained leases, with an ARM64
+transport success path that never copies into read-only pages. Native mapping
+implementation belongs to wincompat-aros; no core or Apple code is imported.
+HOST sanitizers, AROS object compilation, complete40-patch replay and runtime
+receipts are recorded in wincompat-aros/docs/desktop/shared-view-evidence.json.
+Private PomAROS downstream; not submitted upstream.

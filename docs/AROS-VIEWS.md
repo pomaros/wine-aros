@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!-- Copyright (c) 2026 John Knipper -->
 
-# Private image views on AROS
+# Image and shared data views on AROS
 
 Patch0015 implements NtMapViewOfSection and NtUnmapViewOfSection for complete
 anonymous SEC_IMAGE snapshots in the current process. The admitted initial
@@ -59,3 +59,24 @@ cover same-image, system-image, private-allocation and missing-address cases.
 AROS evidence covers one actual DOS-to-DOS inequality as well as system-image
 comparison and kernel32 relocation; positive native alias identity remains
 separate. [Integration evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/console/identity-evidence.json).
+
+## Read-only shared data views
+
+The shared-section provider maps retained native backing directly; the ARM64
+transport publishes base/size without a writable guest copy phase. Each view
+owns its section reference until acknowledged native unmapping. Read access
+and PAGE_READONLY are required. Zero requested size selects the remainder of
+the section; offsets must be 64 KiB aligned, lengths round to pages and may
+not exceed the section. Requested addresses and allocation flags are refused.
+Both inheritance values are accepted for the current process; process creation
+and inherited view duplication are separate work.
+
+The native integration reserves the backing extent, attaches that backing and
+commits only the selected pages read-only. Prefix/suffix reservations prevent
+access outside partial views; their hidden reservation metadata is not exposed
+as a Windows allocation. The visible range is registered MEM_MAPPED and cannot
+be upgraded to write or execute. This uses extra virtual address space for
+partial views, with the same bounded arena and no recycling as image views.
+Guest invalid-pointer exception conversion and general file-backed sections
+remain outside this profile. Initial zero reads do not qualify concurrent
+server updates, class allocation or session seqlock semantics.

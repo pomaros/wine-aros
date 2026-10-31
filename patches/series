@@ -38,3 +38,4 @@
 0037-ntdll-aros-server-atoms.patch
 0038-ntdll-aros-server-user-atoms.patch
 0039-ntdll-aros-named-shared-sections.patch
+0040-ntdll-aros-shared-views.patch

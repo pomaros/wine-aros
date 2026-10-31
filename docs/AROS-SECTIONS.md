@@ -40,8 +40,8 @@ ImageInformation requires SECTION_QUERY. BasicInformation returns the real size,
 SEC_COMMIT for data or SEC_IMAGE for images, a null BaseAddress and zero padding.
 Data sections refuse ImageInformation with STATUS_SECTION_NOT_IMAGE. Read-only
 session sections grant QUERY and MAP_READ only. Private image-view admission
-checks read/execute rights and refuses shared objects; a separate shared-view
-path is required before Wine can read the backing directly.
+checks read/execute rights. A [separate shared-view path](AROS-VIEWS.md#read-only-shared-data-views)
+maps data backing directly read-only with retained ownership.
 
 The native session profile uses the pinned server/mapping.c initial allocation:
 session_shm_t plus512 object_shm_t entries, rounded to4K. The PE layout gate checks

@@ -32,8 +32,8 @@ namespace parent. Missing names retain NAME_NOT_FOUND/PATH_NOT_FOUND behavior.
 
 The explicit native session profile provisions `\KernelObjects\__wine_session`
 using actual owned shared backing. Read/query grants do not permit write or
-execute access. It supplies a real named section object; shared view mapping,
-class allocation and cross-process session sharing are separate capabilities.
+execute access. It supplies a real named section object with [read-only views](AROS-VIEWS.md#read-only-shared-data-views).
+Class allocation and cross-process session sharing are separate capabilities.
 The default empty KnownDlls directory remains unchanged.
 
 `tools/test-namespace.py` checks real state lookup, case rules, relative roots,

@@ -1,0 +1,142 @@
+From 79c618da20559fc5f7685c76bd4173630fceac76 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 18:35:29 +0100
+Subject: [PATCH] ntdll: map retained read-only shared section views through
+ native provider
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S |  5 +++++
+ dlls/ntdll/aros/tests/view.c     | 32 +++++++++++++++++++++++++++++++-
+ dlls/ntdll/aros/view.c           | 25 +++++++++++++++++++++++--
+ dlls/ntdll/aros/view.h           |  3 +++
+ 4 files changed, 62 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 46b7bb9..5fb6605 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -796,6 +796,11 @@ __wine_aros_dispatcher:
+     str x14, [sp, #104]
+     b .Laros_map_next
+ .Laros_map_prepared:
++    cbnz w0, .Laros_map_staged
++    cmp x8, #0x28
++    b.eq 8f /* native shared view is already mapped read-only */
++    b 3f
++.Laros_map_staged:
+     cmp w0, #0x103
+     b.ne 3f
+     ldp x10, x11, [x20, #8]
+diff --git a/dlls/ntdll/aros/tests/view.c b/dlls/ntdll/aros/tests/view.c
+index b0a7270..2d5127c 100644
+--- a/dlls/ntdll/aros/tests/view.c
++++ b/dlls/ntdll/aros/tests/view.c
+@@ -33,13 +33,42 @@ static void transfer(struct wine_aros_views *v,uint64_t token)
+ static int vm_reserve(void *p,uint64_t a,uint64_t n) {(void)p;(void)a;(void)n;return 1;}
+ static int vm_commit(void *p,uint64_t a,unsigned n) {(void)p;(void)a;(void)n;return 1;}
+ static int vm_release(void *p,uint64_t a) {(void)p;(void)a;return 1;}
++static unsigned shared_closed,shared_calls;
++static unsigned char backing_bytes[131072];
++static void shared_close(void *p) {assert(p==backing_bytes);++shared_closed;}
++static uint32_t shared_begin(void *p,void *backing,uint64_t total,uint64_t offset,uint64_t length,uint64_t *base,void **object)
++{
++    (void)p;assert(backing==backing_bytes && total==sizeof(backing_bytes));
++    assert(offset==65536 && length==4096);++shared_calls;
++    *base=0x260000000;*object=calloc(1,sizeof(struct native_view));assert(*object);++alive;return 0;
++}
++static void shared_views(struct wine_aros_views *views,struct wine_aros_handles *handles)
++{
++    views->ops.begin_shared=shared_begin;
++    struct wine_aros_section *s=wine_aros_section_shared(backing_bytes,sizeof(backing_bytes),shared_close);assert(s);
++    uint64_t read=wine_aros_section_open(handles,s,4),query=wine_aros_section_open(handles,s,1),p[32];
++    assert(read && query);wine_aros_section_release(s);
++    for(unsigned i=0;i<7;++i) {
++        map_request(p,read);p[11]=2;p[16]=2;p[14]=65536;p[13]=1;
++        switch(i) {case 0:p[4]=query;break;case 1:p[16]=4;break;case 2:p[14]=4096;break;
++        case 3:p[14]=sizeof(backing_bytes);break;case 4:p[13]=65537;break;case 5:p[13]=UINT64_MAX;break;case 6:p[12]=65536;break;}
++        wine_aros_views_dispatch(views,17,(void *)p);assert(p[0] && !p[1] && !shared_calls && !alive);
++    }
++    map_request(p,read);p[11]=2;p[16]=2;p[14]=65536;p[13]=1;
++    wine_aros_views_dispatch(views,17,(void *)p);assert(!p[0] && p[1]==0x260000000 && p[2]==4096 && !p[3]);
++    assert(shared_calls==1 && alive==1);
++    assert(!wine_aros_handle_close(handles,read) && !wine_aros_handle_close(handles,query) && !shared_closed);
++    continuation(p,views->next,1,0);wine_aros_views_dispatch(views,17,(void *)p);assert(p[0]==0xc0000008u);
++    release_fail=1;assert(!wine_aros_views_destroy(views) && !shared_closed && alive==1);
++    release_fail=0;assert(wine_aros_views_destroy(views) && shared_closed==1 && !alive && !handles->objects);
++}
+ int main(void)
+ {
+     section_object_tests();closes=reads=0;
+     struct wine_aros_handles handles={0};struct wine_aros_files files={0};
+     struct wine_aros_file_ops ops={NULL,open_dir,close_dir,open_file,read_file,close_file,NULL,NULL,NULL};
+     assert(wine_aros_files_init(&files,&ops,&handles));struct wine_aros_sections sections={&files,validate};
+-    struct wine_aros_views views={&sections,{NULL,begin_view,copy_view,publish_view,release_view,NULL},NULL,0,0};
++    struct wine_aros_views views={&sections,{NULL,begin_view,copy_view,publish_view,release_view,NULL,NULL},NULL,0,0};
+     uint64_t p[32],file=file_open(&files);create(p,file);wine_aros_sections_dispatch(&sections,(void *)p);assert(!p[0]);uint64_t section=p[1];
+     for(unsigned i=0;i<6;++i) {
+         map_request(p,section);switch(i) {case 0:p[5]=1;break;case 1:p[12]=65536;break;case 2:p[16]=0x40;break;case 3:p[10]=p[6];break;case 4:p[4]=file;break;case 5:p[11]=2;break;}
+@@ -82,6 +111,7 @@ int main(void)
+         if(test==2) {release_fail=1;assert(!wine_aros_views_destroy(&views) && alive==1 && views.views);release_fail=0;assert(wine_aros_views_destroy(&views) && !alive);}
+         wine_aros_sections_destroy(&sections);wine_aros_files_destroy(&files);assert(!handles.objects);
+     }
++    shared_views(&views,&handles);
+     puts("PASS view failures: copy/publication rollback, retained ownership on failed release, teardown retry and unique tokens");
+     return 0;
+ }
+diff --git a/dlls/ntdll/aros/view.c b/dlls/ntdll/aros/view.c
+index d899a1c..59ddcbc 100644
+--- a/dlls/ntdll/aros/view.c
++++ b/dlls/ntdll/aros/view.c
+@@ -70,12 +70,33 @@ void wine_aros_views_dispatch(struct wine_aros_views *s,uint64_t channel,unsigne
+         char name[32]={0};const struct wine_aros_section *section=NULL;
+         if(h[1]==0x28) {
+             if(h[5]!=UINT64_MAX) {status=0xc0000008u;goto done;}
+-            if(h[7] || h[8] || h[11]!=1 || h[12] || h[13] || h[14] || h[15] || h[16]!=0x20)goto done;
++            if(h[7] || h[8] || (h[11]!=1 && h[11]!=2) || h[12] || h[15])goto done;
+             if(!range(h[6],8) || !range(h[10],8) || (h[9] && !range(h[9],8))) {status=0xc0000005u;goto done;}
+             if(h[6]<h[10]+8 && h[10]<h[6]+8) {status=0xc000000du;goto done;}
+             section=wine_aros_section_get(s->sections,h[4]);
+             if(!section) {status=0xc0000008u;goto done;}
+-            if(wine_aros_section_backing(section))goto done; /* Shared-view admission is separate. */
++            if(wine_aros_section_backing(section)) {
++                if(!s->ops.begin_shared)goto done;
++                if(h[16]!=2 || !(wine_aros_section_access(s->sections,h[4])&4)) {status=0xc0000022u;goto done;}
++                uint64_t total=wine_aros_section_size(section);
++                if(h[14]&65535) {status=0xc0000220u;goto done;}
++                if(h[14]>=total || h[13]>total-h[14]) {status=0xc000001fu;goto done;}
++                uint64_t length=h[13]?(h[13]+4095)&~UINT64_C(4095):total-h[14];
++                if(s->next==UINT64_MAX) {status=0xc0000017u;goto done;}
++                struct wine_aros_view *v=calloc(1,sizeof(*v));
++                if(!v) {status=0xc0000017u;goto done;}
++                v->section=wine_aros_section_acquire(s->sections,h[4]);
++                if(!v->section) {free(v);status=0xc0000017u;goto done;}
++                status=s->ops.begin_shared(s->ops.opaque,wine_aros_section_backing(section),total,h[14],length,&v->base,&v->native);
++                if(status) {wine_aros_section_release(v->section);free(v);goto done;}
++                v->size=length;v->syscall=h[1];v->token=++s->next;v->channel=channel;
++                v->next=s->views;s->views=v;
++                if(!v->native || !range(v->base,length) || (v->base&65535)) {
++                    retire(s,&s->views);status=0xc0000001u;goto done;
++                }
++                v->published=1;put(packet+8,v->base);put(packet+16,length);status=0;goto done;
++            }
++            if(h[11]!=1 || h[13] || h[14] || h[16]!=0x20)goto done;
+             if((wine_aros_section_access(s->sections,h[4])&12)!=12) {status=0xc0000022u;goto done;}
+         } else {
+             if(!s->ops.begin_data || !s->lcid)goto done;
+diff --git a/dlls/ntdll/aros/view.h b/dlls/ntdll/aros/view.h
+index 3b04cd6..ff120a7 100644
+--- a/dlls/ntdll/aros/view.h
++++ b/dlls/ntdll/aros/view.h
+@@ -17,6 +17,9 @@ struct wine_aros_view_ops {
+     /* Optional pinned NLS data provider; creates independent RO publication
+      * storage, with zero page padding and the same transfer/release contract. */
+     uint32_t (*begin_data)(void *,const char *,uint64_t *,uint64_t *,void **);
++    /* Map existing shared storage RO, already published. offset and size are
++     * page ranges validated by the service; no guest-side copy phase. */
++    uint32_t (*begin_shared)(void *,void *,uint64_t,uint64_t,uint64_t,uint64_t *,void **);
+ };
+ struct wine_aros_view;
+ struct wine_aros_views {
+-- 
+2.54.0 (Apple Git-157)
+

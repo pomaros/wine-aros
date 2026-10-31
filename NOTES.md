@@ -3,6 +3,15 @@
 
 # Journal
 
+## Read-only shared view integration
+
+Patch0040 maps retained shared sections through the native provider and skips
+the guest copy phase. Rights/range admission, rounded partial views, both
+inheritance values and release retry are covered by HOST sanitizers. AROS
+objects compile and all40 patches replay to the identical candidate tree.
+Runtime evidence and limits are recorded in
+wincompat-aros/docs/desktop/shared-view-evidence.json. No class/GUI claim.
+
 ## Named shared data sections qualified
 
 Patch0039 adds named shared data section ownership and per-handle rights without
