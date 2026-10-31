@@ -346,3 +346,13 @@ John Knipper. It consumes a native UTC snapshot and preserves Wine's Windows
 sanitized HOST suites pass;31-patch replay matches tree
 45f49812bc42cdcf7ccd52af9e9f622bfeb0d2b6. Native call evidence and console
 regression are recorded separately by wincompat-aros.
+
+## Isolated Win32u guest profile
+
+Patch0032 is original LGPL-2.1-or-later adaptation by John Knipper of the pinned
+Wine11.0 headers and a private NT-backed lock adapter. No generic POSIX provider
+is imported or duplicated. The explicit opt-in leaves the ordinary Wine host
+and PE profiles unchanged. Nine genuine ARM64 COFF objects build, including
+Windows SEH metadata; no GUI DLL link/runtime claim follows. The32-patch replay
+matches tree3e41adc7379c08fcc727696d38fca5ae194b21cf. Private downstream only;
+not submitted upstream. [Contract and reproduction](AROS-GUEST-WIN32U.md).

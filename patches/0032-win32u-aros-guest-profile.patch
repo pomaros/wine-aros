@@ -1,0 +1,201 @@
+From e8cf35a83f32b9389ea1a856fac327a18afa843e Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 17:35:57 +0100
+Subject: [PATCH] win32u: Add an explicit isolated AROS guest PE build profile
+
+---
+ dlls/win32u/aros/guest/pthread.h | 96 ++++++++++++++++++++++++++++++++
+ include/wine/gdi_driver.h        |  4 +-
+ include/wine/opengl_driver.h     |  2 +-
+ include/wine/unixlib.h           | 16 +++++-
+ 4 files changed, 113 insertions(+), 5 deletions(-)
+ create mode 100644 dlls/win32u/aros/guest/pthread.h
+
+diff --git a/dlls/win32u/aros/guest/pthread.h b/dlls/win32u/aros/guest/pthread.h
+new file mode 100644
+index 0000000..7b2d8b2
+--- /dev/null
++++ b/dlls/win32u/aros/guest/pthread.h
+@@ -0,0 +1,96 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * Private adapter for Wine GUI code compiled as an isolated Windows PE.
++ * Not an AROS POSIX implementation or a public pthread ABI.
++ */
++#ifndef WINE_AROS_GUEST_PTHREAD_H
++#define WINE_AROS_GUEST_PTHREAD_H
++#if !defined(WINE_AROS_GUEST) || !defined(__WINE_PE_BUILD)
++#error This adapter requires the explicit Wine AROS guest PE build profile
++#endif
++#ifndef WIN32_NO_STATUS
++#include <ntstatus.h>
++#define WIN32_NO_STATUS
++#endif
++#include <stdarg.h>
++#include <windef.h>
++#include <winbase.h>
++#include <winternl.h>
++
++typedef RTL_RUN_ONCE pthread_once_t;
++#define PTHREAD_ONCE_INIT RTL_RUN_ONCE_INIT
++struct wine_guest_once_call { void (*function)(void); };
++static DWORD WINAPI wine_guest_once_callback(RTL_RUN_ONCE *once,void *arg,void **context)
++{
++    struct wine_guest_once_call *call=arg;
++    (void)once;(void)context;call->function();return 1;
++}
++static inline int pthread_once(pthread_once_t *once,void (*function)(void))
++{
++    struct wine_guest_once_call call={function};
++    NTSTATUS status=RtlRunOnceExecuteOnce(once,wine_guest_once_callback,&call,NULL);
++    if(status)RtlRaiseStatus(status);
++    return 0;
++}
++
++typedef struct {
++    RTL_RUN_ONCE once;
++    RTL_CRITICAL_SECTION section;
++    BOOL initialized;
++} pthread_mutex_t;
++typedef unsigned pthread_mutexattr_t;
++#define PTHREAD_MUTEX_INITIALIZER { RTL_RUN_ONCE_INIT, {0}, FALSE }
++#define PTHREAD_MUTEX_NORMAL 0
++#define PTHREAD_MUTEX_RECURSIVE 1
++/* Critical sections provide recursive ownership. Re-entering a NORMAL mutex
++ * is outside the caller contract, as in the original default POSIX mutex. */
++static DWORD WINAPI wine_guest_mutex_callback(RTL_RUN_ONCE *once,void *arg,void **context)
++{
++    pthread_mutex_t *mutex=arg;NTSTATUS status;
++    (void)once;(void)context;
++    status=RtlInitializeCriticalSection(&mutex->section);
++    if(status)RtlRaiseStatus(status);
++    mutex->initialized=TRUE;return 1;
++}
++static inline void wine_guest_mutex_ensure(pthread_mutex_t *mutex)
++{
++    NTSTATUS status=RtlRunOnceExecuteOnce(&mutex->once,wine_guest_mutex_callback,mutex,NULL);
++    if(status)RtlRaiseStatus(status);
++}
++static inline int pthread_mutexattr_init(pthread_mutexattr_t *attr)
++{*attr=PTHREAD_MUTEX_NORMAL;return 0;}
++static inline int pthread_mutexattr_settype(pthread_mutexattr_t *attr,int type)
++{
++    if(type!=PTHREAD_MUTEX_NORMAL && type!=PTHREAD_MUTEX_RECURSIVE)return 22;
++    *attr=type;return 0;
++}
++static inline int pthread_mutexattr_destroy(pthread_mutexattr_t *attr)
++{(void)attr;return 0;}
++static inline int pthread_mutex_init(pthread_mutex_t *mutex,const pthread_mutexattr_t *attr)
++{
++    if(attr && *attr!=PTHREAD_MUTEX_NORMAL && *attr!=PTHREAD_MUTEX_RECURSIVE)return 22;
++    *mutex=(pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
++    wine_guest_mutex_ensure(mutex);return 0;
++}
++static inline int pthread_mutex_lock(pthread_mutex_t *mutex)
++{
++    NTSTATUS status;wine_guest_mutex_ensure(mutex);
++    status=RtlEnterCriticalSection(&mutex->section);
++    if(status)RtlRaiseStatus(status);
++    return 0;
++}
++static inline int pthread_mutex_unlock(pthread_mutex_t *mutex)
++{
++    NTSTATUS status=RtlLeaveCriticalSection(&mutex->section);
++    if(status)RtlRaiseStatus(status);
++    return 0;
++}
++static inline int pthread_mutex_destroy(pthread_mutex_t *mutex)
++{
++    NTSTATUS status;
++    if(!mutex->initialized)return 0;
++    status=RtlDeleteCriticalSection(&mutex->section);
++    if(status)RtlRaiseStatus(status);
++    *mutex=(pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;return 0;
++}
++#endif
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index d7b5018..9be63e1 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -21,8 +21,8 @@
+ #ifndef __WINE_WINE_GDI_DRIVER_H
+ #define __WINE_WINE_GDI_DRIVER_H
+ 
+-#ifndef WINE_UNIX_LIB
+-#error The GDI driver can only be used on the Unix side
++#if !defined(WINE_UNIX_LIB) && !defined(WINE_AROS_GUEST)
++#error The GDI driver requires Unix host or explicit AROS guest implementation
+ #endif
+ 
+ #include <stdarg.h>
+diff --git a/include/wine/opengl_driver.h b/include/wine/opengl_driver.h
+index 02d5d13..0a2f375 100644
+--- a/include/wine/opengl_driver.h
++++ b/include/wine/opengl_driver.h
+@@ -59,7 +59,7 @@ struct wgl_pixel_format
+     int float_components;
+ };
+ 
+-#ifdef WINE_UNIX_LIB
++#if defined(WINE_UNIX_LIB) || defined(WINE_AROS_GUEST)
+ 
+ #include "wine/gdi_driver.h"
+ 
+diff --git a/include/wine/unixlib.h b/include/wine/unixlib.h
+index 364625b..84d3f98 100644
+--- a/include/wine/unixlib.h
++++ b/include/wine/unixlib.h
+@@ -29,7 +29,7 @@
+ 
+ typedef UINT64 unixlib_handle_t;
+ 
+-#ifdef WINE_UNIX_LIB
++#if defined(WINE_UNIX_LIB) || defined(WINE_AROS_GUEST)
+ 
+ typedef NTSTATUS (*unixlib_entry_t)( void *args );
+ 
+@@ -45,6 +45,13 @@ NTSYSAPI const WCHAR *ntdll_get_data_dir(void);
+ NTSYSAPI NTSTATUS ntdll_get_dos_file_name( const char *unix_name, WCHAR **dos, UINT disposition );
+ NTSYSAPI NTSTATUS ntdll_get_unix_file_name( const WCHAR *dos, char **unix_name, UINT disposition );
+ 
++/* Guest PE code uses Windows SEH, not the Unix signal/setjmp ABI.
++ * Exception dispatch must be supplied by the guest NT backend. */
++#ifdef WINE_AROS_GUEST
++#define __TRY __try
++#define __EXCEPT __except(1)
++#define __ENDTRY
++#else
+ /* exception handling */
+ 
+ #include <setjmp.h>
+@@ -75,6 +82,8 @@ NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
+          } \
+     } while (0);
+ 
++#endif /* WINE_AROS_GUEST exception ABI */
++
+ NTSYSAPI BOOLEAN KeAddSystemServiceTable( ULONG_PTR *funcs, ULONG_PTR *counters, ULONG limit,
+                                           BYTE *arguments, ULONG index );
+ NTSYSAPI void ntdll_add_syscall_debug_info( UINT idx, const char **syscall_names,
+@@ -253,6 +262,7 @@ NTSYSAPI int ntdll_wcstoumbs( const WCHAR *src, DWORD srclen, char *dst, DWORD d
+ NTSYSAPI int ntdll_wcsicmp( const WCHAR *str1, const WCHAR *str2 );
+ NTSYSAPI int ntdll_wcsnicmp( const WCHAR *str1, const WCHAR *str2, int n );
+ 
++#ifndef WINE_AROS_GUEST
+ #define iswspace(ch)       ntdll_iswspace(ch)
+ #define wcslen(str)        ntdll_wcslen(str)
+ #define wcscpy(dst,src)    ntdll_wcscpy(dst,src)
+@@ -269,7 +279,9 @@ NTSYSAPI int ntdll_wcsnicmp( const WCHAR *str1, const WCHAR *str2, int n );
+ #define wcstol(str,e,b)    ntdll_wcstol(str,e,b)
+ #define wcstoul(str,e,b)   ntdll_wcstoul(str,e,b)
+ 
+-#else /* WINE_UNIX_LIB */
++#endif /* Unix wide-character CRT aliases */
++
++#else /* WINE_UNIX_LIB || WINE_AROS_GUEST */
+ 
+ extern unixlib_handle_t __wine_unixlib_handle;
+ extern NTSTATUS (WINAPI *__wine_unix_call_dispatcher)( unixlib_handle_t, unsigned int, void * );
+-- 
+2.54.0 (Apple Git-157)
+
