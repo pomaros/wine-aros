@@ -377,3 +377,13 @@ real Wine layout wrappers and codec compile as ARM64 COFF. The34-patch replay
 matches tree4d01b2bebaa2db259c1079a8ee6dda4badc3c609. It is not wired to the
 native transport and has no runtime GUI claim. Private downstream only;
 not submitted upstream. [Contract and test tool](AROS-SERVER.md).
+
+## Fragmented server channels
+
+Patch0035 is original LGPL-2.1-or-later code by John Knipper, using the existing
+restricted copied-request ABI for a private Wine service. The state machine owns
+native buffers by trusted channel and monotonic token; it does not copy another
+server implementation. Three sanitized HOST suites pass. All35 patches replay
+to tree0d560815f9c8aa86f07fecee2916466534bd4bd8. Native integration and runtime
+scope are recorded by wincompat-aros. No successful Wine server operation is
+claimed; the provider is deliberately absent. Private downstream, not submitted.

@@ -1,0 +1,284 @@
+From 05d2f3d867d07b931bc5736074602cb3faf12090 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 17:48:01 +0100
+Subject: [PATCH] ntdll: Add owned fragmented server transactions and guest
+ exchange
+
+---
+ dlls/ntdll/aros/server_channel.c       | 83 ++++++++++++++++++++++++++
+ dlls/ntdll/aros/server_channel.h       | 33 ++++++++++
+ dlls/ntdll/aros/server_packet_arm64.S  | 49 +++++++++++++++
+ dlls/ntdll/aros/tests/server_channel.c | 75 +++++++++++++++++++++++
+ 4 files changed, 240 insertions(+)
+ create mode 100644 dlls/ntdll/aros/server_channel.c
+ create mode 100644 dlls/ntdll/aros/server_channel.h
+ create mode 100644 dlls/ntdll/aros/server_packet_arm64.S
+ create mode 100644 dlls/ntdll/aros/tests/server_channel.c
+
+diff --git a/dlls/ntdll/aros/server_channel.c b/dlls/ntdll/aros/server_channel.c
+new file mode 100644
+index 0000000..3c77270
+--- /dev/null
++++ b/dlls/ntdll/aros/server_channel.c
+@@ -0,0 +1,83 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "server_channel.h"
++#include <stdlib.h>
++#include <string.h>
++#define INVALID 0xc000000du
++#define HANDLE 0xc0000008u
++#define BUSY 0xc000009eu
++#define MEMORY 0xc0000017u
++#define UNSUPPORTED 0xc00000bbu
++struct wine_aros_server_transfer {
++    struct wine_aros_server_transfer *next;
++    uint64_t channel,token;
++    size_t request_size,received,capacity,reply_size,read;
++    unsigned executed;
++    unsigned char *request,*reply;
++};
++static uint64_t get(const unsigned char *p)
++{uint64_t n=0;for(unsigned i=0;i<8;++i)n|=(uint64_t)p[i]<<(8*i);return n;}
++static void put(unsigned char *p,uint64_t n)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(8*i));}
++static uint32_t get32(const unsigned char *p)
++{return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
++void wine_aros_server_cancel(struct wine_aros_server_channels *s,uint64_t channel)
++{
++    struct wine_aros_server_transfer **p=&s->head,*t;
++    while((t=*p))
++    {
++        if(t->channel!=channel){p=&t->next;continue;}
++        *p=t->next;free(t->request);free(t->reply);free(t);--s->count;return;
++    }
++}
++void wine_aros_server_destroy(struct wine_aros_server_channels *s)
++{while(s->head)wine_aros_server_cancel(s,s->head->channel);}
++void wine_aros_server_dispatch(struct wine_aros_server_channels *s,
++    const struct wine_aros_server_ops *ops,uint64_t channel,unsigned char packet[256])
++{
++    unsigned char request[256];uint64_t w[6];uint32_t status=INVALID;
++    struct wine_aros_server_transfer *t;
++    memcpy(request,packet,256);memset(packet,0,256);
++    for(unsigned i=0;i<6;++i)w[i]=get(request+8*i);
++    if(!s || !channel || w[0]!=30 || w[1]!=1)goto done;
++    for(t=s->head;t && t->channel!=channel;t=t->next);
++    if(w[2]==1)
++    {
++        if(w[3] || w[4]<64 || w[4]>WINE_AROS_SERVER_LIMIT ||
++           w[5]<64 || w[5]>WINE_AROS_SERVER_LIMIT)goto done;
++        status=BUSY;if(t || s->count>=WINE_AROS_SERVER_CHANNELS)goto done;
++        status=MEMORY;if(s->next_token==UINT64_MAX)goto done;
++        t=calloc(1,sizeof(*t));if(!t)goto done;
++        t->request=malloc((size_t)w[4]);t->reply=calloc(1,(size_t)w[5]);
++        if(!t->request || !t->reply){free(t->request);free(t->reply);free(t);goto done;}
++        t->channel=channel;t->token=++s->next_token;t->request_size=(size_t)w[4];t->capacity=(size_t)w[5];
++        t->next=s->head;s->head=t;++s->count;put(packet+8,t->token);status=0;goto done;
++    }
++    status=HANDLE;if(!t || !w[3] || t->token!=w[3])goto done;
++    status=INVALID;
++    switch(w[2])
++    {
++    case 2:
++        if(t->executed || w[4]!=t->received || !w[5] || w[5]>192 || w[5]>t->request_size-t->received)break;
++        memcpy(t->request+t->received,request+64,(size_t)w[5]);t->received+=(size_t)w[5];status=0;break;
++    case 3:
++        if(t->executed || t->received!=t->request_size || w[4] || w[5])break;
++        /* Seal before dispatch: malformed/provider-failed requests cannot be replayed. */
++        t->executed=1;
++        if(get32(t->request+4)!=t->request_size-64 || get32(t->request+8)!=t->capacity-64)break;
++        status=UNSUPPORTED;if(!ops || !ops->execute)break;
++        status=ops->execute(ops->opaque,channel,t->request,t->request_size,t->reply,t->capacity,&t->reply_size);
++        if(status){t->reply_size=0;break;}
++        if(t->reply_size<64 || t->reply_size>t->capacity || get32(t->reply+4)!=t->reply_size-64)
++        {t->reply_size=0;status=INVALID;break;}
++        t->executed=2;break;
++    case 4:
++        if(t->executed!=2 || w[4]!=t->read || !w[5] || w[5]>192 || w[5]>t->reply_size-t->read)break;
++        memcpy(packet+64,t->reply+t->read,(size_t)w[5]);t->read+=(size_t)w[5];put(packet+24,w[5]);status=0;break;
++    case 5:
++        if(w[4] || w[5])break;
++        wine_aros_server_cancel(s,channel);t=NULL;status=0;break;
++    }
++    if(t){put(packet+8,t->token);put(packet+16,t->executed==2?t->reply_size:0);}
++ done:put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/server_channel.h b/dlls/ntdll/aros/server_channel.h
+new file mode 100644
+index 0000000..94548dd
+--- /dev/null
++++ b/dlls/ntdll/aros/server_channel.h
+@@ -0,0 +1,33 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SERVER_CHANNEL_H
++#define WINE_AROS_SERVER_CHANNEL_H
++#include <stdint.h>
++#include <stddef.h>
++#define WINE_AROS_SERVER_LIMIT (1024u*1024u)
++#define WINE_AROS_SERVER_CHANNELS 32
++struct wine_aros_server_transfer;
++struct wine_aros_server_channels {
++    struct wine_aros_server_transfer *head;
++    unsigned count;
++    uint64_t next_token;
++};
++/* Handler receives only native-owned wire bytes; returns transport status.
++ * On success it must produce a complete Wine reply, including server error.
++ * It must not retain either buffer. Caller serializes dispatch/cancellation. */
++struct wine_aros_server_ops {
++    void *opaque;
++    uint32_t (*execute)(void *,uint64_t,const unsigned char *,size_t,
++                        unsigned char *,size_t,size_t *);
++};
++/* Words: opcode30, version1, operation, token, offset/request bytes,
++ * count/reply capacity. Payload begins at64, <=192 bytes. Operations:
++ * 1 begin (token0), 2 write, 3 execute, 4 read, 5 close/cancel.
++ * Reply words: transport status, token, complete reply size, copied bytes.
++ * Channel identity is trusted native metadata, never a packet field.
++ * Begin admits one transaction/channel; close required after every result. */
++void wine_aros_server_dispatch(struct wine_aros_server_channels *,
++    const struct wine_aros_server_ops *,uint64_t channel,unsigned char packet[256]);
++void wine_aros_server_cancel(struct wine_aros_server_channels *,uint64_t channel);
++void wine_aros_server_destroy(struct wine_aros_server_channels *);
++#endif
+diff --git a/dlls/ntdll/aros/server_packet_arm64.S b/dlls/ntdll/aros/server_packet_arm64.S
+new file mode 100644
+index 0000000..7ee8acb
+--- /dev/null
++++ b/dlls/ntdll/aros/server_packet_arm64.S
+@@ -0,0 +1,49 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * Guest-private synchronous copied packet exchange. The caller must not
++ * recurse on this thread's mailbox before collection completes. */
++.text
++.balign 16
++.global __wine_aros_server_packet
++__wine_aros_server_packet:
++    stp x19, x20, [sp, #-48]!
++    stp x21, x30, [sp, #16]
++    stp x18, x22, [sp, #32]
++    mov x21, x0
++    ldr x20, [x18, #0x378]
++    cbz x20, 4f
++    cbz x21, 4f
++    mov x9, #0
++1:
++    ldr x10, [x21, x9]
++    str x10, [x20, x9]
++    add x9, x9, #8
++    cmp x9, #256
++    b.lo 1b
++    mov x0, x20
++    mov x1, x20
++    mov x2, #256
++    mov x3, #0
++    svc #0xa542
++    cbz x0, 4f
++    mov x19, x0
++2:
++    mov x0, x19
++    svc #0xa543
++    cbz x0, 2b
++    mov x9, #0
++3:
++    ldr x10, [x20, x9]
++    str x10, [x21, x9]
++    add x9, x9, #8
++    cmp x9, #256
++    b.lo 3b
++    ldr w0, [x21]
++    b 5f
++4:
++    mov w0, #0xc0000001
++5:
++    ldp x21, x30, [sp, #16]
++    ldp x18, x22, [sp, #32]
++    ldp x19, x20, [sp], #48
++    ret
+diff --git a/dlls/ntdll/aros/tests/server_channel.c b/dlls/ntdll/aros/tests/server_channel.c
+new file mode 100644
+index 0000000..7fa4ff1
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server_channel.c
+@@ -0,0 +1,75 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../server_channel.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static void put(unsigned char *p,uint64_t n)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(8*i));}
++static uint64_t get(const unsigned char *p)
++{uint64_t n=0;for(unsigned i=0;i<8;++i)n|=(uint64_t)p[i]<<(8*i);return n;}
++static unsigned calls,broken;
++static uint32_t execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,
++                        unsigned char *reply,size_t capacity,size_t *written)
++{
++    (void)opaque;assert(channel==1 || channel==2);assert(size==364 && capacity==364);
++    for(unsigned i=64;i<364;++i)assert(req[i]==(unsigned char)(i+channel));
++    ++calls;memset(reply,0,64);put(reply,((uint64_t)300<<32)|0xc0000022u);
++    memcpy(reply+64,req+64,300);*written=broken?365:364;return 0;
++}
++static uint64_t packet(struct wine_aros_server_channels *s,const struct wine_aros_server_ops *ops,
++    uint64_t ch,uint64_t op,uint64_t token,uint64_t off,uint64_t count,const unsigned char *data,unsigned char out[256])
++{
++    memset(out,0,256);put(out,30);put(out+8,1);put(out+16,op);put(out+24,token);put(out+32,off);put(out+40,count);
++    if(data && count<=192)memcpy(out+64,data,(size_t)count);
++    wine_aros_server_dispatch(s,ops,ch,out);return get(out);
++}
++int main(void)
++{
++    struct wine_aros_server_channels s={0};struct wine_aros_server_ops ops={0,execute};
++    unsigned char p[256],data[2][364],received[364];uint64_t token[2];
++    for(unsigned c=0;c<2;++c)
++    {
++        memset(data[c],0,64);put(data[c]+4,((uint64_t)300<<32)|300);
++        for(unsigned i=64;i<364;++i)data[c][i]=(unsigned char)(i+c+1);
++        assert(!packet(&s,&ops,c+1,1,0,364,364,NULL,p));token[c]=get(p+8);
++    }
++    assert(token[0]!=token[1] && s.count==2);
++    assert(packet(&s,&ops,2,2,token[0],0,192,data[0],p)==0xc0000008u);
++    assert(packet(&s,&ops,1,1,0,364,364,NULL,p)==0xc000009eu);
++    assert(packet(&s,&ops,1,3,token[0],0,0,NULL,p));assert(!calls);
++    for(unsigned c=0;c<2;++c)assert(!packet(&s,&ops,c+1,2,token[c],0,192,data[c],p));
++    assert(packet(&s,&ops,1,2,token[0],0,192,data[0],p));
++    for(unsigned c=0;c<2;++c)
++    {
++        assert(!packet(&s,&ops,c+1,2,token[c],192,172,data[c]+192,p));
++        assert(!packet(&s,&ops,c+1,3,token[c],0,0,NULL,p));assert(get(p+16)==364);
++        assert(packet(&s,&ops,c+1,3,token[c],0,0,NULL,p));
++        assert(packet(&s,&ops,c+1,4,token[c],1,192,NULL,p));
++        assert(!packet(&s,&ops,c+1,4,token[c],0,192,NULL,p));memcpy(received,p+64,192);
++        assert(!packet(&s,&ops,c+1,4,token[c],192,172,NULL,p));memcpy(received+192,p+64,172);
++        assert((uint32_t)get(received)==0xc0000022u && !memcmp(received+64,data[c]+64,300));
++        assert(!packet(&s,&ops,c+1,5,token[c],0,0,NULL,p));
++        assert(packet(&s,&ops,c+1,4,token[c],0,1,NULL,p)==0xc0000008u);
++    }
++    assert(calls==2 && !s.count && !s.head);puts("PASS interleaved channels, exact payload, once-only execution and stale tokens");
++    assert(packet(&s,&ops,1,1,0,63,64,NULL,p));
++    assert(packet(&s,&ops,1,1,0,WINE_AROS_SERVER_LIMIT+1,64,NULL,p));
++    for(unsigned c=1;c<=32;++c)assert(!packet(&s,&ops,c,1,0,64,64,NULL,p));
++    assert(packet(&s,&ops,33,1,0,64,64,NULL,p)==0xc000009eu);
++    wine_aros_server_cancel(&s,7);assert(s.count==31);wine_aros_server_cancel(&s,7);assert(s.count==31);
++    wine_aros_server_destroy(&s);assert(!s.head && !s.count);
++    puts("PASS admission bounds, cancellation and process drain");
++    broken=1;assert(!packet(&s,&ops,1,1,0,364,364,NULL,p));token[0]=get(p+8);
++    assert(!packet(&s,&ops,1,2,token[0],0,192,data[0],p));
++    assert(!packet(&s,&ops,1,2,token[0],192,172,data[0]+192,p));
++    assert(packet(&s,&ops,1,3,token[0],0,0,NULL,p));
++    assert(packet(&s,&ops,1,4,token[0],0,64,NULL,p));
++    assert(packet(&s,&ops,1,3,token[0],0,0,NULL,p));assert(calls==3);
++    wine_aros_server_destroy(&s);
++    memset(data[0],0,64);assert(!packet(&s,NULL,1,1,0,64,64,NULL,p));token[0]=get(p+8);
++    assert(!packet(&s,NULL,1,2,token[0],0,64,data[0],p));
++    assert(packet(&s,NULL,1,3,token[0],0,0,NULL,p)==0xc00000bbu);
++    assert(!packet(&s,NULL,1,5,token[0],0,0,NULL,p));assert(!s.count);
++    puts("PASS invalid provider reply and missing provider refuse without fabricated success");
++}
+-- 
+2.54.0 (Apple Git-157)
+
