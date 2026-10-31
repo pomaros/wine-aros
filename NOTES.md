@@ -3,6 +3,17 @@
 
 # Journal
 
+## 2026-10-31 — Mapped identity lets Wine relocate kernel32
+
+Patch0016 keeps native file identity alive through section/view references.
+Comparison distinguishes invalid/private/same-view/system-image/native backing.
+HOST file tests verify hard links vs equal-byte distinct files; view and directory
+regressions pass,16-patch replay matches. Actual AROS Wine performs24 successful
+kernel32 protection calls and one independently verified DIR64 relocation.
+Later debugger verifies distinct DOS identities for kernel32/kernelbase, then
+NtInitializeNlsFiles entry. NLS mapping and console acceptance remain incomplete.
+Evidence: wincompat-aros docs/console/identity-evidence.json.
+
 ## 2026-10-31 — Private image views map kernel32.dll
 
 Patch0015 prepares/copies/publishes private image views through protocol12,

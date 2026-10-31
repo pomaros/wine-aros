@@ -36,3 +36,26 @@ release retry and token uniqueness with sanitizers. Its provider simulates nativ
 mappings; AROS mapping evidence is separate. Native admission uses a dedicated
 image region, with64 MiB per-view bound and no address recycling in a process.
 Unmapped output-pointer exception conversion remains separate work.
+
+## Mapped-file identity
+
+Patch0016 compares registered image provenance for NtAreMappedFilesTheSame.
+Missing/free addresses return INVALID_ADDRESS; private allocations return
+CONFLICTING_ADDRESSES. Two addresses in one image return success. Different
+images involving an explicit bootstrap system image return NOT_SAME_DEVICE,
+matching Wine's system-view distinction. Other published views compare their
+retained section/file backing through the native identity callback.
+
+Views acquire a section reference before preparing their native mapping, release
+it on prepare failure or acknowledged retirement, and retain it across Windows
+section-handle closure and failed native release. The file lease therefore
+outlives every view. The native provider compares DOS locks from actual file
+handles; paths and byte equality are not identities. A missing or mismatched
+identity provider returns NOT_SUPPORTED, never a guessed success.
+
+HOST tests distinguish a hard link from an equal-byte separate file using
+actual device/inode identity after all public handles have closed. View tests
+cover same-image, system-image, private-allocation and missing-address cases.
+AROS evidence covers one actual DOS-to-DOS inequality as well as system-image
+comparison and kernel32 relocation; positive native alias identity remains
+separate. [Integration evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/console/identity-evidence.json).

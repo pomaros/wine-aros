@@ -75,3 +75,8 @@ Windows layout checks and optional AROS compilation. The integration debugger
 confirms the actual kernel32.dll open and next SEC_IMAGE request; section
 creation and native guest data reads are not established by that observation.
 [Integration evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/console/read-file-evidence.json).
+
+The optional same_file callback compares native backing objects. A retained
+file can be compared after public handle close; absent or incompatible providers
+return NOT_SUPPORTED. Native object identity is distinct from path/content
+equality. [Mapped-image usage](AROS-VIEWS.md#mapped-file-identity).

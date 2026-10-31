@@ -12,7 +12,7 @@ a=p.parse_args();source=a.wine.resolve();out=a.out.resolve()
 if out.exists():p.error('fresh output required')
 if bool(a.sdk)!=bool(a.cross):p.error('--sdk and --cross must be supplied together')
 if subprocess.check_output(['git','status','--porcelain'],cwd=source):p.error('commit the Wine candidate before recording evidence')
-files=[source/'dlls/ntdll/aros'/name for name in ['view.c','view.h','tests/view.c','tests/image-info-layout.c','object.c','object.h','file.c','file.h','image_info.c','image_info.h','section.c','section.h']]
+files=[source/'dlls/ntdll/aros'/name for name in ['view.c','view.h','tests/view.c','tests/image-info-layout.c','object.c','object.h','file.c','file.h','image_info.c','image_info.h','section.c','section.h','virtual.c','virtual.h']]
 extra_sources=files[4::2]
 files.append(source/'dlls/ntdll/aros/tests/section.c')
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()

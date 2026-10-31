@@ -174,3 +174,14 @@ and build_module. Fifteen-patch replay matches source
 6b602317f3c241ebf4195f641d2b12a870adba92 and tree
 ee4363c2f58c590a5ae52c08609f9dbda4ddc4b1. Private downstream only.
 [Contract](AROS-VIEWS.md).
+
+## Mapped-file identity
+
+Patch0016 is original LGPL-2.1-or-later backend/test work by John Knipper.
+Status distinctions and system-view semantics are inspected in pinned
+ntdll/unix/virtual.c NtAreMappedFilesTheSame. Native integration uses existing
+DOS DupLockFromFH/SameLock/UnLock APIs; no third-party implementation is copied
+into MIT/APL code. Sixteen-patch replay matches source
+5ecbf3db4acce8b8bdc37a8513ed1dd24de3c95a and tree
+9e2de75d15b80ca643087fc32b21310b429fdc0f. Private downstream only.
+[Contract](AROS-VIEWS.md#mapped-file-identity).

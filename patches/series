@@ -14,3 +14,4 @@
 0013-ntdll-aros-readonly-file-backing.patch
 0014-ntdll-aros-image-sections.patch
 0015-ntdll-aros-image-views.patch
+0016-ntdll-aros-mapped-file-identity.patch
