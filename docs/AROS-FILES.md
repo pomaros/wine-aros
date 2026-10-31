@@ -26,8 +26,8 @@ embedded NUL, alternate volume syntax and doubled separators are refused.
 The copied request has a128-byte name field. Longer names and unsupported
 namespace/object shapes fail explicitly. This bound is a transport limitation,
 not Windows path compatibility. The loader's132-byte Session Manager registry
-name demonstrates why subsequent registry/file transport needs larger or
-segmented owned buffers.
+name is handled by the segmented registry transport in
+[the registry contract](AROS-REGISTRY.md). The directory wire bound remains.
 
 Protocol4 carries original NtOpenFile scalar arguments plus copied
 OBJECT_ATTRIBUTES fields and the counted UTF-16 name. Success copies a numeric
@@ -38,6 +38,8 @@ The output is eight bytes and IO_STATUS_BLOCK.Information is8. Other classes
 are unsupported. NtClose retires the numeric identity and releases its native
 resource; stale identities fail. Process teardown closes all remaining objects.
 
+Directory initialization takes the process shared handle table from object.[ch];
+key and directory handles share NtClose without identity collisions.
 The native provider must acquire a resource only on success and complete its
 release before returning. Handles increase monotonically, do not expose native
 addresses and are not recycled; exhaustion fails. A destroyed table retains its

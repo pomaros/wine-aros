@@ -84,3 +84,14 @@ No Unix implementation is copied into MIT/APL sources. The MIT integration
 provider calls the existing AROS DOS Lock/Examine/UnLock APIs. Six-patch replay
 matches the source tree. [Contract](AROS-FILES.md), [evidence](file-evidence.json).
 Private downstream work, not submitted upstream.
+
+## Shared objects, names and registry profile
+
+Patch0007 is original LGPL-2.1-or-later Wine-backend work by John Knipper.
+It adds shared typed handles, counted-name assembly and a volatile read-only
+registry profile. NT layouts/constants are checked against pinned winternl.h;
+loader configuration consumption is checked against loader.c. No Wine Unix or
+server implementation is copied into MIT/APL sources. The integration provisions
+explicit profile values and uses existing native directory services. Seven-patch
+replay matches its source tree. Private downstream work, no upstream submission.
+[Contract](AROS-REGISTRY.md), [evidence](registry-evidence.json).

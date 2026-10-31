@@ -23,7 +23,8 @@ See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [provenance](docs/PROVENANCE.md), [AROS NT transport](docs/AROS-DISPATCH.md),
 [native reservation/query ledger](docs/AROS-VIRTUAL.md),
 [initial process parameters](docs/AROS-PROCESS.md),
-[directory handles](docs/AROS-FILES.md), and [journal](NOTES.md).
+[directory handles](docs/AROS-FILES.md),
+[registry and shared handles](docs/AROS-REGISTRY.md), and [journal](NOTES.md).
 
 ## License
 
