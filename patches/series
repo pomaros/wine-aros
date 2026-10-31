@@ -50,3 +50,4 @@
 0049-ntdll-aros-window-stations.patch
 0050-ntdll-aros-shared-object-store.patch
 0051-ntdll-aros-desktop-ownership.patch
+0052-ntdll-aros-user-handles.patch

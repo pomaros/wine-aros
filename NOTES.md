@@ -3,6 +3,16 @@
 
 # Journal
 
+## USER handle ownership mechanism
+
+Patch0052 adds the native USER table needed by window roots, with actual pinned
+session-header bytes, shared locators, complete/truncated aliases, revocation
+and nonwrapping generations. Sanitizer HOST tests, Windows layout assertions
+and AROS object compilation pass. Full52-patch replay matches the source tree.
+The manager is not yet integrated into native request handlers or consumed by
+a Windows application. Last qualified QEMU desktop cohort remains patch0051.
+Evidence: wincompat-aros/docs/desktop/user-handles-evidence.json.
+
 ## Desktop ownership and actual Default binding
 
 Patch0051 implements desktop objects, shared metadata, live thread/default

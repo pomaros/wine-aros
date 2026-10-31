@@ -553,3 +553,14 @@ The implementation shares the existing object table, real thread registry, NLS
 map and native shared-session store. No OS graphics driver or window framework
 is imported. Private PomAROS change, not submitted upstream.
 [Contract](AROS-DESKTOP.md); receipts: wincompat-aros/docs/desktop/desktop-evidence.json.
+
+
+## Native USER handle table
+
+Patch0052 is John Knipper's LGPL-2.1-or-later Wine backend. ABI and alias
+semantics reference pinned include/ntuser.h, include/wine/server_protocol.h and
+server/user.c at the locked upstream base. It publishes copied fields through
+our existing backing writer and retains native ownership separately. Exhausted
+generations retire instead of wrapping. No external patch imported; no upstream
+submission. HOST sanitizer/layout checks and AROS object compilation are
+separate from future guest/window qualification; see AROS-USER-HANDLES.md.

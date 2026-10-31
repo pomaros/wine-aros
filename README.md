@@ -45,6 +45,7 @@ See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [common shared-object store](docs/AROS-SHARED-OBJECTS.md),
 [window-station ownership](docs/AROS-WINSTATION.md),
 [desktop ownership and bindings](docs/AROS-DESKTOP.md),
+[USER handle ownership](docs/AROS-USER-HANDLES.md),
 [current user identity](docs/AROS-TOKEN.md),
 [NT object namespace](docs/AROS-NAMESPACE.md),
 [process image information](docs/AROS-IMAGE-INFO.md), and [journal](NOTES.md).
