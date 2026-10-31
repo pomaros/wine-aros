@@ -337,3 +337,12 @@ Windows/AROS compilation and30-patch replay pass, tree
 explicitly unsupported. The no-debugger coherent W-CON runtime qualifies native
 process completion, independent stdout reread and zero domain resources; see
 wincompat-aros/docs/console/runtime-evidence.json.
+
+## Realtime clock
+
+Patch0031 is original LGPL-2.1-or-later transport, conversion and tests by
+John Knipper. It consumes a native UTC snapshot and preserves Wine's Windows
+100ns epoch contract without copying third-party implementation code. Two
+sanitized HOST suites pass;31-patch replay matches tree
+45f49812bc42cdcf7ccd52af9e9f622bfeb0d2b6. Native call evidence and console
+regression are recorded separately by wincompat-aros.

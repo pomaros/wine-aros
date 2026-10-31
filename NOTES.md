@@ -3,6 +3,17 @@
 
 # Journal
 
+## AROS realtime query
+
+Patch0031 supplies NtQuerySystemTime through protocol20 and a native realtime
+provider. The GUI DLL startup exposed the unsupported call under independent
+QEMU inspection after ASCII profile correction. Two sanitized HOST suites,
+31-patch replay and native controller/dispatcher compilation pass. An actual
+Wine call returns status0 and a Windows epoch timestamp matching native realtime;
+see wincompat-aros/docs/desktop/realtime-evidence.json. This is a specific NT
+service result, not GUI acceptance. The provider uses existing shared POSIX
+clock_gettime; monotonic waits and the generic kernel remain unchanged.
+
 ## W-CON console qualification complete
 
 The30-patch backend runs the unchanged Windows ARM64 console through real

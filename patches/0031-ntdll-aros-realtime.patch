@@ -1,0 +1,145 @@
+From c0c935e3bae77aa4bae3dc088197e0827920cec4 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 17:23:34 +0100
+Subject: [PATCH] ntdll: Provide AROS realtime query through copied NT
+ transport
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 15 +++++++++++++
+ dlls/ntdll/aros/realtime.c       | 23 ++++++++++++++++++++
+ dlls/ntdll/aros/realtime.h       | 15 +++++++++++++
+ dlls/ntdll/aros/tests/realtime.c | 37 ++++++++++++++++++++++++++++++++
+ 4 files changed, 90 insertions(+)
+ create mode 100644 dlls/ntdll/aros/realtime.c
+ create mode 100644 dlls/ntdll/aros/realtime.h
+ create mode 100644 dlls/ntdll/aros/tests/realtime.c
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index c85f2e8..30a6fe7 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -100,6 +100,13 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_continue:
++    cmp x8, #0x5a /* NtQuerySystemTime: signed LARGE_INTEGER output=x0 */
++    b.ne .Laros_not_realtime
++    str x0, [sp, #48]
++    mov x10, #20
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_realtime:
+     cmp x8, #0x15 /* NtQueryDefaultLocale: ULONG output=x1 */
+     b.ne .Laros_not_locale
+     str x1, [sp, #48]
+@@ -723,6 +730,14 @@ __wine_aros_dispatcher:
+     movk w0, #0xd /* STATUS_INVALID_PARAMETER: restore refused */
+     b 4f
+ .Laros_not_continue_reply:
++    cmp x8, #0x5a
++    b.ne .Laros_not_realtime_reply
++    cbnz w0, 4f
++    ldr x12, [sp, #48]
++    ldr x10, [x20, #8]
++    str x10, [x12]
++    b 4f
++.Laros_not_realtime_reply:
+     cmp x8, #0x15
+     b.ne .Laros_not_locale_reply
+     cbnz w0, 4f
+diff --git a/dlls/ntdll/aros/realtime.c b/dlls/ntdll/aros/realtime.c
+new file mode 100644
+index 0000000..73e53c5
+--- /dev/null
++++ b/dlls/ntdll/aros/realtime.c
+@@ -0,0 +1,23 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "realtime.h"
++#include <string.h>
++static uint64_t get(const unsigned char *p)
++{uint64_t v=0;for(unsigned i=0;i<8;++i)v|=(uint64_t)p[i]<<(8*i);return v;}
++static void put(unsigned char *p,uint64_t v)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(v>>(8*i));}
++void wine_aros_realtime_dispatch(const struct wine_aros_realtime_ops *ops,unsigned char packet[256])
++{
++    uint64_t h[5];for(unsigned i=0;i<5;++i)h[i]=get(packet+8*i);
++    uint32_t status=0xc00000bbu;int64_t seconds;uint32_t ns;memset(packet,0,256);
++    if(h[0]!=3 || h[1]!=0x5a || h[2]!=20)goto done;
++    if(!h[4] || h[4]>UINT64_MAX-8) {status=0xc0000005u;goto done;}
++    status=0xc0000001u;
++    if(!ops || !ops->read || !ops->read(ops->opaque,&seconds,&ns))goto done;
++    if(ns>=1000000000 || seconds< -INT64_C(11644473600) ||
++       seconds>INT64_MAX/INT64_C(10000000)-INT64_C(11644473600))goto done;
++    uint64_t ticks=(uint64_t)(seconds+INT64_C(11644473600))*UINT64_C(10000000);
++    if(ticks>(uint64_t)INT64_MAX-ns/100)goto done;
++    put(packet+8,ticks+ns/100);status=0;
++done:put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/realtime.h b/dlls/ntdll/aros/realtime.h
+new file mode 100644
+index 0000000..c39d6e3
+--- /dev/null
++++ b/dlls/ntdll/aros/realtime.h
+@@ -0,0 +1,15 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_REALTIME_H
++#define WINE_AROS_REALTIME_H
++#include <stdint.h>
++struct wine_aros_realtime_ops {
++    void *opaque;
++    /* UTC Unix seconds and normalized nanoseconds, from the native realtime clock. */
++    int (*read)(void *,int64_t *,uint32_t *);
++};
++/* Protocol20, NtQuerySystemTime. Original output address in word4; reply
++ * status in word0 and signed Windows 100ns ticks since1601 in word1.
++ * Guest output is written by the guest dispatcher only after success. */
++void wine_aros_realtime_dispatch(const struct wine_aros_realtime_ops *,unsigned char packet[256]);
++#endif
+diff --git a/dlls/ntdll/aros/tests/realtime.c b/dlls/ntdll/aros/tests/realtime.c
+new file mode 100644
+index 0000000..94f169d
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/realtime.c
+@@ -0,0 +1,37 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../realtime.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++struct clock_data {int64_t seconds;uint32_t ns;int valid,calls;};
++static int read_clock(void *opaque,int64_t *seconds,uint32_t *ns)
++{struct clock_data *c=opaque;++c->calls;*seconds=c->seconds;*ns=c->ns;return c->valid;}
++static void request(uint64_t *p)
++{memset(p,0,256);p[0]=3;p[1]=0x5a;p[2]=20;p[4]=0x1001;}
++int main(void)
++{
++    uint64_t p[32];struct clock_data c={0,0,1,0};struct wine_aros_realtime_ops ops={&c,read_clock};
++    const struct {int64_t sec;uint32_t ns;uint64_t ticks;} cases[]={
++        {-INT64_C(11644473600),0,0},{-1,999999999,UINT64_C(116444735999999999)},
++        {0,0,UINT64_C(116444736000000000)},{1,123456789,UINT64_C(116444736011234567)},
++        {INT64_MAX/INT64_C(10000000)-INT64_C(11644473600),477580700,INT64_MAX}};
++    for(unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);++i){
++        c.seconds=cases[i].sec;c.ns=cases[i].ns;request(p);
++        wine_aros_realtime_dispatch(&ops,(void *)p);assert(!p[0] && p[1]==cases[i].ticks);
++        for(unsigned j=2;j<32;++j)assert(!p[j]);
++    }
++    puts("PASS realtime epoch, subsecond truncation, unaligned address, signed NT boundary");
++    for(unsigned i=0;i<10;++i){
++        request(p);c.seconds=0;c.ns=0;c.valid=1;c.calls=0;
++        switch(i){case 0:p[0]=2;break;case 1:p[1]=0x5b;break;case 2:p[2]=1;break;
++        case 3:p[4]=0;break;case 4:p[4]=UINT64_MAX-7;break;case 5:c.valid=0;break;
++        case 6:c.ns=1000000000;break;case 7:c.seconds=INT64_MIN;break;
++        case 8:c.seconds=INT64_MAX;break;case 9:c.seconds=INT64_MAX/INT64_C(10000000)-INT64_C(11644473600);c.ns=477580800;break;}
++        wine_aros_realtime_dispatch(&ops,(void *)p);assert(p[0]);
++        for(unsigned j=1;j<32;++j)assert(!p[j]);
++        assert(c.calls==(i>=5));
++    }
++    request(p);wine_aros_realtime_dispatch(NULL,(void *)p);assert(p[0] && !p[1]);
++    puts("PASS realtime protocol/pointer/provider/overflow refusals without successful output");
++}
+-- 
+2.54.0 (Apple Git-157)
+

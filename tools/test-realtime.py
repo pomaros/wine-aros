@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Knipper
+"""Test the Wine AROS realtime service on HOST; optionally compile for AROS."""
+import argparse,hashlib,json,subprocess
+from pathlib import Path
+p=argparse.ArgumentParser(description=__doc__)
+p.add_argument('--wine',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
+p.add_argument('--sdk',type=Path);p.add_argument('--cross',type=Path)
+a=p.parse_args();source=a.wine.resolve();out=a.out.resolve()
+if out.exists():p.error('fresh output required')
+if bool(a.sdk)!=bool(a.cross):p.error('--sdk and --cross must be supplied together')
+if subprocess.check_output(['git','status','--porcelain'],cwd=source):p.error('commit the Wine candidate before recording evidence')
+files=[source/'dlls/ntdll/aros'/name for name in ['realtime.c','realtime.h','tests/realtime.c']]
+def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+result={'result':'FAIL','scope':__doc__,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip(),'inputs':{str(f):sha(f) for f in files},'commands':[], 'tool_sha256':sha(Path(__file__).resolve()), 'host_compiler':subprocess.check_output(['clang','--version'],text=True).splitlines()[0]}
+result['wine_headers']={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}
+out.mkdir(parents=True)
+try:
+ commands=[['clang','-std=c11','-Wall','-Wextra','-Werror','-g','-fsanitize=address,undefined',str(files[0]),str(files[2]),'-o',str(out/'test')],[str(out/'test')]]
+ if a.sdk:
+  sdk=a.sdk.resolve();cross=a.cross.resolve()
+  result['cross_sha256']=sha(cross)
+  result['sdk_headers']={str(f):sha(f) for f in sorted((sdk/'include').rglob('*')) if f.is_file()}
+  result['sdk_metadata']=json.loads((sdk.parents[3]/'vm-build-environment.json').read_text())
+  commands.append([str(cross),'--target=aarch64-unknown-aros','-O2','-Wall','-Wextra','-Werror','-mcmodel=large','-ffreestanding','-isystem',str(sdk/'include/aros/stdc'),'-isystem',str(sdk/'include'),'-c',str(files[0]),'-o',str(out/'realtime-aros.o')])
+ for i,cmd in enumerate(commands):
+  run=subprocess.run(cmd,capture_output=True,text=True,timeout=60)
+  (out/f'step-{i}.log').write_text(run.stdout+run.stderr)
+  result['commands'].append({'argv':cmd,'exit':run.returncode})
+  if run.returncode or run.stderr:raise RuntimeError(f'step {i} failed or emitted diagnostics')
+  if i==1 and run.stdout.count('PASS ')!=2:raise RuntimeError('missing workload markers')
+ if result['wine_headers']!={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}:raise RuntimeError('headers changed')
+ if result['inputs']!={str(f):sha(f) for f in files}:raise RuntimeError('inputs changed')
+ result['test_sha256']=sha(out/'test')
+ if a.sdk:result['aros_object_sha256']=sha(out/'realtime-aros.o')
+ result['result']='HOST_PASS_AROS_OBJECT_NOT_EXECUTED' if a.sdk else 'HOST_PASS_NOT_EXECUTED'
+except Exception as error:result['error']=str(error)
+(out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+print(json.dumps({'result':result['result'],'error':result.get('error')}))
+raise SystemExit(result['result']=='FAIL')
