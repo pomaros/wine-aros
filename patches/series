@@ -34,3 +34,4 @@
 0033-ntdll-aros-guest-callback.patch
 0034-ntdll-aros-server-wire.patch
 0035-ntdll-aros-server-channel.patch
+0036-ntdll-aros-server-client.patch

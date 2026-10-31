@@ -387,3 +387,13 @@ server implementation. Three sanitized HOST suites pass. All35 patches replay
 to tree0d560815f9c8aa86f07fecee2916466534bd4bd8. Native integration and runtime
 scope are recorded by wincompat-aros. No successful Wine server operation is
 claimed; the provider is deliberately absent. Private downstream, not submitted.
+
+## Guest Wine server client
+
+Patch0036 is original LGPL-2.1-or-later client exchange and guest allocation code
+by John Knipper, bound to Wine's pinned public internal request structures.
+Three HOST sanitizer suites cover the real client/channel combination and
+failure injection; nine Win32u objects rebuild with direct AROS client references.
+The36-patch replay matches tree62c4fde602441d17b4d65ce67ddbe24c1ad7d480.
+Windows/native evidence and scope are maintained by wincompat-aros. No real
+server operation provider is included. Private downstream only; not submitted.

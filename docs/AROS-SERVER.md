@@ -38,8 +38,8 @@ for the codec and real Wine request adapter. Tests cover ordered five-part
 payloads, empty segments, overflow, malformed sizes, truncation, overlap,
 unchanged outputs after rejection and preservation of server errors.
 
-The codec is not connected to wine_server_call. The optional packet channel
-below reaches the AROS service loop, but has no server operation provider.
+The guest profile connects the codec to wine_server_call through the optional
+packet channel below. The AROS service loop has no server operation provider.
 Neither component is a server implementation or GUI acceptance.
 Server object/session semantics, shared section mapping and the transport remain
 separate implementation work. Win32u startup additionally maps
@@ -84,3 +84,31 @@ native submission, ordered fragments, expected missing-provider refusal and
 worker-abandonment cleanup. See wincompat-aros/docs/desktop/server-channel-evidence.json.
 This fixture does not perform a successful Wine server operation or qualify
 native reply-data delivery from a real provider.
+
+## Guest Wine call binding
+
+With WINE_AROS_GUEST, include/wine/server.h binds wine_server_call to
+`__wine_aros_server_call`. The ordinary Wine PE/Unix profiles retain their
+existing import. Link server_guest.c, server_wire.c, server_client.c and
+server_packet_arm64.S into the guest module. The wrapper uses genuine ntdll
+RtlAllocateHeap/RtlFreeHeap for bounded scratch buffers and the pinned Wine
+request structure, including data vectors and the original reply capacity.
+
+The exchange writes sequential fragments, executes once, reads a bounded reply
+with matching token/size/count metadata, and closes the native transaction
+before publishing its length. Only then does the codec commit the Wine reply
+union/data; the wrapper returns the actual server NTSTATUS. Transport errors
+leave the caller's request union unchanged and release guest scratch buffers.
+If a begin acknowledgement is lost, its token cannot be recovered by the caller;
+thread/process retirement releases that admitted native transaction. The client
+has no automatic retry that might execute a non-idempotent server operation twice.
+
+`tools/test-server-client.py` exercises the actual client and channel together
+under HOST sanitizers with an injected provider. It checks successful fragmented
+reply delivery, preserved server errors, failures at each exchange step, malformed
+metadata, explicit close and retirement after a lost begin acknowledgement.
+The Windows fixture built by wincompat-aros/tools/build-wgui-server-client.py
+uses SERVER_START_REQ(add_atom), two variable-data vectors and wine_server_call
+on the main thread and both console workers. Without a provider it must return
+STATUS_NOT_SUPPORTED, preserve the request and permit a subsequent call. This
+qualifies the call/transport refusal path, not successful atom operations or GUI.
