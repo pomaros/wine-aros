@@ -1,0 +1,269 @@
+From ee33b7a6baa22509b058ad3809599e1a42720699 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 11:24:49 +0100
+Subject: [PATCH] ntdll: Open and retain real AROS read-only files for image
+ sections.
+
+---
+ dlls/ntdll/aros/file.c              | 55 ++++++++++++++++++-----
+ dlls/ntdll/aros/file.h              | 16 ++++++-
+ dlls/ntdll/aros/object.h            |  1 +
+ dlls/ntdll/aros/tests/file-layout.c |  5 +++
+ dlls/ntdll/aros/tests/file.c        |  2 +-
+ dlls/ntdll/aros/tests/read-file.c   | 69 +++++++++++++++++++++++++++++
+ 6 files changed, 135 insertions(+), 13 deletions(-)
+ create mode 100644 dlls/ntdll/aros/tests/read-file.c
+
+diff --git a/dlls/ntdll/aros/file.c b/dlls/ntdll/aros/file.c
+index 48fa98a..04e5481 100644
+--- a/dlls/ntdll/aros/file.c
++++ b/dlls/ntdll/aros/file.c
+@@ -8,10 +8,11 @@
+ #define NOT_SUPPORTED 0xc00000bbu
+ #define ACCESS_VIOLATION 0xc0000005u
+ #define NAME_INVALID 0xc0000033u
+-struct wine_aros_file_object
++struct wine_aros_file
+ {
+     struct wine_aros_file_ops ops;
+-    uint64_t native;
++    uint64_t native,size;
++    unsigned type,references;
+ };
+ static uint64_t get(const unsigned char *p,unsigned n)
+ {
+@@ -26,16 +27,39 @@ static int overlap(uint64_t a,uint64_t an,uint64_t b,uint64_t bn) { return a<b+b
+ int wine_aros_files_init(struct wine_aros_files *files,const struct wine_aros_file_ops *ops,struct wine_aros_handles *handles)
+ {
+     if(!files || !ops || !ops->open_directory || !ops->close_directory || !handles || files->handles)return 0;
++    if((!!ops->open_file+!!ops->read_file+!!ops->close_file)%3)return 0;
+     files->ops=*ops;files->handles=handles;return 1;
+ }
+-static void destroy_file(void *data)
++void wine_aros_file_release(struct wine_aros_file *o)
+ {
+-    struct wine_aros_file_object *o=data;
+-    o->ops.close_directory(o->ops.opaque,o->native);free(o);
++    if(!o || --o->references)return;
++    if(o->type==WINE_AROS_FILE)o->ops.close_file(o->ops.opaque,o->native);
++    else o->ops.close_directory(o->ops.opaque,o->native);
++    free(o);
++}
++static void destroy_file(void *data) {wine_aros_file_release(data);}
++struct wine_aros_file *wine_aros_file_acquire(struct wine_aros_files *files,uint64_t handle)
++{
++    if(!files || !files->handles)return NULL;
++    struct wine_aros_file *o=wine_aros_handle_get(files->handles,handle,WINE_AROS_FILE);
++    if(!o || o->references==UINT32_MAX)return NULL;
++    ++o->references;return o;
++}
++uint64_t wine_aros_file_size(const struct wine_aros_file *o) {return o->size;}
++uint32_t wine_aros_file_read(struct wine_aros_file *o,uint64_t offset,void *buffer,size_t length,size_t *read)
++{
++    if(!o || o->type!=WINE_AROS_FILE || !read || (length && !buffer) || length>UINT64_MAX-offset)return INVALID_PARAMETER;
++    size_t actual=0;uint32_t status=o->ops.read_file(o->ops.opaque,o->native,offset,buffer,length,&actual);
++    if(!status && actual>length)return 0xc0000001u;
++    if(!status)*read=actual;
++    return status;
+ }
+ void wine_aros_files_destroy(struct wine_aros_files *files)
+ {
+-    if(files->handles)wine_aros_handles_close_type(files->handles,WINE_AROS_DIRECTORY);
++    if(files->handles) {
++        wine_aros_handles_close_type(files->handles,WINE_AROS_DIRECTORY);
++        wine_aros_handles_close_type(files->handles,WINE_AROS_FILE);
++    }
+ }
+ /* Deliberately bounded wire name; reject, never truncate. C: maps to the
+  * configured real volume. AROS slash/colon parent/volume syntax cannot be
+@@ -84,18 +108,27 @@ void wine_aros_files_dispatch(struct wine_aros_files *files,unsigned char packet
+     memcpy(name,packet+128,128);memset(packet,0,256);
+     if(!files || !files->handles || words[0]!=3)goto done;
+     if(words[1]==0x33 && words[2]==4) {
+-        struct wine_aros_file_object *o;char relative[257];
++        struct wine_aros_file *o;char relative[257];
+         if(!range(words[4],8) || !range(words[7],16)) {status=ACCESS_VIOLATION;goto done;}
+         if(overlap(words[4],8,words[7],16)) {status=INVALID_PARAMETER;goto done;}
+-        if(words[12] || words[13]!=0x40 || words[15]!=48 || words[5]!=0x100020 || words[8]>7 || words[9]!=0x21)goto done;
++        if(words[12] || words[13]!=0x40 || words[15]!=48)goto done;
++        unsigned type;
++        if(words[5]==0x100020 && words[8]<=7 && words[9]==0x21)type=WINE_AROS_DIRECTORY;
++        else if(words[5]==0x80100000 && words[8]==5 && words[9]==0x60 && files->ops.open_file)type=WINE_AROS_FILE;
++        else goto done;
+         if((status=path(name,words[14],relative)))goto done;
+         if(!(o=calloc(1,sizeof(*o)))) {status=0xc0000017u;goto done;}
+-        status=files->ops.open_directory(files->ops.opaque,relative,&o->native);
++        status=type==WINE_AROS_FILE?files->ops.open_file(files->ops.opaque,relative,&o->native,&o->size):
++                                   files->ops.open_directory(files->ops.opaque,relative,&o->native);
+         if(status) {free(o);goto done;}
+-        o->ops=files->ops;
+-        uint64_t handle=wine_aros_handle_add(files->handles,WINE_AROS_DIRECTORY,o,destroy_file);
++        o->ops=files->ops;o->type=type;o->references=1;
++        uint64_t handle=wine_aros_handle_add(files->handles,type,o,destroy_file);
+         if(!handle) {destroy_file(o);status=0xc0000017u;goto done;}
+         put(packet+8,handle,8);put(packet+16,1,8);
++    } else if(words[1]==0x39 && words[2]==1) {
++        /* No native FSCTL/object-ID provider: explicit capability refusal,
++         * never invent a file identity or claim an asynchronous operation. */
++        status=wine_aros_handle_get(files->handles,words[4],WINE_AROS_FILE)?NOT_SUPPORTED:INVALID_HANDLE;
+     } else if(words[1]==0xf && words[2]==1) {
+         status=wine_aros_handle_close(files->handles,words[4]);
+     } else if(words[1]==0x49 && words[2]==5) {
+diff --git a/dlls/ntdll/aros/file.h b/dlls/ntdll/aros/file.h
+index 116f28a..7850a49 100644
+--- a/dlls/ntdll/aros/file.h
++++ b/dlls/ntdll/aros/file.h
+@@ -3,15 +3,21 @@
+ #ifndef WINE_AROS_FILE_H
+ #define WINE_AROS_FILE_H
+ #include <stdint.h>
++#include <stddef.h>
+ #include "object.h"
+ /* Native provider owns real directory resources. Relative UTF-8 names are
+  * rooted in the configured C: volume; no native pointer crosses the wire.
+- * Only traversal/synchronize directory opens are currently admitted. */
++ * Traversal/synchronize directory opens and synchronous read-only file opens
++ * are admitted. File callbacks are optional as a complete group. */
+ struct wine_aros_file_ops
+ {
+     void *opaque;
+     uint32_t (*open_directory)(void *,const char *,uint64_t *);
+     void (*close_directory)(void *,uint64_t);
++    uint32_t (*open_file)(void *,const char *,uint64_t *native,uint64_t *size);
++    uint32_t (*read_file)(void *,uint64_t native,uint64_t offset,void *,size_t,size_t *read);
++    void (*close_file)(void *,uint64_t);
++
+ };
+ struct wine_aros_files
+ {
+@@ -22,6 +28,14 @@ struct wine_aros_files
+  * Handles belong only to this table. Never share the table across processes. */
+ int wine_aros_files_init(struct wine_aros_files *,const struct wine_aros_file_ops *,struct wine_aros_handles *);
+ void wine_aros_files_destroy(struct wine_aros_files *);
++/* Native-only retained reference for section creation. Closing the Windows
++ * handle does not close backing while a reference is held. Controller serializes
++ * acquire/read/release. Buffers are native staging, never guest pointers. */
++struct wine_aros_file;
++struct wine_aros_file *wine_aros_file_acquire(struct wine_aros_files *,uint64_t handle);
++void wine_aros_file_release(struct wine_aros_file *);
++uint64_t wine_aros_file_size(const struct wine_aros_file *);
++uint32_t wine_aros_file_read(struct wine_aros_file *,uint64_t offset,void *,size_t,size_t *read);
+ /* Protocol4 NtOpenFile: words4..9=x0..x5, word12=RootDirectory,
+  * word13=attributes, word14=name bytes, word15=OBJECT_ATTRIBUTES.Length,
+  * bytes128..255=UTF16 name (no NUL needed). Security descriptors/QoS refused
+diff --git a/dlls/ntdll/aros/object.h b/dlls/ntdll/aros/object.h
+index e795202..d318b7c 100644
+--- a/dlls/ntdll/aros/object.h
++++ b/dlls/ntdll/aros/object.h
+@@ -6,6 +6,7 @@
+ #define WINE_AROS_DIRECTORY 1
+ #define WINE_AROS_KEY 2
+ #define WINE_AROS_OBJECT_DIRECTORY 3
++#define WINE_AROS_FILE 4
+ struct wine_aros_object;
+ struct wine_aros_handles { struct wine_aros_object *objects; uint64_t next; };
+ /* Zero-initialized, process-owned table; controller serializes access. Insert
+diff --git a/dlls/ntdll/aros/tests/file-layout.c b/dlls/ntdll/aros/tests/file-layout.c
+index d08a794..d03b8c5 100644
+--- a/dlls/ntdll/aros/tests/file-layout.c
++++ b/dlls/ntdll/aros/tests/file-layout.c
+@@ -26,3 +26,8 @@ _Static_assert(FILE_OPENED==1,"opened");
+ _Static_assert(OBJ_CASE_INSENSITIVE==0x40,"case-insensitive");
+ _Static_assert((FILE_TRAVERSE|SYNCHRONIZE)==0x100020,"directory access");
+ _Static_assert((FILE_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT)==0x21,"directory options");
++
++_Static_assert((GENERIC_READ|SYNCHRONIZE)==0x80100000,"file access");
++_Static_assert((FILE_SHARE_READ|FILE_SHARE_DELETE)==5,"file sharing");
++_Static_assert((FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT)==0x60,"file options");
++_Static_assert(FSCTL_GET_OBJECT_ID==0x9009c,"object ID control");
+diff --git a/dlls/ntdll/aros/tests/file.c b/dlls/ntdll/aros/tests/file.c
+index 3dc81bb..d57ef45 100644
+--- a/dlls/ntdll/aros/tests/file.c
++++ b/dlls/ntdll/aros/tests/file.c
+@@ -38,7 +38,7 @@ int main(void)
+ {
+     struct provider p={0};strcpy(p.root,"/tmp/wine-aros-file-XXXXXX");assert(mkdtemp(p.root));
+     struct wine_aros_handles handles={0};
+-    struct wine_aros_files files={0};struct wine_aros_file_ops ops={&p,open_directory,close_directory};
++    struct wine_aros_files files={0};struct wine_aros_file_ops ops={&p,open_directory,close_directory,NULL,NULL,NULL};
+     assert(wine_aros_files_init(&files,&ops,&handles));assert(!wine_aros_files_init(&files,&ops,&handles));
+     uint64_t packet[32],first,second;
+     request(packet,root,7);wine_aros_files_dispatch(&files,(void *)packet);
+diff --git a/dlls/ntdll/aros/tests/read-file.c b/dlls/ntdll/aros/tests/read-file.c
+new file mode 100644
+index 0000000..abaf22c
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/read-file.c
+@@ -0,0 +1,69 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define _DARWIN_C_SOURCE
++#define _POSIX_C_SOURCE 200809L
++#include "../file.h"
++#include <assert.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++struct provider {char root[128];unsigned opened,closed,reads;};
++static uint32_t directory(void *p,const char *n,uint64_t *h) {(void)p;(void)n;(void)h;return 0xc00000bbu;}
++static void close_directory(void *p,uint64_t h) {(void)p;(void)h;assert(0);}
++static uint32_t open_file(void *p,const char *name,uint64_t *native,uint64_t *size)
++{
++    struct provider *v=p;char path[512];struct stat st;
++    assert(snprintf(path,sizeof(path),"%s/%s",v->root,name)>0);int fd=open(path,O_RDONLY);
++    if(fd<0)return errno==ENOENT?0xc0000034u:0xc0000022u;
++    assert(!fstat(fd,&st));if(!S_ISREG(st.st_mode)) {close(fd);return 0xc00000bau;}
++    ++v->opened;*native=(uint64_t)fd;*size=(uint64_t)st.st_size;return 0;
++}
++static uint32_t read_file(void *p,uint64_t fd,uint64_t offset,void *buf,size_t size,size_t *read)
++{
++    struct provider *v=p;++v->reads;if(offset>INT64_MAX)return 0xc000000du;
++    ssize_t n=pread((int)fd,buf,size,(off_t)offset);if(n<0)return 0xc0000001u;*read=(size_t)n;return 0;
++}
++static void close_file(void *p,uint64_t fd) {struct provider *v=p;assert(!close((int)fd));++v->closed;}
++static void request(uint64_t p[32],const char *suffix)
++{
++    const char *prefix="\\??\\C:\\";char path[128];snprintf(path,sizeof(path),"%s%s",prefix,suffix);size_t n=strlen(path);assert(n<=64);
++    memset(p,0,256);p[0]=3;p[1]=0x33;p[2]=4;p[4]=0x1000;p[5]=0x80100000;p[7]=0x2000;p[8]=5;p[9]=0x60;p[13]=0x40;p[14]=n*2;p[15]=48;
++    for(size_t i=0;i<n;++i)((unsigned char *)p)[128+2*i]=(unsigned char)path[i];
++}
++int main(void)
++{
++    struct provider v={0};strcpy(v.root,"/tmp/wine-aros-read-XXXXXX");assert(mkdtemp(v.root));
++    char name[256];snprintf(name,sizeof(name),"%s/module.dll",v.root);FILE *f=fopen(name,"wb");assert(f);
++    const char data[]="MZ-real native file bytes";assert(fwrite(data,1,sizeof(data),f)==sizeof(data));assert(!fclose(f));
++    struct wine_aros_files files={0};struct wine_aros_handles handles={0};
++    struct wine_aros_file_ops ops={&v,directory,close_directory,open_file,read_file,close_file};
++    assert(wine_aros_files_init(&files,&ops,&handles));uint64_t p[32];
++    request(p,"missing.dll");wine_aros_files_dispatch(&files,(void *)p);assert(p[0]==0xc0000034u && !p[1]);
++    request(p,"module.dll");wine_aros_files_dispatch(&files,(void *)p);assert(!p[0] && p[1] && p[2]==1 && v.opened==1);uint64_t id=p[1];
++    assert(!wine_aros_handle_get(&handles,id,WINE_AROS_DIRECTORY));
++    struct wine_aros_file *ref=wine_aros_file_acquire(&files,id);assert(ref && wine_aros_file_size(ref)==sizeof(data));
++    char buffer[64]={0};size_t n=999;assert(!wine_aros_file_read(ref,3,buffer,8,&n) && n==8 && !memcmp(buffer,data+3,8));
++    assert(!wine_aros_file_read(ref,sizeof(data)-2,buffer,sizeof(buffer),&n) && n==2);
++    assert(!wine_aros_file_read(ref,sizeof(data),buffer,8,&n) && !n);
++    unsigned reads=v.reads;n=999;assert(wine_aros_file_read(ref,UINT64_MAX,buffer,2,&n) && n==999 && v.reads==reads);
++    assert(wine_aros_file_read(ref,0,NULL,2,&n) && v.reads==reads);
++    memset(p,0,256);p[0]=3;p[1]=0x39;p[2]=1;p[4]=id;p[9]=0x9009c;wine_aros_files_dispatch(&files,(void *)p);assert(p[0]==0xc00000bbu);
++    assert(!wine_aros_handle_close(&handles,id));assert(!wine_aros_file_acquire(&files,id) && !v.closed);
++    assert(!wine_aros_file_read(ref,0,buffer,sizeof(data),&n) && n==sizeof(data) && !memcmp(buffer,data,n));
++    wine_aros_file_release(ref);assert(v.closed==1);
++    puts("PASS read-only file: real open/size/offset/short-read/EOF, unsupported FSCTL, retained read after handle close, final native close");
++    for(unsigned test=0;test<4;++test) {
++        request(p,"module.dll");switch(test) {case 0:p[5]|=2;break;case 1:p[8]=0;break;case 2:p[9]=0;break;case 3:p[12]=id;break;}
++        wine_aros_files_dispatch(&files,(void *)p);assert(p[0] && !p[1] && v.opened==1);
++    }
++    request(p,"module.dll");wine_aros_files_dispatch(&files,(void *)p);assert(!p[0] && p[1]!=id);ref=wine_aros_file_acquire(&files,p[1]);assert(ref);
++    wine_aros_files_destroy(&files);assert(!handles.objects && v.closed==1);assert(!wine_aros_file_read(ref,0,buffer,2,&n) && n==2 && !memcmp(buffer,"MZ",2));
++    wine_aros_file_release(ref);assert(v.closed==v.opened);
++    struct wine_aros_files partial={0};ops.close_file=NULL;assert(!wine_aros_files_init(&partial,&ops,&handles));
++    assert(!unlink(name));assert(!rmdir(v.root));
++    puts("PASS file lifetime: shape/access/share/root refusals, unique IDs, stale handles, retained backing after table cleanup and exact close count");
++}
+-- 
+2.50.1 (Apple Git-155)
+

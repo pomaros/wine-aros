@@ -53,3 +53,25 @@ Windows ARM64 layout assertions and optional AROS object compilation. Native
 loader exploration separately establishes real AROS directory open, volume query
 and handle copyback; it does not prove complete loader startup or native process
 shutdown. [Evidence](file-evidence.json).
+
+## Read-only files and retained backing
+
+Patch0013 accepts the loader's existing-file shape: GENERIC_READ|SYNCHRONIZE,
+FILE_SHARE_READ|FILE_SHARE_DELETE, synchronous nonalert non-directory options.
+The native provider opens the actual file and reports its size; failure never
+allocates a successful NT handle. WINE_AROS_FILE is distinct from directories.
+
+The optional open/read/close callback trio must be complete or entirely absent.
+Acquire/release references keep backing alive after NtClose and file-table
+cleanup; the final reference closes the native resource. Controller serialization
+is required. Native read checks returned lengths and arithmetic overflow. This
+is a section-provider API, not an implementation of guest NtReadFile.
+NtFsControlFile validates the regular-file handle and returns NOT_SUPPORTED:
+there is no object-ID provider. No synthetic file identity is returned.
+
+`tools/test-read-file.py` exercises real HOST temporary-file reads, short reads,
+EOF, stale handles, shape refusals and backing lifetime under sanitizers, plus
+Windows layout checks and optional AROS compilation. The integration debugger
+confirms the actual kernel32.dll open and next SEC_IMAGE request; section
+creation and native guest data reads are not established by that observation.
+[Integration evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/console/read-file-evidence.json).

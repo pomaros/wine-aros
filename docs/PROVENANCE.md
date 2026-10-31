@@ -143,3 +143,12 @@ metadata consistency. The separate MIT PE helper adds unrelocated image copying;
 Wine loader.c perform_relocations owns the main-image delta. No Wine source is
 copied into MIT/APL files. Twelve-patch replay matches the editing tree; private
 downstream work, no upstream submission. [Contract](AROS-VIRTUAL.md#protection-and-loader-relocation).
+
+## Read-only file backing
+
+Patch0013 is original LGPL-2.1-or-later file-object and test work by John Knipper.
+The access/share/options and FSCTL constants are checked against pinned Wine
+headers; the triggering calls are inspected in loader.c open_dll_file. No Wine
+implementation is copied into MIT/APL integration. Thirteen-patch replay matches
+tree f0a51a0b095f1802d4e228d4c2fd74cf535c61a5 from source ee33b7a6baa22509b058ad3809599e1a42720699.
+Private downstream work, no upstream submission. [Contract](AROS-FILES.md).

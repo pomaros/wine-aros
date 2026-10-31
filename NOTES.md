@@ -3,6 +3,16 @@
 
 # Journal
 
+## 2026-10-31 — Read-only file backing for image sections
+
+Patch0013 adds actual provider-backed files and retained references for section
+ownership. HOST read/lifetime and directory regression pass with ASan/UBSan;
+AROS objects and pinned layout assertions compile. Thirteen-patch replay has
+an identical source tree. Actual AROS/QEMU debugger verifies kernel32.dll open,
+handle20 and FILE_OPENED1, then optional FSCTL refusal and SEC_IMAGE request.
+Section creation/map, Windows file I/O and console entry remain unimplemented.
+Evidence is owned by wincompat-aros docs/console/read-file-evidence.json.
+
 ## 2026-10-31 — Wine relocates the main image exactly once
 
 Patch0012 adds NtProtectVirtualMemory protocol10, real permission callbacks,
