@@ -298,3 +298,13 @@ into MIT integration. Six sanitized HOST suites and Windows/AROS compilation
 pass. Native debugger evidence observes success/false and arrival at NtTerminateThread;
 actual termination and full process acceptance remain unqualified. Replay of
 26 patches matches tree9414ad20066f46c11dc1e15b3a9078035b0f7eb1.
+
+## Native self-thread exit
+
+Patch0027 is original LGPL-2.1-or-later admission/ARM64 transport and tests by
+John Knipper. Native EXIT is the qualified generic API operation. Seven sanitized
+HOST suites and Windows/AROS compilation pass. Twenty-seven-patch replay matches
+tree8d36f8a9012807536a33a021f5f34c809462ec99. Independent QEMU debugger evidence
+observes successful Windows WaitAll and worker values100/101 after both self
+termination requests. Windows exit-code queries/stdout/process cleanup remain
+unqualified; this is not full console acceptance.

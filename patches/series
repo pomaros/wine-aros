@@ -25,3 +25,4 @@
 0024-ntdll-aros-thread-transport.patch
 0025-ntdll-aros-object-waits.patch
 0026-ntdll-aros-last-thread-query.patch
+0027-ntdll-aros-self-thread-exit.patch

@@ -3,6 +3,15 @@
 
 # Journal
 
+## Self termination and native worker exit
+
+Add trusted self-termination admission and ARM64 native EXIT. Preserve live
+membership until the controller observes native return and joins the worker.
+Seven HOST suites, Windows layout, AROS objects/assembly and 27-patch replay pass.
+The native capture reaches successful parent WaitAll and checks worker values
+100/101; GetExitCodeThread class0 is the next missing query. See wincompat-aros
+thread-exit-evidence.json. Full console acceptance remains incomplete.
+
 ## Last-thread query transport
 
 Add class12 NtQueryInformationThread using trusted caller identity and actual

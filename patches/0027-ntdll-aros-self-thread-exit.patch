@@ -1,0 +1,134 @@
+From 6ffbf3b08d1ba0e1e9cb08afaed8dafecacfcb58 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 13:43:03 +0100
+Subject: [PATCH] ntdll: Exit native AROS workers after self termination
+ admission
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 13 ++++++++++++
+ dlls/ntdll/aros/tests/thread.c   | 34 ++++++++++++++++++++++++++++++++
+ dlls/ntdll/aros/thread.c         | 16 +++++++++++++++
+ dlls/ntdll/aros/thread.h         |  5 +++++
+ 4 files changed, 68 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 483dd2e..a114bf4 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -326,6 +326,12 @@ __wine_aros_dispatcher:
+     stp x1, x0, [sp, #128]
+     b 6f
+ .Laros_not_wait:
++    cmp x8, #0x53 /* NtTerminateThread, exit status is ULONG. */
++    b.ne .Laros_not_terminate_thread
++    mov w10, w1
++    str x10, [x20, #40]
++    b 6f
++.Laros_not_terminate_thread:
+     cmp x8, #0x25 /* NtQueryInformationThread */
+     b.ne .Laros_not_thread_query
+     stp x2, x4, [sp, #48]
+@@ -611,6 +617,13 @@ __wine_aros_dispatcher:
+     cbz x0, 2b
+     ldr w0, [x20]
+     ldr x8, [sp, #64]
++    cmp x8, #0x53
++    b.ne .Laros_not_terminate_reply
++    cbnz w0, 4f
++    ldr w0, [x20, #8]
++    svc #0xa541 /* Actual native return; normal NT success never returns here. */
++    b 3f
++.Laros_not_terminate_reply:
+     cmp x8, #4
+     b.eq .Laros_wait_reply
+     cmp x8, #0x5b
+diff --git a/dlls/ntdll/aros/tests/thread.c b/dlls/ntdll/aros/tests/thread.c
+index c202f2d..b085b7c 100644
+--- a/dlls/ntdll/aros/tests/thread.c
++++ b/dlls/ntdll/aros/tests/thread.c
+@@ -116,10 +116,44 @@ static void query_last(void)
+ #undef QUERY_LAST
+     puts("PASS last-thread query: pending/live membership, retained exit, handle-close independence, rights, caller identity and output validation");
+ }
++static void terminate_self(void)
++{
++    struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
++    struct wine_aros_thread *thread,*held;uint64_t handle;
++    assert(wine_aros_threads_init(&threads,&handles,1));
++    assert(!wine_aros_thread_prepare(&threads,ALL,1,&thread,&handle));
++    assert(wine_aros_thread_bind(&threads,thread,17,0x201000000));
++    assert(!wine_aros_thread_acquire(&threads,handle,SYNC,&held));
++    const uint32_t codes[]={0,259,0xffffffffu};
++    for(unsigned i=0;i<3;++i) {
++        uint64_t p[32]={3,0x53,1,0,UINT64_MAX-1,codes[i]};
++        wine_aros_thread_terminate_dispatch(&threads,17,(void *)p);
++        assert(!p[0] && p[1]==codes[i] && !p[2] && !p[31]);
++        assert(threads.live_count==1 && !wine_aros_thread_ready(held));
++    }
++    uint64_t p[32]={3,0x53,1,0,UINT64_MAX-1,0};
++    wine_aros_thread_terminate_dispatch(&threads,99,(void *)p);assert(p[0]==0xc0000008u);
++    uint64_t q[32]={3,0x53,1,0,handle,0};
++    wine_aros_thread_terminate_dispatch(&threads,17,(void *)q);assert(q[0]==0xc00000bbu);
++    uint64_t bad[32]={3,0x53,1,0,UINT64_MAX-1,UINT64_MAX};
++    wine_aros_thread_terminate_dispatch(&threads,17,(void *)bad);assert(bad[0]==0xc000000du);
++    assert(!wine_aros_handle_close(&handles,handle));
++    uint64_t closed[32]={3,0x53,1,0,UINT64_MAX-1,259};
++    wine_aros_thread_terminate_dispatch(&threads,17,(void *)closed);assert(!closed[0] && closed[1]==259);
++    assert(threads.live_count==1 && !wine_aros_thread_ready(held));
++    assert(wine_aros_thread_finish(&threads,thread,259));
++    assert(wine_aros_thread_ready(held) && !threads.live_count);
++    uint64_t dead[32]={3,0x53,1,0,UINT64_MAX-1,0};
++    wine_aros_thread_terminate_dispatch(&threads,17,(void *)dead);assert(dead[0]==0xc0000008u);
++    wine_aros_thread_release(held);assert(wine_aros_threads_destroy(&threads));
++    assert(!handles.objects);
++    puts("PASS self termination admission: trusted identity, exact exit values, scope refusal and no premature completion before native join");
++}
+ int main(void)
+ {
+     transport();
+     query_last();
++    terminate_self();
+     struct wine_aros_handles handles={0},foreign_handles={0};
+     struct wine_aros_threads threads={0},foreign={0};
+     struct wine_aros_events events={0};
+diff --git a/dlls/ntdll/aros/thread.c b/dlls/ntdll/aros/thread.c
+index 385df96..2861d9f 100644
+--- a/dlls/ntdll/aros/thread.c
++++ b/dlls/ntdll/aros/thread.c
+@@ -187,3 +187,19 @@ void wine_aros_thread_query_dispatch(struct wine_aros_threads *threads,uint64_t
+ done:
+     wine_aros_thread_release(held);put(packet,status);
+ }
++
++void wine_aros_thread_terminate_dispatch(struct wine_aros_threads *threads,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t op=get(packet),id=get(packet+8),protocol=get(packet+16);
++    uint64_t handle=get(packet+32),exit_status=get(packet+40);
++    uint32_t status=0xc00000bbu;
++    memset(packet,0,256);
++    if(op!=3 || id!=0x53 || protocol!=1 || handle!=UINT64_MAX-1)goto done;
++    if(exit_status>UINT32_MAX) {status=INVALID_PARAMETER;goto done;}
++    if(!wine_aros_thread_by_channel(threads,channel)) {status=INVALID_HANDLE;goto done;}
++    /* An acknowledgement is not an exit. Keep live membership and waits intact
++     * until the provider has observed native return and joined its caller. */
++    status=0;put(packet+8,exit_status);
++done:
++    put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/thread.h b/dlls/ntdll/aros/thread.h
+index 5a835a8..3304a54 100644
+--- a/dlls/ntdll/aros/thread.h
++++ b/dlls/ntdll/aros/thread.h
+@@ -68,4 +68,9 @@ void wine_aros_thread_resume_dispatch(struct wine_aros_threads *,const struct wi
+  * Reply word0=status,word1=ReturnLength,word2=copied bytes,bytes24+=data.
+  * Caller channel is trusted native work metadata, never supplied by the guest. */
+ void wine_aros_thread_query_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
++/* Protocol1 self NtTerminateThread admission only: word4=-2,word5=ULONG
++ * status. Successful reply word1 is the native exit value. The guest must EXIT;
++ * the controller must finish the registry member only after actual native join.
++ * Other-thread termination is unsupported; no premature signal/retirement. */
++void wine_aros_thread_terminate_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
+ #endif
+-- 
+2.50.1 (Apple Git-155)
+

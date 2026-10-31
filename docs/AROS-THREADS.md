@@ -80,3 +80,15 @@ in the guest. Successful replies alone copy data and optional ULONG ReturnLength
 The transport zero-extends class and size from their Windows32-bit arguments.
 Other information classes are explicitly unsupported, including basic thread
 information pending the remaining termination/exit-code integration.
+
+## Native self termination
+
+Protocol1 NtTerminateThread(0x53) admits the self pseudo-handle(-2) only when
+the trusted work channel resolves to a live registry member. Exit status is
+zero-extended from ULONG. Admission returns that status as the native EXIT
+value without marking the object signaled or removing live membership.
+The ARM64 guest invokes native EXIT SVC0xa541 after successful admission.
+The controller joins the returning native pthread before finishing the object,
+which publishes exit status/readiness for retained handle and wait references.
+Other-thread termination is explicitly unsupported. Real Wine thread cleanup
+runs before its self-termination syscall; it is not bypassed by this transport.
