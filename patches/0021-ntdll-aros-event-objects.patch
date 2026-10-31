@@ -1,0 +1,204 @@
+From c04938a621504894225c89864f6c180a9a09ba71 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 12:50:07 +0100
+Subject: [PATCH] ntdll: add retained event objects for the AROS wait
+ coordinator
+
+---
+ dlls/ntdll/aros/event.c              | 66 ++++++++++++++++++++++++++++
+ dlls/ntdll/aros/event.h              | 25 +++++++++++
+ dlls/ntdll/aros/object.h             |  1 +
+ dlls/ntdll/aros/tests/event-layout.c |  9 ++++
+ dlls/ntdll/aros/tests/event.c        | 47 ++++++++++++++++++++
+ 5 files changed, 148 insertions(+)
+ create mode 100644 dlls/ntdll/aros/event.c
+ create mode 100644 dlls/ntdll/aros/event.h
+ create mode 100644 dlls/ntdll/aros/tests/event-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/event.c
+
+diff --git a/dlls/ntdll/aros/event.c b/dlls/ntdll/aros/event.c
+new file mode 100644
+index 0000000..569c15c
+--- /dev/null
++++ b/dlls/ntdll/aros/event.c
+@@ -0,0 +1,66 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "event.h"
++#include <stdlib.h>
++#define INVALID_HANDLE 0xc0000008u
++#define INVALID_PARAMETER 0xc000000du
++#define NO_MEMORY 0xc0000017u
++#define ACCESS_DENIED 0xc0000022u
++#define EVENT_ALL_ACCESS 0x1f0003u
++#define EVENT_MODIFY_STATE 2u
++#define SYNCHRONIZE 0x100000u
++struct wine_aros_event {uint32_t access;unsigned references,automatic,signaled;};
++int wine_aros_events_init(struct wine_aros_events *events,struct wine_aros_handles *handles)
++{
++    if(!events || events->handles || !handles)return 0;
++    events->handles=handles;return 1;
++}
++void wine_aros_event_release(struct wine_aros_event *event)
++{
++    if(event && !--event->references)free(event);
++}
++static void destroy(void *object) {wine_aros_event_release(object);}
++void wine_aros_events_destroy(struct wine_aros_events *events)
++{
++    if(events && events->handles)wine_aros_handles_close_type(events->handles,WINE_AROS_EVENT);
++}
++uint32_t wine_aros_event_create(struct wine_aros_events *events,uint32_t access,unsigned type,unsigned initial,uint64_t *handle)
++{
++    if(!events || !events->handles || !handle || type>1 || initial>1)return INVALID_PARAMETER;
++    if(access&~EVENT_ALL_ACCESS)return ACCESS_DENIED;
++    struct wine_aros_event *event=calloc(1,sizeof(*event));if(!event)return NO_MEMORY;
++    event->access=access;event->references=1;event->automatic=type;event->signaled=initial;
++    uint64_t id=wine_aros_handle_add(events->handles,WINE_AROS_EVENT,event,destroy);
++    if(!id) {destroy(event);return NO_MEMORY;}
++    *handle=id;return 0;
++}
++static uint32_t change(struct wine_aros_events *events,uint64_t handle,unsigned value,unsigned *previous)
++{
++    if(!events || !events->handles)return INVALID_HANDLE;
++    struct wine_aros_event *event=wine_aros_handle_get(events->handles,handle,WINE_AROS_EVENT);
++    if(!event)return INVALID_HANDLE;
++    if(!(event->access&EVENT_MODIFY_STATE))return ACCESS_DENIED;
++    if(previous)*previous=event->signaled;
++    event->signaled=value;return 0;
++}
++uint32_t wine_aros_event_set(struct wine_aros_events *events,uint64_t handle,unsigned *previous)
++{return change(events,handle,1,previous);}
++uint32_t wine_aros_event_reset(struct wine_aros_events *events,uint64_t handle,unsigned *previous)
++{return change(events,handle,0,previous);}
++uint32_t wine_aros_event_acquire(struct wine_aros_events *events,uint64_t handle,struct wine_aros_event **out)
++{
++    if(!out)return INVALID_PARAMETER;
++    if(!events || !events->handles)return INVALID_HANDLE;
++    struct wine_aros_event *event=wine_aros_handle_get(events->handles,handle,WINE_AROS_EVENT);
++    if(!event)return INVALID_HANDLE;
++    if(!(event->access&SYNCHRONIZE))return ACCESS_DENIED;
++    if(event->references==UINT32_MAX)return NO_MEMORY;
++    ++event->references;*out=event;return 0;
++}
++int wine_aros_event_ready(const struct wine_aros_event *event) {return event && event->signaled;}
++int wine_aros_event_consume(struct wine_aros_event *event)
++{
++    if(!wine_aros_event_ready(event))return 0;
++    if(event->automatic)event->signaled=0;
++    return 1;
++}
+diff --git a/dlls/ntdll/aros/event.h b/dlls/ntdll/aros/event.h
+new file mode 100644
+index 0000000..66704d8
+--- /dev/null
++++ b/dlls/ntdll/aros/event.h
+@@ -0,0 +1,25 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_EVENT_H
++#define WINE_AROS_EVENT_H
++#include "object.h"
++struct wine_aros_events {struct wine_aros_handles *handles;};
++struct wine_aros_event;
++/* Controller-serialized, unnamed process-local events. Event type0 is manual
++ * reset, type1 auto reset. No wait, timeout, APC or native wake is implemented
++ * by this object layer; the wait coordinator must own those operations. */
++int wine_aros_events_init(struct wine_aros_events *,struct wine_aros_handles *);
++void wine_aros_events_destroy(struct wine_aros_events *);
++uint32_t wine_aros_event_create(struct wine_aros_events *,uint32_t access,unsigned type,unsigned initial,uint64_t *handle);
++uint32_t wine_aros_event_set(struct wine_aros_events *,uint64_t handle,unsigned *previous);
++uint32_t wine_aros_event_reset(struct wine_aros_events *,uint64_t handle,unsigned *previous);
++/* Acquiring a wait reference requires SYNCHRONIZE. It survives public handle
++ * close and table teardown; the last reference frees the object. */
++uint32_t wine_aros_event_acquire(struct wine_aros_events *,uint64_t handle,struct wine_aros_event **);
++void wine_aros_event_release(struct wine_aros_event *);
++int wine_aros_event_ready(const struct wine_aros_event *);
++/* Called only when completing a satisfied wait. WaitAll must test all retained
++ * objects first, then consume them without leaving controller serialization.
++ * Manual events remain signaled; auto-reset events satisfy one consumption. */
++int wine_aros_event_consume(struct wine_aros_event *);
++#endif
+diff --git a/dlls/ntdll/aros/object.h b/dlls/ntdll/aros/object.h
+index a846efa..ed1204f 100644
+--- a/dlls/ntdll/aros/object.h
++++ b/dlls/ntdll/aros/object.h
+@@ -8,6 +8,7 @@
+ #define WINE_AROS_OBJECT_DIRECTORY 3
+ #define WINE_AROS_FILE 4
+ #define WINE_AROS_SECTION 5
++#define WINE_AROS_EVENT 6
+ struct wine_aros_object;
+ struct wine_aros_handles { struct wine_aros_object *objects; uint64_t next; };
+ /* Zero-initialized, process-owned table; controller serializes access. Insert
+diff --git a/dlls/ntdll/aros/tests/event-layout.c b/dlls/ntdll/aros/tests/event-layout.c
+new file mode 100644
+index 0000000..8dab53a
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/event-layout.c
+@@ -0,0 +1,9 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include <stdarg.h>
++#include "windef.h"
++#include "winternl.h"
++_Static_assert(NotificationEvent==0 && SynchronizationEvent==1,"event types");
++_Static_assert(EVENT_ALL_ACCESS==0x1f0003,"event access mask");
++_Static_assert(EVENT_MODIFY_STATE==2 && EVENT_QUERY_STATE==1,"event state rights");
++_Static_assert(SYNCHRONIZE==0x100000,"wait access");
+diff --git a/dlls/ntdll/aros/tests/event.c b/dlls/ntdll/aros/tests/event.c
+new file mode 100644
+index 0000000..ac27322
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/event.c
+@@ -0,0 +1,47 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../event.h"
++#include <assert.h>
++#include <stdio.h>
++int main(void)
++{
++ struct wine_aros_handles handles={0},other_handles={0};struct wine_aros_events events={0},other={0};
++ assert(wine_aros_events_init(&events,&handles) && wine_aros_events_init(&other,&other_handles));assert(!wine_aros_events_init(&events,&handles));
++ uint64_t manual=0,automatic=0;unsigned previous=99;
++ assert(!wine_aros_event_create(&events,0x1f0003,0,0,&manual));
++ assert(!wine_aros_event_create(&events,0x1f0003,1,1,&automatic) && automatic!=manual);
++ struct wine_aros_event *a=NULL,*b=NULL,*second=NULL;
++ assert(!wine_aros_event_acquire(&events,manual,&a) && !wine_aros_event_acquire(&events,manual,&second) && a==second);
++ assert(!wine_aros_event_ready(a) && !wine_aros_event_consume(a));
++ assert(!wine_aros_event_set(&events,manual,&previous) && !previous);
++ assert(wine_aros_event_consume(a) && wine_aros_event_consume(second) && wine_aros_event_ready(a));
++ assert(!wine_aros_event_set(&events,manual,&previous) && previous==1);
++ assert(!wine_aros_event_reset(&events,manual,&previous) && previous==1 && !wine_aros_event_ready(a));
++ assert(!wine_aros_event_acquire(&events,automatic,&b) && wine_aros_event_ready(b));
++ assert(wine_aros_event_consume(b) && !wine_aros_event_consume(b));
++ assert(!wine_aros_event_set(&events,automatic,NULL));
++ /* A partial WaitAll readiness check must not consume a ready auto event. */
++ assert(!(wine_aros_event_ready(a) && wine_aros_event_ready(b)) && wine_aros_event_ready(b));
++ assert(!wine_aros_event_set(&events,manual,NULL));
++ assert(wine_aros_event_ready(a) && wine_aros_event_ready(b));
++ assert(wine_aros_event_consume(a) && wine_aros_event_consume(b));
++ assert(wine_aros_event_ready(a) && !wine_aros_event_ready(b));
++ puts("PASS event objects: manual state survives two consumptions, auto reset consumes once, previous states and non-consuming predicate checks");
++ assert(wine_aros_event_set(&other,manual,NULL)==0xc0000008u);
++ uint64_t denied=0;assert(!wine_aros_event_create(&events,1,0,1,&denied));
++ previous=99;assert(wine_aros_event_reset(&events,denied,&previous)==0xc0000022u && previous==99);
++ struct wine_aros_event *sentinel=a;assert(wine_aros_event_acquire(&events,denied,&sentinel)==0xc0000022u && sentinel==a);
++ uint64_t out=99;assert(wine_aros_event_create(&events,0xffffffff,0,0,&out)==0xc0000022u && out==99);
++ assert(wine_aros_event_create(&events,0,2,0,&out)==0xc000000du && out==99);
++ assert(wine_aros_event_create(&events,0,0,2,&out)==0xc000000du && out==99);
++ uint64_t next=handles.next;handles.next=UINT64_MAX;assert(wine_aros_event_create(&events,0,0,0,&out)==0xc0000017u && out==99);handles.next=next;
++ assert(!wine_aros_handle_close(&handles,manual));assert(wine_aros_event_set(&events,manual,NULL)==0xc0000008u);
++ assert(wine_aros_event_acquire(&events,manual,&sentinel)==0xc0000008u && sentinel==a);
++ assert(wine_aros_event_ready(a) && wine_aros_event_consume(second));
++ wine_aros_events_destroy(&events);assert(!handles.objects);
++ assert(wine_aros_event_ready(a) && !wine_aros_event_ready(b));
++ wine_aros_event_release(a);wine_aros_event_release(second);wine_aros_event_release(b);
++ uint64_t fresh=0;assert(!wine_aros_event_create(&events,0,0,0,&fresh) && fresh!=manual && fresh!=automatic && fresh!=denied);
++ wine_aros_events_destroy(&events);assert(!handles.objects);
++ puts("PASS event lifetime: rights, unallocated-table IDs, invalid parameters, handle exhaustion, retained state after close/teardown and monotonic IDs");
++}
+-- 
+2.50.1 (Apple Git-155)
+

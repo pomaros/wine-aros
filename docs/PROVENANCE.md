@@ -233,3 +233,13 @@ ec232976c273405443515361100fa2c8143c97db and tree
 6c07bbccfb112709fabc2bb7ca310178cb59cb80. Six HOST suites and AROS backend/ARM64 transport compilation pass.
 Native creation and full roundtrip qualification are pending the coherent SDK.
 [Contract](AROS-FILES.md#synchronous-file-data-and-position).
+
+## Retained event objects
+
+Patch0021 is original LGPL-2.1-or-later object/state/test work by John Knipper.
+Event types and access constants are checked against pinned Wine headers.
+No Wine implementation is copied into MIT/APL code. Twenty-one-patch replay
+matches source c04938a621504894225c89864f6c180a9a09ba71 and tree
+6c37cee53f788f79a285fdfe39bb3b89913126be. Sanitized HOST object tests and AROS compilation pass; no event
+syscall transport or scheduler/wait behavior is claimed.
+[Contract](AROS-EVENTS.md).

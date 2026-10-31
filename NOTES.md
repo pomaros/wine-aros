@@ -3,6 +3,13 @@
 
 # Journal
 
+## 2026-10-31 — Retained event object foundation
+
+Patch0021 adds controller-serialized unnamed event state, rights and references
+for the future wait coordinator. HOST sanitizer/layout and AROS object checks
+pass;21-patch replay matches. It is not linked into the native controller and
+does not dispatch event syscalls or perform Windows waits.
+
 ## 2026-10-31 — Synchronous file data candidate
 
 Patch0020 adds bounded NtReadFile/NtWriteFile and FilePositionInformation.
