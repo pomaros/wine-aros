@@ -1,0 +1,486 @@
+From ca4f4da76f72138de69bb8b58abf291d1a513042 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 22:41:09 +0100
+Subject: [PATCH] ntdll: own thread queues and input state with native waitable
+ handles
+
+---
+ dlls/ntdll/aros/event.c                     |  10 ++
+ dlls/ntdll/aros/event.h                     |   5 +
+ dlls/ntdll/aros/object.h                    |   1 +
+ dlls/ntdll/aros/server_desktop.c            |  17 +-
+ dlls/ntdll/aros/server_desktop.h            |   6 +
+ dlls/ntdll/aros/server_queue.c              | 186 ++++++++++++++++++++
+ dlls/ntdll/aros/server_queue.h              |  25 +++
+ dlls/ntdll/aros/tests/server-queue-layout.c |  14 ++
+ dlls/ntdll/aros/tests/server_desktop.c      |   1 +
+ dlls/ntdll/aros/tests/server_queue.c        |  63 +++++++
+ dlls/ntdll/aros/wait.c                      |   2 +
+ dlls/ntdll/aros/wait.h                      |   4 +
+ 12 files changed, 333 insertions(+), 1 deletion(-)
+ create mode 100644 dlls/ntdll/aros/server_queue.c
+ create mode 100644 dlls/ntdll/aros/server_queue.h
+ create mode 100644 dlls/ntdll/aros/tests/server-queue-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/server_queue.c
+
+diff --git a/dlls/ntdll/aros/event.c b/dlls/ntdll/aros/event.c
+index 92d9b49..747801f 100644
+--- a/dlls/ntdll/aros/event.c
++++ b/dlls/ntdll/aros/event.c
+@@ -11,6 +11,16 @@
+ #define EVENT_MODIFY_STATE 2u
+ #define SYNCHRONIZE 0x100000u
+ struct wine_aros_event {uint32_t access;unsigned references,automatic,signaled;};
++struct wine_aros_event *wine_aros_event_internal(unsigned initial)
++{
++    if(initial>1)return NULL;
++    struct wine_aros_event *e=calloc(1,sizeof(*e));
++    if(e){e->references=1;e->signaled=initial;}return e;
++}
++int wine_aros_event_retain(struct wine_aros_event *e)
++{if(!e || e->references==UINT32_MAX)return 0;++e->references;return 1;}
++void wine_aros_event_signal(struct wine_aros_event *e,unsigned signaled)
++{if(e)e->signaled=!!signaled;}
+ int wine_aros_events_init(struct wine_aros_events *events,struct wine_aros_handles *handles)
+ {
+     if(!events || events->handles || !handles)return 0;
+diff --git a/dlls/ntdll/aros/event.h b/dlls/ntdll/aros/event.h
+index d5c58ea..45b7997 100644
+--- a/dlls/ntdll/aros/event.h
++++ b/dlls/ntdll/aros/event.h
+@@ -5,6 +5,11 @@
+ #include "object.h"
+ struct wine_aros_events {struct wine_aros_handles *handles;};
+ struct wine_aros_event;
++/* Private native synchronization objects. These functions never allocate a
++ * guest handle; owning services control signalling and public access rights. */
++struct wine_aros_event *wine_aros_event_internal(unsigned initial);
++int wine_aros_event_retain(struct wine_aros_event *);
++void wine_aros_event_signal(struct wine_aros_event *,unsigned signaled);
+ /* Controller-serialized, unnamed process-local events. Event type0 is manual
+  * reset, type1 auto reset. No wait, timeout, APC or native wake is implemented
+  * by this object layer; the wait coordinator must own those operations. */
+diff --git a/dlls/ntdll/aros/object.h b/dlls/ntdll/aros/object.h
+index 4b9c72b..afb7f1c 100644
+--- a/dlls/ntdll/aros/object.h
++++ b/dlls/ntdll/aros/object.h
+@@ -13,6 +13,7 @@
+ #define WINE_AROS_OUTPUT 8
+ #define WINE_AROS_WINDOW_STATION 9
+ #define WINE_AROS_DESKTOP 10
++#define WINE_AROS_MESSAGE_QUEUE 11
+ struct wine_aros_object;
+ struct wine_aros_handles { struct wine_aros_object *objects; uint64_t next; };
+ /* Zero-initialized, process-owned table; controller serializes access. Insert
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index 5d1552a..ed4f4ed 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -141,6 +141,19 @@ static uint32_t binding(struct wine_aros_desktops *s,uint64_t tid,struct wine_ar
+     if(s->default_handle && !wine_aros_handle_pin(table(s),s->default_handle,1)){free(b);return BAD_HANDLE;}
+     b->tid=tid;b->channel=info.channel;b->handle=s->default_handle;b->next=s->bindings;s->bindings=b;++s->binding_count;*out=b;return 0;
+ }
++int wine_aros_desktop_retain(struct wine_aros_desktop *d)
++{if(!d || d->refs==UINT32_MAX)return 0;++d->refs;return 1;}
++void wine_aros_desktop_release(struct wine_aros_desktop *d){if(d)drop(d);}
++uint32_t wine_aros_desktop_current(struct wine_aros_desktops *s,uint64_t channel,struct wine_aros_desktop **out)
++{
++    if(!s || !s->stations || !out || s->failed || s->shared->poisoned)return INVALID;
++    struct wine_aros_thread *t=wine_aros_thread_by_channel(s->threads,channel);
++    if(!t)return 0xc000000bu;
++    struct wine_aros_desktop_binding *b=NULL;uint32_t status=binding(s,wine_aros_thread_id(t),&b);
++    if(status)return status;struct desktop_handle *h=handle(s,b->handle);
++    if(!h)return BAD_HANDLE;if(!wine_aros_desktop_retain(h->desktop))return NO_MEMORY;
++    *out=h->desktop;return 0;
++}
+ int wine_aros_desktops_init(struct wine_aros_desktops *s,struct wine_aros_winstations *stations,
+                            struct wine_aros_shared_objects *shared,struct wine_aros_threads *threads)
+ {
+@@ -308,7 +321,9 @@ uint32_t wine_aros_desktops_execute(void *opaque,uint64_t channel,const unsigned
+                         else {s->default_handle=id;for(struct wine_aros_desktop_binding *b=s->bindings;b;b=b->next)if(!b->handle)b->handle=id;locator(reply,h->desktop);}
+                     } else if(caller->handle==id)locator(reply,h->desktop);
+                     else if(!wine_aros_handle_pin(table(s),id,1))status=NO_MEMORY;
+-                    else if(caller->handle && !wine_aros_handle_pin(table(s),caller->handle,0)){wine_aros_handle_pin(table(s),id,0);status=BAD_HANDLE;}
++                    else if(s->switch_input && old && old->desktop!=h->desktop &&
++                            (status=s->switch_input(s->switch_opaque,channel,h->desktop))) {wine_aros_handle_pin(table(s),id,0);}
++                    else if(caller->handle && !wine_aros_handle_pin(table(s),caller->handle,0)){wine_aros_handle_pin(table(s),id,0);s->failed=1;status=BAD_HANDLE;}
+                     else {caller->handle=id;locator(reply,h->desktop);}
+                 }
+             }
+diff --git a/dlls/ntdll/aros/server_desktop.h b/dlls/ntdll/aros/server_desktop.h
+index 602bc56..dc004bb 100644
+--- a/dlls/ntdll/aros/server_desktop.h
++++ b/dlls/ntdll/aros/server_desktop.h
+@@ -22,6 +22,8 @@ struct wine_aros_desktops {
+     struct wine_aros_desktop *head;
+     struct wine_aros_desktop_binding *bindings;
+     struct wine_aros_users *users;struct wine_aros_classes *classes;unsigned root_count;
++    void *switch_opaque;
++    uint32_t (*switch_input)(void *,uint64_t,struct wine_aros_desktop *);
+     uint32_t default_handle;unsigned live,binding_count,failed;
+ };
+ int wine_aros_desktops_init(struct wine_aros_desktops *,struct wine_aros_winstations *,struct wine_aros_shared_objects *,struct wine_aros_threads *);
+@@ -29,6 +31,10 @@ int wine_aros_desktops_init(struct wine_aros_desktops *,struct wine_aros_winstat
+  * clients run; destroy desktops before USER/class/shared managers. */
+ int wine_aros_desktops_roots(struct wine_aros_desktops *,struct wine_aros_users *,struct wine_aros_classes *);
+ int wine_aros_desktop_root_info(struct wine_aros_desktops *,uint32_t handle,struct wine_aros_root_info *);
++/* Retained native desktop identity for input owners, independent of handles. */
++uint32_t wine_aros_desktop_current(struct wine_aros_desktops *,uint64_t channel,struct wine_aros_desktop **);
++int wine_aros_desktop_retain(struct wine_aros_desktop *);
++void wine_aros_desktop_release(struct wine_aros_desktop *);
+ /* Call before registry retirement. False is a native invariant/publication failure. */
+ int wine_aros_desktops_forget(struct wine_aros_desktops *,uint64_t channel);
+ /* Window owners retain a real desktop user until their final window is removed. */
+diff --git a/dlls/ntdll/aros/server_queue.c b/dlls/ntdll/aros/server_queue.c
+new file mode 100644
+index 0000000..b0763e7
+--- /dev/null
++++ b/dlls/ntdll/aros/server_queue.c
+@@ -0,0 +1,186 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "server_queue.h"
++#include <stdlib.h>
++#include <string.h>
++#define INVALID 0xc000000du
++#define BAD_HANDLE 0xc0000008u
++#define NO_MEMORY 0xc0000017u
++#define UNSUPPORTED 0xc00000bbu
++#define QUEUE_BYTES 96u
++#define INPUT_BYTES 320u
++struct wine_aros_queue {
++    struct wine_aros_queue *next;
++    struct wine_aros_queues *owner;
++    struct wine_aros_desktop *desktop;
++    struct wine_aros_shared_slot *queue,*input;
++    struct wine_aros_event *event;
++    uint64_t channel,tid;
++    unsigned refs,active;
++    unsigned char payload[QUEUE_BYTES];
++};
++static uint32_t get(const unsigned char *p)
++{uint32_t n=0;for(unsigned i=0;i<4;++i)n|=(uint32_t)p[i]<<(8*i);return n;}
++static void put(unsigned char *p,uint32_t n)
++{for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(n>>(8*i));}
++static void put64(unsigned char *p,uint64_t n)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(8*i));}
++static struct wine_aros_shared_objects *store(struct wine_aros_queues *s){return s->desktops->shared;}
++static struct wine_aros_handles *handles(struct wine_aros_queues *s){return s->desktops->threads->handles;}
++static struct wine_aros_queue *find(struct wine_aros_queues *s,uint64_t channel)
++{for(struct wine_aros_queue *q=s->head;q;q=q->next)if(q->active && q->channel==channel)return q;return NULL;}
++static void release(void *opaque)
++{
++    struct wine_aros_queue *q=opaque;if(--q->refs)return;
++    struct wine_aros_queues *s=q->owner;struct wine_aros_queue **p=&s->head;
++    while(*p!=q)p=&(*p)->next;*p=q->next;--s->live;
++    wine_aros_event_release(q->event);free(q);
++}
++static int retire_slot(struct wine_aros_queues *s,struct wine_aros_shared_slot **p)
++{
++    if(!*p)return 1;
++    int ok=wine_aros_shared_release(store(s),*p);*p=NULL;
++    if(!ok){s->failed=1;store(s)->poisoned=1;}return ok;
++}
++static uint32_t timestamp(struct wine_aros_queues *s,uint64_t *out)
++{
++    uint64_t now=s->clock_us(s->clock_opaque);
++    if(now==UINT64_MAX || now>INT64_MAX/10)return UNSUPPORTED;
++    *out=now*10;return 0;
++}
++static uint32_t create(struct wine_aros_queues *s,uint64_t channel,struct wine_aros_queue **out)
++{
++    struct wine_aros_thread *t=wine_aros_thread_by_channel(s->desktops->threads,channel);
++    if(!t)return 0xc000000bu;
++    struct wine_aros_queue *q=find(s,channel);if(q){*out=q;return 0;}
++    if(s->live>=64)return NO_MEMORY;
++    uint64_t now;uint32_t status=timestamp(s,&now);if(status)return status;
++    q=calloc(1,sizeof(*q));if(!q)return NO_MEMORY;
++    q->owner=s;q->refs=1;q->channel=channel;q->tid=wine_aros_thread_id(t);
++    status=wine_aros_desktop_current(s->desktops,channel,&q->desktop);
++    if(!status && !(q->event=wine_aros_event_internal(0)))status=NO_MEMORY;
++    unsigned char input[INPUT_BYTES]={0};put64(input+312,1);
++    if(!status)status=wine_aros_shared_alloc(store(s),input,sizeof(input),&q->input);
++    put64(q->payload,now);
++    if(!status)status=wine_aros_shared_alloc(store(s),q->payload,sizeof(q->payload),&q->queue);
++    if(status) {
++        retire_slot(s,&q->input);wine_aros_desktop_release(q->desktop);
++        wine_aros_event_release(q->event);free(q);return status;
++    }
++    q->active=1;q->next=s->head;s->head=q;++s->live;++s->active;*out=q;return 0;
++}
++static uint32_t switch_input(void *opaque,uint64_t channel,struct wine_aros_desktop *desktop)
++{
++    struct wine_aros_queues *s=opaque;struct wine_aros_queue *q=find(s,channel);
++    if(!q || q->desktop==desktop)return 0;
++    if(!wine_aros_desktop_retain(desktop))return NO_MEMORY;
++    unsigned char input[INPUT_BYTES]={0};put64(input+312,1);
++    struct wine_aros_shared_slot *slot=NULL;
++    uint32_t status=wine_aros_shared_alloc(store(s),input,sizeof(input),&slot);
++    if(status){wine_aros_desktop_release(desktop);return status;}
++    struct wine_aros_desktop *old=q->desktop;
++    if(!retire_slot(s,&q->input)) {
++        retire_slot(s,&slot);wine_aros_desktop_release(desktop);return 0xc0000001u;
++    }
++    q->input=slot;q->desktop=desktop;wine_aros_desktop_release(old);return 0;
++}
++int wine_aros_queues_init(struct wine_aros_queues *s,struct wine_aros_desktops *desktops,void *opaque,uint64_t (*clock_us)(void *))
++{
++    if(!s || s->desktops || s->head || !desktops || !desktops->shared || desktops->switch_input || desktops->failed || desktops->shared->poisoned || !clock_us)return 0;
++    s->desktops=desktops;s->clock_opaque=opaque;s->clock_us=clock_us;
++    desktops->switch_opaque=s;desktops->switch_input=switch_input;return 1;
++}
++int wine_aros_queues_forget(struct wine_aros_queues *s,uint64_t channel)
++{
++    if(!s || !s->desktops)return 0;
++    struct wine_aros_queue *q=find(s,channel);if(!q)return !s->failed && !store(s)->poisoned;
++    /* Revoke both published objects before releasing desktop ownership. A
++     * failed compound retirement is irreversible and must stop all clients. */
++    retire_slot(s,&q->queue);retire_slot(s,&q->input);
++    wine_aros_desktop_release(q->desktop);q->desktop=NULL;q->active=0;--s->active;
++    release(q);
++    return !s->failed && !store(s)->poisoned;
++}
++int wine_aros_queues_destroy(struct wine_aros_queues *s)
++{
++    if(!s || !s->desktops)return 0;
++    wine_aros_handles_close_type(handles(s),WINE_AROS_MESSAGE_QUEUE);
++    while(s->head) {
++        struct wine_aros_queue *q=s->head;
++        if(!q->active){s->failed=1;break;}
++        wine_aros_queues_forget(s,q->channel);
++    }
++    int ok=!s->failed && !store(s)->poisoned && !s->head && !s->live && !s->active;
++    s->desktops->switch_opaque=NULL;s->desktops->switch_input=NULL;
++    memset(s,0,sizeof(*s));return ok;
++}
++uint32_t wine_aros_queue_wait(void *opaque,uint64_t handle,struct wine_aros_event **out)
++{
++    struct wine_aros_queues *s=opaque;
++    if(!s || !s->desktops || !out || s->failed || store(s)->poisoned)return BAD_HANDLE;
++    struct wine_aros_queue *q=wine_aros_handle_get(handles(s),handle,WINE_AROS_MESSAGE_QUEUE);
++    if(!q || q->owner!=s)return BAD_HANDLE;
++    if(!wine_aros_event_retain(q->event))return NO_MEMORY;
++    *out=q->event;return 0;
++}
++uint32_t wine_aros_queue_bits(struct wine_aros_queues *s,uint64_t channel,uint32_t set,uint32_t clear)
++{
++    if(!s || !s->desktops || s->failed || store(s)->poisoned)return INVALID;
++    struct wine_aros_queue *q=find(s,channel);if(!q)return BAD_HANDLE;
++    unsigned char data[QUEUE_BYTES];memcpy(data,q->payload,sizeof(data));
++    put(data+12,(get(data+12)|set)&~clear);put(data+20,(get(data+20)|set)&~clear);
++    if(!wine_aros_shared_update(store(s),q->queue,data,sizeof(data)))return 0xc0000001u;
++    memcpy(q->payload,data,sizeof(data));
++    wine_aros_event_signal(q->event,!!((get(data+12)&get(data+8))|(get(data+20)&get(data+16))));return 0;
++}
++static void locator(unsigned char *reply,const struct wine_aros_shared_slot *slot)
++{put64(reply+8,slot->id);put64(reply+16,slot->offset);}
++uint32_t wine_aros_queues_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,unsigned char *reply,size_t capacity,size_t *written)
++{
++    struct wine_aros_queues *s=opaque;
++    if(!s || !s->desktops || s->failed || store(s)->poisoned || !channel || !req || !reply || !written ||
++       size!=64 || capacity<64 || get(req+4) || get(req+8)!=capacity-64)return INVALID;
++    uint32_t op=get(req),status=0;
++    if(op!=113 && op!=114 && op!=116 && op!=117 && op!=188)return UNSUPPORTED;
++    memset(reply,0,64);
++    if(!wine_aros_thread_by_channel(s->desktops->threads,channel)){status=0xc000000bu;goto done;}
++    struct wine_aros_queue *q=NULL;
++    if(op==188) {
++        uint32_t tid=get(req+12);
++        /* No foreground input exists before a real foreground window. Foreign
++         * thread queries do not create another thread's queue. */
++        if(!tid) {
++            struct wine_aros_desktop *d=NULL;status=wine_aros_desktop_current(s->desktops,channel,&d);
++            wine_aros_desktop_release(d);goto done;
++        }
++        struct wine_aros_thread *t=wine_aros_thread_by_id(s->desktops->threads,tid);
++        struct wine_aros_thread_info info;
++        if(!t || !wine_aros_thread_snapshot(t,&info) || info.exited){status=0xc000000bu;goto done;}
++        q=find(s,info.channel);if(q)locator(reply,q->input);goto done;
++    }
++    if(op==117){q=find(s,channel);if(!q)goto done;}
++    else {status=create(s,channel,&q);if(status)goto done;}
++    if(op==114)locator(reply,q->queue);
++    else if(op==113) {
++        if(q->refs==UINT32_MAX || handles(s)->next>UINT32_MAX-4)status=NO_MEMORY;
++        else {
++            ++q->refs;uint64_t id=wine_aros_handle_add(handles(s),WINE_AROS_MESSAGE_QUEUE,q,release);
++            if(!id){--q->refs;status=NO_MEMORY;}else put(reply+8,(uint32_t)id);
++        }
++    } else {
++        unsigned char data[QUEUE_BYTES];memcpy(data,q->payload,sizeof(data));
++        if(op==116 && get(req+20))goto done; /* no queue FD registered */
++        put(reply+8,get(data+12));put(reply+12,get(data+20));
++        if(op==116) {
++            uint64_t now;status=timestamp(s,&now);if(status)goto done;put64(data,now);
++            put(data+8,get(req+12));put(data+16,get(req+16));
++        }
++        else put(data+20,get(data+20)&~get(req+12));
++        if(!wine_aros_shared_update(store(s),q->queue,data,sizeof(data)))status=0xc0000001u;
++        else {
++            memcpy(q->payload,data,sizeof(data));
++            wine_aros_event_signal(q->event,!!((get(data+12)&get(data+8))|(get(data+20)&get(data+16))));
++        }
++    }
++done:put(reply,status);*written=64;return 0;
++}
+diff --git a/dlls/ntdll/aros/server_queue.h b/dlls/ntdll/aros/server_queue.h
+new file mode 100644
+index 0000000..e8a05b6
+--- /dev/null
++++ b/dlls/ntdll/aros/server_queue.h
+@@ -0,0 +1,25 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SERVER_QUEUE_H
++#define WINE_AROS_SERVER_QUEUE_H
++#include "server_desktop.h"
++#include "event.h"
++struct wine_aros_queue;
++struct wine_aros_queues {
++    struct wine_aros_desktops *desktops;
++    struct wine_aros_queue *head;
++    void *clock_opaque;
++    uint64_t (*clock_us)(void *);
++    unsigned live,active,failed;
++};
++int wine_aros_queues_init(struct wine_aros_queues *,struct wine_aros_desktops *,void *,uint64_t (*)(void *));
++/* Thread is stopped, before desktop bindings and thread registry retire. */
++int wine_aros_queues_forget(struct wine_aros_queues *,uint64_t channel);
++int wine_aros_queues_destroy(struct wine_aros_queues *);
++/* Additional typed native waitable handle for the existing real wait coordinator. */
++uint32_t wine_aros_queue_wait(void *,uint64_t,struct wine_aros_event **);
++/* Serialized native producer bookkeeping; callers must own the actual source
++ * of these bits. This does not enqueue or manufacture a Windows message. */
++uint32_t wine_aros_queue_bits(struct wine_aros_queues *,uint64_t channel,uint32_t set,uint32_t clear);
++uint32_t wine_aros_queues_execute(void *,uint64_t,const unsigned char *,size_t,unsigned char *,size_t,size_t *);
++#endif
+diff --git a/dlls/ntdll/aros/tests/server-queue-layout.c b/dlls/ntdll/aros/tests/server-queue-layout.c
+new file mode 100644
+index 0000000..418af16
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server-queue-layout.c
+@@ -0,0 +1,14 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#include <stddef.h>
++#include <wine/server.h>
++_Static_assert(REQ_get_msg_queue_handle==113 && REQ_get_msg_queue==114,"queue requests");
++_Static_assert(REQ_set_queue_mask==116 && REQ_get_queue_status==117 && REQ_get_thread_input==188,"queue state requests");
++_Static_assert(sizeof(queue_shm_t)==96 && offsetof(queue_shm_t,access_time)==0,"queue extent");
++_Static_assert(offsetof(queue_shm_t,wake_mask)==8 && offsetof(queue_shm_t,wake_bits)==12 && offsetof(queue_shm_t,changed_mask)==16 && offsetof(queue_shm_t,changed_bits)==20,"queue masks");
++_Static_assert(offsetof(queue_shm_t,internal_bits)==24 && offsetof(queue_shm_t,hooks_count)==28,"queue internal state");
++_Static_assert(sizeof(input_shm_t)==320 && offsetof(input_shm_t,keystate)==52 && offsetof(input_shm_t,keystate_serial)==312,"input extent");
++_Static_assert(offsetof(struct get_msg_queue_reply,locator)==8 && offsetof(struct get_thread_input_reply,locator)==8,"locators");
++_Static_assert(offsetof(struct get_msg_queue_handle_reply,handle)==8 && offsetof(struct get_msg_queue_handle_reply,idle_event)==12,"handles");
++_Static_assert(offsetof(struct set_queue_mask_request,wake_mask)==12 && offsetof(struct set_queue_mask_request,changed_mask)==16 && offsetof(struct set_queue_mask_request,poll_events)==20,"set masks");
+diff --git a/dlls/ntdll/aros/tests/server_desktop.c b/dlls/ntdll/aros/tests/server_desktop.c
+index dd75ced..fdb73d7 100644
+--- a/dlls/ntdll/aros/tests/server_desktop.c
++++ b/dlls/ntdll/aros/tests/server_desktop.c
+@@ -165,4 +165,5 @@ int main(int argc,char **argv)
+     assert(wine_aros_handle_close(&f.handles,c)==0xc0000001u && f.shared.poisoned && wine_aros_handle_get(&f.handles,c,WINE_AROS_DESKTOP));
+     fail_at=0;finish(&f,0);
+     puts("PASS guarded close: initial refusal preserves handle, partial publication poisons before success, stopped-client teardown drains all owners");
++    return 0;
+ }
+diff --git a/dlls/ntdll/aros/tests/server_queue.c b/dlls/ntdll/aros/tests/server_queue.c
+new file mode 100644
+index 0000000..0d3945d
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server_queue.c
+@@ -0,0 +1,63 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define main desktop_test_main
++#include "server_desktop.c"
++#undef main
++#include "../server_queue.h"
++#include "../wait.h"
++static uint64_t now_us=100;static unsigned wakes;
++static uint64_t clock_us(void *p){(void)p;return now_us;}
++static int wake(void *p,uint64_t channel){(void)p;assert(channel==11);++wakes;return 1;}
++static uint32_t qr(struct wine_aros_queues *q,uint64_t channel,unsigned op,unsigned a,unsigned b,unsigned c,unsigned char reply[64])
++{
++    unsigned char req[64]={0};put(req,op);put(req+12,a);put(req+16,b);put(req+20,c);size_t written;
++    assert(!wine_aros_queues_execute(q,channel,req,64,reply,64,&written) && written==64);return get(reply);
++}
++int main(int argc,char **argv)
++{
++    assert(argc==2);nls_path=argv[1];struct fixture f;init(&f);
++    unsigned char out[640];uint32_t a=create(&f,"Default",out);assert(!rpc(&f,0,11,183,a,0,0,0,NULL,out));
++    struct wine_aros_queues q={0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
++    assert(!qr(&q,11,117,0,0,0,out) && !q.live);
++    assert(!qr(&q,11,114,0,0,0,out) && q.live==1 && q.active==1);
++    uint64_t id=get64(out+8),offset=get64(out+16);assert(id && offset);
++    assert(get64(memory+offset+8)==id && get64(memory+offset+16)==1000);
++    for(unsigned i=8;i<96;++i)assert(!memory[offset+16+i]);
++    unsigned before=writes;assert(!qr(&q,11,114,0,0,0,out) && get64(out+8)==id && get64(out+16)==offset && before==writes);
++    assert(!qr(&q,11,188,1,0,0,out));uint64_t input_id=get64(out+8),input_offset=get64(out+16);
++    assert(input_id && input_offset!=offset && get64(memory+input_offset+16+312)==1);
++    for(unsigned i=0;i<312;++i)assert(!memory[input_offset+16+i]);
++    assert(!qr(&q,22,188,0,0,0,out) && !get64(out+8));
++    assert(!qr(&q,11,113,0,0,0,out));uint64_t handle=get(out+8);assert(handle && !get(out+12));
++    assert(!qr(&q,11,113,0,0,0,out));uint64_t alias=get(out+8);assert(alias!=handle);
++    struct wine_aros_events events={0};assert(wine_aros_events_init(&events,&f.handles));
++    assert(wine_aros_event_set(&events,handle,NULL)==0xc0000008u);
++    struct wine_aros_waits waits={0};struct wine_aros_wait_ops ops={NULL,clock_us,wake};
++    assert(wine_aros_waits_init(&waits,&events,&f.threads,&ops));waits.extra_opaque=&q;waits.extra_acquire=wine_aros_queue_wait;
++    assert(!qr(&q,11,116,8,8,0,out));assert(get(memory+offset+16+8)==8 && get(memory+offset+16+16)==8);
++    uint64_t packet[32]={3,4,19,0,1,0,0,0,0,11,5};packet[16]=handle;
++    assert(wine_aros_waits_dispatch(&waits,11,(void *)packet) && packet[0]==0x103);uint64_t wait_id=packet[1];
++    assert(!wine_aros_handle_close(&f.handles,handle));
++    assert(!wine_aros_queue_bits(&q,11,8,0));assert(wine_aros_waits_poll(&waits) && wakes==1);
++    memset(packet,0,sizeof(packet));packet[0]=3;packet[1]=4;packet[2]=19;packet[3]=1;packet[9]=11;packet[11]=wait_id;
++    assert(wine_aros_waits_dispatch(&waits,11,(void *)packet) && !packet[0] && !waits.count);
++    assert(!qr(&q,11,117,8,0,0,out) && get(out+8)==8 && get(out+12)==8 && !get(memory+offset+16+20));
++    assert(!wine_aros_queue_bits(&q,11,0,8));struct wine_aros_event *ref=NULL;
++    assert(!wine_aros_queue_wait(&q,alias,&ref) && !wine_aros_event_ready(ref));wine_aros_event_release(ref);
++    uint32_t b=create(&f,"Second",out);assert(!rpc(&f,0,11,183,b,0,0,0,NULL,out));
++    assert(!qr(&q,11,188,1,0,0,out) && get64(out+8)!=input_id && !get64(memory+input_offset+8));
++    assert(!qr(&q,11,114,0,0,0,out) && get64(out+8)==id && get64(out+16)==offset);
++    assert(!qr(&q,22,114,0,0,0,out) && get64(out+8)!=id && q.active==2);
++    assert(wine_aros_queues_forget(&q,11) && !get64(memory+offset+8));
++    assert(!wine_aros_queue_wait(&q,alias,&ref) && !wine_aros_event_ready(ref));wine_aros_event_release(ref);
++    assert(!wine_aros_handle_close(&f.handles,alias));
++    wine_aros_waits_destroy(&waits);assert(wine_aros_queues_destroy(&q));finish(&f,1);
++    puts("PASS queues: pinned shared state, typed wait handles, real pending/wake/collection, retained wait after close and desktop migration");
++    for(unsigned fault=1;fault<=6;++fault) {
++        init(&f);a=create(&f,"Default",out);assert(!rpc(&f,0,11,183,a,0,0,0,NULL,out));q=(struct wine_aros_queues){0};
++        assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));assert(!qr(&q,11,114,0,0,0,out));
++        fail_at=writes+fault;assert(!wine_aros_queues_forget(&q,11) && f.shared.poisoned);fail_at=0;
++        assert(!wine_aros_queues_destroy(&q));finish(&f,0);
++    }
++    puts("PASS queues: compound retirement failures poison before resume and stopped-client cleanup drains ownership");
++}
+diff --git a/dlls/ntdll/aros/wait.c b/dlls/ntdll/aros/wait.c
+index d8d37ca..8034ede 100644
+--- a/dlls/ntdll/aros/wait.c
++++ b/dlls/ntdll/aros/wait.c
+@@ -114,6 +114,8 @@ int wine_aros_waits_dispatch(struct wine_aros_waits *waits,uint64_t channel,unsi
+     for(unsigned i=0;i<w->count;++i) {
+         for(unsigned j=0;j<i;++j)if(v[16+j]==v[16+i]) {status=INVALID_PARAMETER;goto failed;}
+         status=wine_aros_event_acquire(waits->events,v[16+i],&w->objects[i].event);
++        if(status==INVALID_HANDLE && waits->extra_acquire)
++            status=waits->extra_acquire(waits->extra_opaque,v[16+i],&w->objects[i].event);
+         if(status==INVALID_HANDLE)status=wine_aros_thread_acquire(waits->threads,v[16+i],0x100000,&w->objects[i].thread);
+         if(status)goto failed;
+     }
+diff --git a/dlls/ntdll/aros/wait.h b/dlls/ntdll/aros/wait.h
+index 976eae0..a236a07 100644
+--- a/dlls/ntdll/aros/wait.h
++++ b/dlls/ntdll/aros/wait.h
+@@ -16,6 +16,10 @@ struct wine_aros_waits {
+     struct wine_aros_events *events;
+     struct wine_aros_threads *threads;
+     struct wine_aros_wait_ops ops;
++    /* Optional additional typed waitable handles. Returns a retained real event
++     * or INVALID_HANDLE; no dependency on desktop services in the base waiter. */
++    void *extra_opaque;
++    uint32_t (*extra_acquire)(void *,uint64_t,struct wine_aros_event **);
+     struct wine_aros_wait *head;
+     uint64_t next;
+     size_t count;
+-- 
+2.54.0 (Apple Git-157)
+

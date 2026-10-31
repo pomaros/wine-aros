@@ -4,7 +4,7 @@
 # Retained object waits
 
 Protocol19 serves NtWaitForSingleObject(4) and NtWaitForMultipleObjects(0x5b)
-for up to16 distinct event/thread handles. The controller validates and retains
+for up to16 distinct event/thread or explicitly attached typed waitable handles. The controller validates and retains
 all objects with SYNCHRONIZE access before evaluating a predicate. WaitAny
 returns the first ready index. WaitAll checks every object before consuming any
 auto-reset event; manual events remain signaled. Public handle closure does not
@@ -45,3 +45,10 @@ retry and teardown. The native exploratory capture observes two created/resumed
 workers and one successful event-wait return followed by worker return0 and
 ThreadAmILastThread. It does not qualify both worker exits, native WaitAll,
 stdout or full process shutdown. Evidence lives in wincompat-aros.
+
+
+The optional extra_acquire callback admits another native handle type only by
+returning a retained real event. The base waiter has no desktop dependency.
+[Queue handles](AROS-QUEUES.md) use this hook with a private manual-reset event;
+wrong-type handles still fail. Their native timeout and HOST pending/wake/collect
+evidence is separate from Windows message delivery or MsgWait acceptance.

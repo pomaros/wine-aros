@@ -586,3 +586,15 @@ slots and USER handles; detachment releases temporary class references as in
 Wine. No external patch imported and no upstream submission. HOST, PE/layout,
 AROS compilation, patch replay and actual guest ownership evidence are reported
 separately from drawing, queues and input.
+
+
+## Thread queue, input and typed waits
+
+Patch0055 is John Knipper's LGPL-2.1-or-later native backend extension against
+the locked Wine base. Reference contracts: server/queue.c queue/input creation,
+get_msg_queue(_handle), get_thread_input, mask/status handlers; the pinned
+shared layouts and win32u/winstation.c readers. It uses real internal event
+objects and extends the existing waiter through a typed acquisition hook.
+No external patch imported; no upstream submission. HOST synchronization and
+fault tests, PE layouts, AROS compilation, full series replay and real Windows
+QEMU diagnostics have distinct evidence; no Windows message producer is claimed.

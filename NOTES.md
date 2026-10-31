@@ -3,6 +3,18 @@
 
 # Journal
 
+## Native thread queues advance the real GUI to window properties
+
+Patch0055 owns actual queue/input slots, typed synchronization handles and
+private manual-reset events, connected to the existing retained waiter. HOST
+sanitizers cover real pending/wake/collect, close retention, desktop migration
+and six retirement failures. PE/native compilation, base wait/event regressions
+and55-patch replay pass. Actual Windows main/workers read RO state, poll empty
+queue handles, verify mask publication and refuse NtSetEvent; coherent QEMU
+preserves all previous gates and drains every queue/domain owner. The genuine
+GUI consumes locator id7/offset1051168 and next asks Desktop0x10020 for property
+__wine_display_device_guid (server168). No message delivery/presentation claim.
+
 ## Desktop and Message roots in the native USER table
 
 Patch0054 adds real per-desktop root objects, shared window metadata and USER
