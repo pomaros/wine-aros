@@ -16,10 +16,11 @@ set/get_class_info require the window provider and are separate work.
 Shared storage contains the actual shared_object_t sequence/id wrapper and
 class_shm_t payload. The Windows layout gate asserts every encoded offset and
 request identifier. Native pointers and compiler struct padding never enter the
-backing. A native list tracks each slot's offset, capacity, active ownership and
-sequence. Free slots retain their sequence and may serve smaller payloads.
-Object IDs increase monotonically and never wrap. Exhausting the explicit
-session extent returns NO_MEMORY; growing the section is separate work.
+backing. The [session-wide store](AROS-SHARED-OBJECTS.md) owns slot allocation,
+reuse, publication and identifiers for all object providers. Class records own
+atom references and borrow an active slot; they do not maintain a second arena.
+Free slots retain their sequence and may serve smaller payloads after complete
+zeroing. Exhausting the explicit section extent returns NO_MEMORY.
 
 Publication stores an odd atomic64-bit sequence, then ID and data, then the next
 even sequence. Native write_shared supplies atomic aligned eight-byte writes

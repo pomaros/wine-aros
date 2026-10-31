@@ -534,3 +534,12 @@ native handle/namespace infrastructure and pinned NLS map; no OS kernel or
 Windows desktop implementation is imported. Private PomAROS change, not
 submitted upstream. [Contract and limits](AROS-WINSTATION.md); integration
 receipts in wincompat-aros/docs/desktop/winstation-evidence.json.
+
+## Session-wide shared-object owner
+
+Patch0050 is original John Knipper LGPL-2.1-or-later backend code, extracting
+the existing private class publication logic into one session-wide allocator.
+Layout references are pinned Wine11.0 server_protocol.h and server/mapping.c.
+The native write callback retains the qualified API31 contract; no OS code is
+copied. Private PomAROS change, not submitted upstream. [Contract](AROS-SHARED-OBJECTS.md);
+evidence: wincompat-aros/docs/desktop/shared-objects-evidence.json.

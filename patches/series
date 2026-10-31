@@ -48,3 +48,4 @@
 0047-ntdll-aros-create-registry-keys.patch
 0048-ntdll-aros-registry-values.patch
 0049-ntdll-aros-window-stations.patch
+0050-ntdll-aros-shared-object-store.patch

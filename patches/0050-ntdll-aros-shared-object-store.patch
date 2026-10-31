@@ -1,0 +1,413 @@
+From 30ca3f8dd2327e3cbf4e40d1cd1210308451feaa Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 21:32:03 +0100
+Subject: [PATCH] ntdll: share session object allocation and publication across
+ native owners
+
+---
+ dlls/ntdll/aros/server_classes.c             | 69 +++++++------------
+ dlls/ntdll/aros/server_classes.h             | 14 ++--
+ dlls/ntdll/aros/server_shared.c              | 70 ++++++++++++++++++++
+ dlls/ntdll/aros/server_shared.h              | 30 +++++++++
+ dlls/ntdll/aros/tests/server-shared-layout.c | 11 +++
+ dlls/ntdll/aros/tests/server_classes.c       | 17 +++--
+ dlls/ntdll/aros/tests/server_shared.c        | 52 +++++++++++++++
+ 7 files changed, 205 insertions(+), 58 deletions(-)
+ create mode 100644 dlls/ntdll/aros/server_shared.c
+ create mode 100644 dlls/ntdll/aros/server_shared.h
+ create mode 100644 dlls/ntdll/aros/tests/server-shared-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/server_shared.c
+
+diff --git a/dlls/ntdll/aros/server_classes.c b/dlls/ntdll/aros/server_classes.c
+index 5256a4b..989ff9d 100644
+--- a/dlls/ntdll/aros/server_classes.c
++++ b/dlls/ntdll/aros/server_classes.c
+@@ -13,10 +13,11 @@
+  * struct padding are published. Pinned PE assertions gate these constants. */
+ #define CLASS_FIXED 544u
+ struct wine_aros_class {
+-    struct wine_aros_class *slot_next,*next;
+-    uint64_t offset,seq,id,instance,client;
++    struct wine_aros_class *next;
++    struct wine_aros_shared_slot *slot;
++    uint64_t instance,client;
+     uint32_t atom,base_atom;
+-    unsigned capacity,local,active;
++    unsigned local;
+ };
+ static uint32_t get32(const unsigned char *p)
+ {uint32_t n=0;for(unsigned i=0;i<4;++i)n|=(uint32_t)p[i]<<(8*i);return n;}
+@@ -26,25 +27,10 @@ static void put32(unsigned char *p,uint32_t n)
+ {for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(n>>(8*i));}
+ static void put64(unsigned char *p,uint64_t n)
+ {for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(8*i));}
+-static int sequence(struct wine_aros_classes *s,struct wine_aros_class *c,uint64_t seq)
+-{unsigned char b[8];put64(b,seq);return s->write(s->opaque,c->offset,b,8);}
+-static int publish(struct wine_aros_classes *s,struct wine_aros_class *c,uint64_t id,const unsigned char *payload)
++int wine_aros_classes_init(struct wine_aros_classes *s,struct wine_aros_atoms *atoms,struct wine_aros_shared_objects *shared)
+ {
+-    if(s->poisoned || c->seq>UINT64_MAX-2)return 0;
+-    if(!sequence(s,c,c->seq+1))return 0;
+-    unsigned char b[8];put64(b,id);
+-    if(!s->write(s->opaque,c->offset+8,b,8) ||
+-       (payload && !s->write(s->opaque,c->offset+16,payload,c->capacity)) ||
+-       !sequence(s,c,c->seq+2)) {s->poisoned=1;return 0;}
+-    c->seq+=2;c->id=id;return 1;
+-}
+-int wine_aros_classes_init(struct wine_aros_classes *s,struct wine_aros_atoms *atoms,void *opaque,
+-                          int (*write)(void *,uint64_t,const void *,size_t),uint64_t extent)
+-{
+-    if(!s || s->slots || s->classes || s->write || !atoms || !atoms->user_entries || !write ||
+-       extent<WINE_AROS_SESSION_HEADER_SIZE+16+CLASS_FIXED || (extent&4095))return 0;
+-    s->atoms=atoms;s->opaque=opaque;s->write=write;s->cursor=WINE_AROS_SESSION_HEADER_SIZE;s->extent=extent;
+-    return 1;
++    if(!s || s->classes || s->shared || !atoms || !atoms->user_entries || !shared || !shared->write || shared->poisoned)return 0;
++    s->atoms=atoms;s->shared=shared;return 1;
+ }
+ static struct wine_aros_class **find(struct wine_aros_classes *s,uint32_t atom,uint64_t instance)
+ {
+@@ -61,14 +47,14 @@ static void release_atoms(struct wine_aros_classes *s,struct wine_aros_class *c)
+ {wine_aros_user_atom_release(s->atoms,c->atom);wine_aros_user_atom_release(s->atoms,c->base_atom);}
+ int wine_aros_classes_destroy(struct wine_aros_classes *s)
+ {
+-    if(!s)return 0;
+-    int ok=!s->poisoned;
+-    for(struct wine_aros_class *c=s->classes;c;c=c->next) {
+-        if(!publish(s,c,0,NULL))ok=0;
+-        release_atoms(s,c);
++    if(!s || !s->shared)return 0;
++    int ok=!s->shared->poisoned;
++    struct wine_aros_class *c=s->classes;
++    while(c) {
++        struct wine_aros_class *next=c->next;
++        if(!wine_aros_shared_release(s->shared,c->slot))ok=0;
++        release_atoms(s,c);free(c);c=next;
+     }
+-    struct wine_aros_class *c=s->slots;
+-    while(c){struct wine_aros_class *next=c->slot_next;free(c);c=next;}
+     memset(s,0,sizeof(*s));return ok;
+ }
+ static uint32_t create(struct wine_aros_classes *s,const unsigned char *req,size_t size,unsigned char *reply)
+@@ -100,37 +86,30 @@ static uint32_t create(struct wine_aros_classes *s,const unsigned char *req,size
+     if(!status && (cls_extra<0 || cls_extra>4096 || win_extra<0 || win_extra>4096))status=INVALID;
+     unsigned needed=CLASS_FIXED+(unsigned)(cls_extra<0?0:cls_extra);needed=(needed+7)&~7u;
+     struct wine_aros_class *c=NULL;
+-    if(!status && s->next_id==UINT64_MAX)status=NO_MEMORY;
+-    if(!status)for(c=s->slots;c;c=c->slot_next)if(!c->active && c->capacity>=needed && c->seq<=UINT64_MAX-2)break;
+-    if(!status && !c) {
+-        if(s->cursor>s->extent || needed+16>s->extent-s->cursor)status=NO_MEMORY;
+-        else if(!(c=calloc(1,sizeof(*c))))status=NO_MEMORY;
+-        else {c->offset=s->cursor;c->capacity=needed;s->cursor+=16+needed;c->slot_next=s->slots;s->slots=c;}
+-    }
++    if(!status && !(c=calloc(1,sizeof(*c))))status=NO_MEMORY;
+     unsigned char *data=NULL;
+-    if(!status && !(data=calloc(1,c->capacity)))status=NO_MEMORY;
++    if(!status && !(data=calloc(1,needed)))status=NO_MEMORY;
+     if(!status) {
+         put32(data,base_atom);put32(data+4,get32(req+20));put32(data+8,(unsigned)cls_extra);put32(data+12,(unsigned)win_extra);
+         put64(data+16,instance);put32(data+24,name_offset);put32(data+28,bytes);memcpy(data+32,name,bytes);
+-        uint64_t id=++s->next_id;
+-        if(!publish(s,c,id,data))status=0xc0000001u;
+-        else {
+-            c->atom=atom;c->base_atom=base_atom;c->local=local;c->instance=instance;c->client=client;c->active=1;
++        status=wine_aros_shared_alloc(s->shared,data,needed,&c->slot);
++        if(!status) {
++            c->atom=atom;c->base_atom=base_atom;c->local=local;c->instance=instance;c->client=client;
+             struct wine_aros_class **slot=&s->classes;
+             if(!local)while(*slot)slot=&(*slot)->next;
+             c->next=*slot;*slot=c;++s->live;
+-            put64(reply+8,id);put64(reply+16,c->offset);put32(reply+24,base_atom);
++            put64(reply+8,c->slot->id);put64(reply+16,c->slot->offset);put32(reply+24,base_atom);
+         }
+     }
+     free(data);
+-    if(status){wine_aros_user_atom_release(s->atoms,atom);wine_aros_user_atom_release(s->atoms,base_atom);}
++    if(status){free(c);wine_aros_user_atom_release(s->atoms,atom);wine_aros_user_atom_release(s->atoms,base_atom);}
+     return status;
+ }
+ uint32_t wine_aros_classes_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,
+                                    unsigned char *reply,size_t capacity,size_t *written)
+ {
+     struct wine_aros_classes *s=opaque;
+-    if(!s || !s->write || !s->atoms || s->poisoned || !channel || !req || !reply || !written ||
++    if(!s || !s->shared || !s->shared->write || !s->atoms || s->shared->poisoned || !channel || !req || !reply || !written ||
+        size<64 || capacity<64 || size-64>511 || get32(req+4)!=size-64 || get32(req+8)!=capacity-64)return INVALID;
+     uint32_t op=get32(req),status=NOT_SUPPORTED;
+     if(op!=203 && op!=204)return NOT_SUPPORTED;
+@@ -144,8 +123,8 @@ uint32_t wine_aros_classes_execute(void *opaque,uint64_t channel,const unsigned
+         if(!status) {
+             struct wine_aros_class **slot=find(s,atom,get64(req+16)),*c=*slot;
+             if(!c)status=NO_CLASS;
+-            else if(!publish(s,c,0,NULL))status=0xc0000001u;
+-            else {put64(reply+8,c->client);*slot=c->next;c->next=NULL;c->active=0;--s->live;release_atoms(s,c);}
++            else if(!wine_aros_shared_release(s->shared,c->slot))status=0xc0000001u;
++            else {put64(reply+8,c->client);*slot=c->next;--s->live;release_atoms(s,c);free(c);}
+         }
+     }
+     put32(reply,status);*written=64;return 0;
+diff --git a/dlls/ntdll/aros/server_classes.h b/dlls/ntdll/aros/server_classes.h
+index 624d7c4..94cebbd 100644
+--- a/dlls/ntdll/aros/server_classes.h
++++ b/dlls/ntdll/aros/server_classes.h
+@@ -3,19 +3,15 @@
+ #ifndef WINE_AROS_SERVER_CLASSES_H
+ #define WINE_AROS_SERVER_CLASSES_H
+ #include "server_atoms.h"
++#include "server_shared.h"
+ struct wine_aros_class;
+ struct wine_aros_classes {
+     struct wine_aros_atoms *atoms;
+-    void *opaque;
+-    /* Serialized owner callback: complete validated native buffer write, with
+-     * release ordering; aligned 8-byte writes must be atomic to guest readers. */
+-    int (*write)(void *,uint64_t,const void *,size_t);
+-    struct wine_aros_class *slots,*classes;
+-    uint64_t cursor,extent,next_id;
+-    unsigned live,poisoned;
++    struct wine_aros_shared_objects *shared;
++    struct wine_aros_class *classes;
++    unsigned live;
+ };
+-int wine_aros_classes_init(struct wine_aros_classes *,struct wine_aros_atoms *,void *,
+-                          int (*)(void *,uint64_t,const void *,size_t),uint64_t);
++int wine_aros_classes_init(struct wine_aros_classes *,struct wine_aros_atoms *,struct wine_aros_shared_objects *);
+ /* Destroy while all guest clients are stopped. Releases native ownership even
+  * on publication failure; poison requires session termination before resume. */
+ int wine_aros_classes_destroy(struct wine_aros_classes *);
+diff --git a/dlls/ntdll/aros/server_shared.c b/dlls/ntdll/aros/server_shared.c
+new file mode 100644
+index 0000000..9c54d1d
+--- /dev/null
++++ b/dlls/ntdll/aros/server_shared.c
+@@ -0,0 +1,70 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "server_shared.h"
++#include "server_session.h"
++#include <stdlib.h>
++#include <string.h>
++static void put(unsigned char *p,uint64_t n)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(i*8));}
++static int word(struct wine_aros_shared_objects *s,uint64_t offset,uint64_t value)
++{unsigned char bytes[8];put(bytes,value);return s->write(s->opaque,offset,bytes,8);}
++static int publish(struct wine_aros_shared_objects *s,struct wine_aros_shared_slot *slot,uint64_t id,const void *payload)
++{
++    if(s->poisoned || slot->seq>UINT64_MAX-2)return 0;
++    if(!word(s,slot->offset,slot->seq+1))return 0;
++    if(!word(s,slot->offset+8,id) ||
++       (payload && !s->write(s->opaque,slot->offset+16,payload,slot->capacity)) ||
++       !word(s,slot->offset,slot->seq+2)) {s->poisoned=1;return 0;}
++    slot->seq+=2;slot->id=id;return 1;
++}
++static int belongs(struct wine_aros_shared_objects *s,const struct wine_aros_shared_slot *slot)
++{for(struct wine_aros_shared_slot *p=s->slots;p;p=p->next)if(p==slot)return 1;return 0;}
++int wine_aros_shared_init(struct wine_aros_shared_objects *s,void *opaque,
++                         int (*write)(void *,uint64_t,const void *,size_t),uint64_t extent)
++{
++    if(!s || s->write || s->slots || !write || (extent&4095) ||
++       extent<WINE_AROS_SESSION_HEADER_SIZE+16+WINE_AROS_SESSION_OBJECT_SIZE)return 0;
++    s->opaque=opaque;s->write=write;s->cursor=WINE_AROS_SESSION_HEADER_SIZE;s->extent=extent;return 1;
++}
++uint32_t wine_aros_shared_alloc(struct wine_aros_shared_objects *s,const void *payload,size_t length,struct wine_aros_shared_slot **out)
++{
++    if(!s || !s->write || s->poisoned || !payload || !out || !length || length>65536)return 0xc000000du;
++    if(s->next_id==UINT64_MAX)return 0xc0000017u;
++    size_t needed=length<WINE_AROS_SESSION_OBJECT_SIZE?WINE_AROS_SESSION_OBJECT_SIZE:(length+7)&~(size_t)7;
++    struct wine_aros_shared_slot *slot;
++    for(slot=s->slots;slot;slot=slot->next)if(!slot->active && slot->capacity>=needed && slot->seq<=UINT64_MAX-2)break;
++    if(!slot) {
++        if(s->cursor>s->extent || needed+16>s->extent-s->cursor)return 0xc0000017u;
++        if(!(slot=calloc(1,sizeof(*slot))))return 0xc0000017u;
++        slot->offset=s->cursor;slot->capacity=needed;s->cursor+=16+needed;slot->next=s->slots;s->slots=slot;
++    }
++    unsigned char *staged=calloc(1,slot->capacity);if(!staged)return 0xc0000017u;
++    memcpy(staged,payload,length);uint64_t id=++s->next_id;
++    int ok=publish(s,slot,id,staged);free(staged);
++    if(!ok)return 0xc0000001u;
++    slot->active=1;++s->live;*out=slot;return 0;
++}
++int wine_aros_shared_update(struct wine_aros_shared_objects *s,struct wine_aros_shared_slot *slot,const void *payload,size_t length)
++{
++    if(!s || s->poisoned || !payload || !belongs(s,slot) || !slot->active || length>slot->capacity)return 0;
++    unsigned char *staged=calloc(1,slot->capacity);if(!staged)return 0;
++    if(length)memcpy(staged,payload,length);
++    int ok=publish(s,slot,slot->id,staged);free(staged);return ok;
++}
++int wine_aros_shared_release(struct wine_aros_shared_objects *s,struct wine_aros_shared_slot *slot)
++{
++    if(!s || s->poisoned || !belongs(s,slot) || !slot->active || !publish(s,slot,0,NULL))return 0;
++    slot->active=0;--s->live;return 1;
++}
++int wine_aros_shared_destroy(struct wine_aros_shared_objects *s)
++{
++    if(!s || !s->write)return 0;
++    int ok=!s->poisoned;
++    struct wine_aros_shared_slot *slot=s->slots;
++    while(slot) {
++        struct wine_aros_shared_slot *next=slot->next;
++        if(slot->active && !wine_aros_shared_release(s,slot))ok=0;
++        s->slots=next;free(slot);slot=next;
++    }
++    memset(s,0,sizeof(*s));return ok;
++}
+diff --git a/dlls/ntdll/aros/server_shared.h b/dlls/ntdll/aros/server_shared.h
+new file mode 100644
+index 0000000..be0940d
+--- /dev/null
++++ b/dlls/ntdll/aros/server_shared.h
+@@ -0,0 +1,30 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SERVER_SHARED_H
++#define WINE_AROS_SERVER_SHARED_H
++#include <stddef.h>
++#include <stdint.h>
++struct wine_aros_shared_slot {
++    struct wine_aros_shared_slot *next;
++    uint64_t offset,seq,id;
++    size_t capacity;
++    unsigned active;
++};
++struct wine_aros_shared_objects {
++    struct wine_aros_shared_slot *slots;
++    void *opaque;
++    /* Serialized complete writes; aligned8-byte writes atomic with release ordering. */
++    int (*write)(void *,uint64_t,const void *,size_t);
++    uint64_t cursor,extent,next_id;
++    unsigned live,poisoned;
++};
++int wine_aros_shared_init(struct wine_aros_shared_objects *,void *,int (*)(void *,uint64_t,const void *,size_t),uint64_t);
++/* NTSTATUS; out changes only on successful complete publication. No native pointers in backing.
++ * A slot pointer is borrowed by one native owner and becomes invalid after release/destroy.
++ * Guest locators pair offset with the monotonic id, never with a native pointer. */
++uint32_t wine_aros_shared_alloc(struct wine_aros_shared_objects *,const void *,size_t,struct wine_aros_shared_slot **);
++int wine_aros_shared_update(struct wine_aros_shared_objects *,struct wine_aros_shared_slot *,const void *,size_t);
++int wine_aros_shared_release(struct wine_aros_shared_objects *,struct wine_aros_shared_slot *);
++/* All guest clients stopped. Invalidate active slots and release native ownership even if poisoned. */
++int wine_aros_shared_destroy(struct wine_aros_shared_objects *);
++#endif
+diff --git a/dlls/ntdll/aros/tests/server-shared-layout.c b/dlls/ntdll/aros/tests/server-shared-layout.c
+new file mode 100644
+index 0000000..ba634b7
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server-shared-layout.c
+@@ -0,0 +1,11 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#include <stddef.h>
++#include <wine/server.h>
++#include "../server_session.h"
++_Static_assert(offsetof(shared_object_t,seq)==0 && offsetof(shared_object_t,id)==8 && offsetof(shared_object_t,shm)==16,"common wrapper");
++_Static_assert(sizeof(shared_object_t)==16+WINE_AROS_SESSION_OBJECT_SIZE,"minimum reusable slot");
++_Static_assert(sizeof(class_shm_t)==WINE_AROS_SESSION_OBJECT_SIZE,"class payload");
++_Static_assert(sizeof(desktop_shm_t)<=WINE_AROS_SESSION_OBJECT_SIZE,"desktop fits shared union");
++_Static_assert(sizeof(queue_shm_t)<=WINE_AROS_SESSION_OBJECT_SIZE,"queue fits shared union");
+diff --git a/dlls/ntdll/aros/tests/server_classes.c b/dlls/ntdll/aros/tests/server_classes.c
+index 199d38c..3bb5852 100644
+--- a/dlls/ntdll/aros/tests/server_classes.c
++++ b/dlls/ntdll/aros/tests/server_classes.c
+@@ -32,8 +32,9 @@ int main(int argc,char **argv)
+     assert(argc==2);FILE *f=fopen(argv[1],"rb");assert(f);assert(!fseek(f,0,SEEK_END));long length=ftell(f);rewind(f);
+     unsigned char *nls=malloc((size_t)length);assert(nls && fread(nls,1,(size_t)length,f)==(size_t)length);assert(!fclose(f));
+     struct wine_aros_atoms atoms={0};assert(wine_aros_atoms_init(&atoms,nls,(size_t)length));free(nls);
+-    unsigned baseline=atoms.user_live;struct wine_aros_classes s={0};
+-    assert(wine_aros_classes_init(&s,&atoms,memory,write_shared,sizeof(memory)));
++    unsigned baseline=atoms.user_live;struct wine_aros_classes s={0};struct wine_aros_shared_objects shared={0};
++    assert(wine_aros_shared_init(&shared,memory,write_shared,sizeof(memory)));
++    assert(wine_aros_classes_init(&s,&atoms,&shared));
+     unsigned char req[576],reply[64];size_t n=request(req,203,"v1!Editor",0x12340000,1);put32(req+44,3);
+     assert(!call(&s,req,n,reply));uint64_t id=get64(reply+8),offset=get64(reply+16);uint32_t atom=get32(reply+24);
+     assert(id==1 && offset==WINE_AROS_SESSION_HEADER_SIZE && atom && s.live==1 && atoms.user_live==baseline+2);
+@@ -41,6 +42,10 @@ int main(int argc,char **argv)
+     assert(get32(memory+offset+20)==0x1234 && get32(memory+offset+24)==32 && get32(memory+offset+28)==16);
+     assert(get64(memory+offset+32)==0x12340000 && get32(memory+offset+40)==3 && get32(memory+offset+44)==18);
+     for(unsigned i=0;i<32;++i)assert(!memory[offset+16+544+i]);
++    const unsigned char external_payload[8]={9,8,7,6,5,4,3,2};struct wine_aros_shared_slot *external=NULL;
++    assert(!wine_aros_shared_alloc(&shared,external_payload,sizeof(external_payload),&external));
++    uint64_t external_id=external->id,external_offset=external->offset;
++    assert(external_id>id && external_offset>=offset+16+576 && shared.live==2);
+     n=request(req,203,"V1!EDITOR",0x12340001,1);assert(call(&s,req,n,reply)==(0xc0010000u|1410));assert(s.live==1 && atoms.user_live==baseline+2);
+     n=request(req,204,"v1!editor",0x12340002,0);assert(!call(&s,req,n,reply) && get64(reply+8)==0xabcdef0123456789);
+     assert(!s.live && atoms.user_live==baseline && get64(memory+offset)==4 && !get64(memory+offset+8));
+@@ -53,13 +58,17 @@ int main(int argc,char **argv)
+     for(unsigned extra=0;extra<2;++extra){n=request(req,203,"Bad",0,0);req[40]=extra?1:0xff;req[41]=extra?0x10:0xff;assert(call(&s,req,n,reply)==0xc000000du && atoms.user_live==baseline);}
+     n=request(req,203,"",0,0);put32(req+16,0x8002);assert(!call(&s,req,n,reply) && get32(reply+24)==0x8002);
+     assert(wine_aros_classes_destroy(&s) && atoms.user_live==baseline);
++    assert(shared.live==1 && get64(memory+external_offset+8)==external_id && !memcmp(memory+external_offset+16,external_payload,8));
++    assert(wine_aros_shared_release(&shared,external) && !shared.live && wine_aros_shared_destroy(&shared));
+     puts("PASS class ownership: invalid extras rollback, integral atoms, teardown and exact atom reference drain");
+     for(unsigned fault=1;fault<=4;++fault) {
+         memset(memory,0,sizeof(memory));writes=0;fail_at=fault;
+-        assert(wine_aros_classes_init(&s,&atoms,memory,write_shared,sizeof(memory)));
++        assert(wine_aros_shared_init(&shared,memory,write_shared,sizeof(memory)));
++    assert(wine_aros_classes_init(&s,&atoms,&shared));
+         n=request(req,203,"Failure",0,0);assert(call(&s,req,n,reply)==0xc0000001u && !s.live && atoms.user_live==baseline);
+-        assert(s.poisoned==(fault!=1));fail_at=0;
++        assert(shared.poisoned==(fault!=1));fail_at=0;
+         assert(wine_aros_classes_destroy(&s)==(fault==1));
++        assert(wine_aros_shared_destroy(&shared)==(fault==1));
+     }
+     puts("PASS publication failures: no successful partial object, odd-sequence poison and retained-session fail-stop");
+     wine_aros_atoms_destroy(&atoms);return 0;
+diff --git a/dlls/ntdll/aros/tests/server_shared.c b/dlls/ntdll/aros/tests/server_shared.c
+new file mode 100644
+index 0000000..cc6f09e
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server_shared.c
+@@ -0,0 +1,52 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../server_shared.h"
++#include "../server_session.h"
++#include <assert.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++static unsigned char memory[WINE_AROS_SESSION_INITIAL_SIZE];
++static unsigned writes,fail_at;
++static uint64_t get(const unsigned char *p){uint64_t n=0;for(unsigned i=0;i<8;++i)n|=(uint64_t)p[i]<<(8*i);return n;}
++static int write_shared(void *opaque,uint64_t offset,const void *data,size_t size)
++{
++    assert(opaque==memory && offset>=WINE_AROS_SESSION_HEADER_SIZE && offset<=sizeof(memory) && size<=sizeof(memory)-offset);
++    ++writes;if(writes==fail_at)return 0;memcpy(memory+offset,data,size);return 1;
++}
++int main(void)
++{
++    struct wine_aros_shared_objects s={0},foreign={0};struct wine_aros_shared_slot *a=NULL,*b=NULL,*c=NULL;
++    unsigned char large[1100],small[96];memset(large,0xcc,sizeof(large));memset(small,0x19,sizeof(small));
++    assert(wine_aros_shared_init(&s,memory,write_shared,sizeof(memory)));
++    assert(!wine_aros_shared_alloc(&s,large,sizeof(large),&a));uint64_t old=a->id,offset=a->offset;
++    assert(a->capacity==1104 && a->seq==2 && get(memory+offset+8)==old);
++    assert(!wine_aros_shared_alloc(&s,small,sizeof(small),&b));assert(b->id!=old && b->offset>=a->offset+16+a->capacity);
++    assert(!wine_aros_shared_update(&foreign,a,small,sizeof(small)) && !wine_aros_shared_release(&foreign,a));
++    assert(wine_aros_shared_release(&s,a) && get(memory+offset)==4 && !get(memory+offset+8));
++    assert(!wine_aros_shared_release(&s,a));
++    assert(!wine_aros_shared_alloc(&s,small,sizeof(small),&c) && c==a && c->id>old && c->offset==offset && c->seq==6);
++    assert(!memcmp(memory+offset+16,small,sizeof(small)));
++    for(size_t i=sizeof(small);i<c->capacity;++i)assert(!memory[offset+16+i]);
++    old=c->id;assert(wine_aros_shared_update(&s,c,large,sizeof(large)) && c->id==old && c->seq==8);
++    assert(!memcmp(memory+offset+16,large,sizeof(large)));
++    assert(!wine_aros_shared_update(&s,b,large,sizeof(large)));
++    uint64_t saved=s.next_id;s.next_id=UINT64_MAX;struct wine_aros_shared_slot *unchanged=b;
++    assert(wine_aros_shared_alloc(&s,small,sizeof(small),&unchanged)==0xc0000017u && unchanged==b);s.next_id=saved;
++    saved=c->seq;c->seq=UINT64_MAX-1;assert(!wine_aros_shared_update(&s,c,small,sizeof(small)) && !wine_aros_shared_release(&s,c));c->seq=saved;
++    assert(wine_aros_shared_destroy(&s) && !s.live && !s.slots && !get(memory+offset+8));
++    puts("PASS shared store: common IDs, nonoverlap, zeroed cross-size reuse, update, foreign/duplicate refusal and sequence/ID bounds");
++    for(unsigned fault=1;fault<=4;++fault) {
++        memset(memory,0,sizeof(memory));writes=0;fail_at=fault;
++        assert(wine_aros_shared_init(&s,memory,write_shared,sizeof(memory)));
++        unchanged=NULL;assert(wine_aros_shared_alloc(&s,small,sizeof(small),&unchanged)==0xc0000001u && !unchanged && !s.live);
++        assert(s.poisoned==(fault!=1));fail_at=0;
++        assert(wine_aros_shared_destroy(&s)==(fault==1));
++    }
++    assert(wine_aros_shared_init(&s,memory,write_shared,sizeof(memory)));
++    unsigned char *huge=calloc(1,65536);assert(huge);unsigned count=0;
++    while(!wine_aros_shared_alloc(&s,huge,65536,&a))++count;
++    assert(count && count<8 && s.cursor<=s.extent);
++    assert(wine_aros_shared_destroy(&s) && !s.slots && !s.live);free(huge);
++    puts("PASS publication ownership: every write failure, poison fail-stop, bounded extent and active-owner rundown");
++}
+-- 
+2.54.0 (Apple Git-157)
+
