@@ -44,3 +44,31 @@ The actual Windows fixture exercises Unicode folding through the real Wine NLS,
 both NT/server close paths, shared flags, rebinding and process teardown, then
 preserves the class/registry/TLS/Win32u/W-CON regression. Integration evidence
 lives in wincompat-aros/docs/desktop/winstation-evidence.json.
+
+
+## Monitor topology and desktop epochs
+
+Server request173 copies monitor_info records into the current station's native
+storage. Each record has raw/virtual rectangles, flags and DPI; these are Wine-
+provided data, not invented native display discovery. Shape must be a multiple
+of the pinned40-byte record and is bounded to64 monitors per station. Access to
+the current station follows the pinned server's zero-extra-access lookup.
+The station retains the array independently of the guest request and tracks
+its byte count until replacement or final station retirement.
+
+Monitor serial starts at1 as in Wine. An explicit increment, changed record
+count/content or initial absent array advances it; identical nonempty data keeps
+it stable. Overflow refuses rather than wrapping. Replies return the actual64-
+bit serial. New desktops inherit their station's serial; publication updates
+all existing desktop RO payloads associated with that station and leaves other
+stations alone. The desktop manager installs/removes its publication callback
+with its own lifetime, preventing dangling callbacks into retired managers.
+
+Complete replacement storage is staged before publication. Allocation failure
+preserves the old array/serial. A shared desktop write failure poisons the
+shared store and both managers; the native controller refuses to resume clients
+on a partially published topology. Stopped-client teardown releases arrays,
+callbacks, handles and desktop/shared owners. HOST injection covers the first
+and later writes across two desktops; genuine Windows tests read the actual
+RO payloads for stable/forced/changed serials and new-desktop inheritance.
+These mechanisms do not create a visible native window or render pixels.

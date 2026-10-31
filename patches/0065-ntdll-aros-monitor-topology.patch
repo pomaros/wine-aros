@@ -1,0 +1,251 @@
+From cf91ae5308a307e7eafaa7b51c540e0e931eded9 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 00:36:44 +0100
+Subject: [PATCH] ntdll: Own AROS monitor topology and publish station serials
+ to desktops.
+
+---
+ dlls/ntdll/aros/server_desktop.c              | 20 ++++++--
+ dlls/ntdll/aros/server_winstation.c           | 37 +++++++++++---
+ dlls/ntdll/aros/server_winstation.h           |  5 +-
+ .../aros/tests/server-winstation-layout.c     |  4 ++
+ dlls/ntdll/aros/tests/server_desktop.c        | 48 ++++++++++++++++++-
+ 5 files changed, 101 insertions(+), 13 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index 876acab..39aef4a 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -157,12 +157,25 @@ uint32_t wine_aros_desktop_current(struct wine_aros_desktops *s,uint64_t channel
+     if(!h)return BAD_HANDLE;if(!wine_aros_desktop_retain(h->desktop))return NO_MEMORY;
+     *out=h->desktop;return 0;
+ }
++static int publish_monitors(void *opaque,struct wine_aros_winstation *station,uint64_t serial)
++{
++    struct wine_aros_desktops *s=opaque;
++    if(s->failed || s->shared->poisoned)return 0;
++    for(struct wine_aros_desktop *d=s->head;d;d=d->next)if(d->station==station) {
++        unsigned char payload[DESKTOP_BYTES];memcpy(payload,d->payload,sizeof(payload));put64(payload+288,serial);
++        if(!wine_aros_shared_update(s->shared,d->slot,payload,sizeof(payload))) {
++            s->failed=1;s->shared->poisoned=1;return 0;
++        }
++        memcpy(d->payload,payload,sizeof(payload));
++    }
++    return 1;
++}
+ int wine_aros_desktops_init(struct wine_aros_desktops *s,struct wine_aros_winstations *stations,
+                            struct wine_aros_shared_objects *shared,struct wine_aros_threads *threads)
+ {
+     if(!s || s->stations || s->head || s->bindings || !stations || !stations->namespace ||
+-       !shared || !shared->write || !threads || threads->handles!=stations->namespace->handles)return 0;
+-    s->stations=stations;s->shared=shared;s->threads=threads;return 1;
++       stations->publish_monitors || !shared || !shared->write || !threads || threads->handles!=stations->namespace->handles)return 0;
++    s->stations=stations;s->shared=shared;s->threads=threads;stations->monitor_opaque=s;stations->publish_monitors=publish_monitors;return 1;
+ }
+ int wine_aros_desktops_forget(struct wine_aros_desktops *s,uint64_t channel)
+ {
+@@ -192,6 +205,7 @@ int wine_aros_desktops_destroy(struct wine_aros_desktops *s)
+     if(s->default_handle && !wine_aros_handle_pin(table(s),s->default_handle,0))return 0;s->default_handle=0;
+     wine_aros_handles_close_type(table(s),WINE_AROS_DESKTOP);
+     int ok=!s->failed && !s->shared->poisoned && !s->head && !s->live && !s->root_count;
++    s->stations->publish_monitors=NULL;s->stations->monitor_opaque=NULL;
+     memset(s,0,sizeof(*s));return ok;
+ }
+ static int equal(struct wine_aros_desktops *s,const struct wine_aros_desktop *d,const unsigned char *name,unsigned length,int fold)
+@@ -232,7 +246,7 @@ static uint32_t desktop_open(struct wine_aros_desktops *s,const unsigned char *r
+         else {
+             if(!(flags&0xc0000000u) && caller->handle){struct desktop_handle *old=handle(s,caller->handle);if(old)flags|=get(old->desktop->payload)&0xc0000000u;}
+             d->station=station;station=NULL;d->owner=s;d->length=length;d->refs=1;memcpy(d->name,name,length);
+-            put(d->payload,flags);put64(d->payload+288,1);put64(d->payload+296,1);
++            put(d->payload,flags);put64(d->payload+288,wine_aros_winstation_monitor_serial(d->station));put64(d->payload+296,1);
+             d->next=s->head;s->head=d;++s->live;created=1;
+         }
+     }
+diff --git a/dlls/ntdll/aros/server_winstation.c b/dlls/ntdll/aros/server_winstation.c
+index 48d0d5a..2e22c7f 100644
+--- a/dlls/ntdll/aros/server_winstation.c
++++ b/dlls/ntdll/aros/server_winstation.c
+@@ -13,6 +13,7 @@ struct wine_aros_winstation {
+     struct wine_aros_winstation *next;
+     struct wine_aros_winstations *owner;
+     unsigned refs,length;uint32_t flags;
++    uint64_t monitor_serial;unsigned char *monitors;size_t monitor_size;
+     unsigned char name[518];
+ };
+ struct station_handle {struct wine_aros_winstation *station;uint32_t access;};
+@@ -26,7 +27,7 @@ static void drop_station(struct wine_aros_winstation *station)
+     if(--station->refs)return;
+     struct wine_aros_winstations *s=station->owner;struct wine_aros_winstation **p=&s->head;
+     while(*p!=station)p=&(*p)->next;
+-    *p=station->next;--s->live;free(station);
++    *p=station->next;--s->live;s->monitor_bytes-=station->monitor_size;free(station->monitors);free(station);
+ }
+ static void close_station(void *opaque)
+ {struct station_handle *h=opaque;drop_station(h->station);free(h);}
+@@ -40,8 +41,8 @@ int wine_aros_winstations_destroy(struct wine_aros_winstations *s)
+     if(!s || !s->namespace)return 0;
+     if(s->current && !wine_aros_handle_pin(s->namespace->handles,s->current,0))return 0;
+     s->current=0;wine_aros_handles_close_type(s->namespace->handles,WINE_AROS_WINDOW_STATION);
+-    if(s->head || s->live)return 0;
+-    memset(s,0,sizeof(*s));return 1;
++    if(s->head || s->live || s->monitor_bytes || s->publish_monitors)return 0;
++    int ok=!s->failed;memset(s,0,sizeof(*s));return ok;
+ }
+ static int equal(struct wine_aros_winstations *s,const struct wine_aros_winstation *station,const unsigned char *name,unsigned length,int fold)
+ {
+@@ -76,7 +77,7 @@ static uint32_t station_open(struct wine_aros_winstations *s,const unsigned char
+     if(!station) {
+         if(!create)return 0xc0000034u;
+         if(s->live>=64 || !(station=calloc(1,sizeof(*station))))return NO_MEMORY;
+-        station->owner=s;station->length=length;memcpy(station->name,name,length);
++        station->owner=s;station->monitor_serial=1;station->length=length;memcpy(station->name,name,length);
+         station->refs=1;station->next=s->head;s->head=station;++s->live;created=1;
+     }
+     if(access&0x02000000u)access=(access&~0x02000000u)|MAX_ACCESS;
+@@ -95,15 +96,35 @@ static uint32_t station_open(struct wine_aros_winstations *s,const unsigned char
+     if(created)drop_station(station);
+     return status;
+ }
++static uint32_t monitors(struct wine_aros_winstations *s,const unsigned char *req,size_t size,unsigned char *reply)
++{
++    size_t bytes=size-64;if(bytes%40 || bytes>64*40)return INVALID;
++    struct station_handle *h=wine_aros_handle_get(s->namespace->handles,s->current,WINE_AROS_WINDOW_STATION);
++    if(!h)return INVALID_HANDLE;
++    struct wine_aros_winstation *station=h->station;
++    int changed=get(req+12) || !station->monitors || bytes!=station->monitor_size || (bytes && memcmp(station->monitors,req+64,bytes));
++    if(changed && station->monitor_serial==UINT64_MAX)return 0xc0000095u;
++    unsigned char *staged=bytes?malloc(bytes):NULL;if(bytes && !staged)return NO_MEMORY;
++    if(bytes)memcpy(staged,req+64,bytes);
++    uint64_t serial=station->monitor_serial+(changed?1:0);
++    if(s->publish_monitors && !s->publish_monitors(s->monitor_opaque,station,serial)) {
++        free(staged);s->failed=1;return 0xc0000001u;
++    }
++    s->monitor_bytes=s->monitor_bytes-station->monitor_size+bytes;
++    free(station->monitors);station->monitors=staged;station->monitor_size=bytes;station->monitor_serial=serial;
++    put(reply+8,(uint32_t)serial);put(reply+12,(uint32_t)(serial>>32));return 0;
++}
+ uint32_t wine_aros_winstations_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,unsigned char *reply,size_t capacity,size_t *written)
+ {
+     struct wine_aros_winstations *s=opaque;
+     if(!s || !s->namespace || !channel || !req || !reply || !written || size<64 || capacity<64 ||
+-       size-64>518 || get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
++       size-64>(get(req)==173?64u*40u:518u) || get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
+     uint32_t op=get(req),status=0;size_t extra=0;
+-    if(op!=170 && op!=171 && op!=172 && op!=174 && op!=175 && op!=184)return NOT_SUPPORTED;
++    if(op!=170 && op!=171 && op!=172 && op!=173 && op!=174 && op!=175 && op!=184)return NOT_SUPPORTED;
++    if(s->failed)return 0xc0000001u;
+     memset(reply,0,64);
+-    if(op==170 || op==171)status=station_open(s,req,size,op==170,reply);
++    if(op==173)status=monitors(s,req,size,reply);
++    else if(op==170 || op==171)status=station_open(s,req,size,op==170,reply);
+     else if(size!=64)status=INVALID;
+     else if(op==174)put(reply+8,s->current);
+     else {
+@@ -145,3 +166,5 @@ void wine_aros_winstation_release(struct wine_aros_winstation *station) {if(stat
+ uint32_t wine_aros_winstation_flags(const struct wine_aros_winstation *station) {return station->flags;}
+ size_t wine_aros_winstation_name(const struct wine_aros_winstation *station,void *out,size_t capacity)
+ {size_t n=station->length;if(n>capacity)n=capacity;if(n)memcpy(out,station->name,n);return station->length;}
++
++uint64_t wine_aros_winstation_monitor_serial(const struct wine_aros_winstation *s){return s->monitor_serial;}
+diff --git a/dlls/ntdll/aros/server_winstation.h b/dlls/ntdll/aros/server_winstation.h
+index a003318..f331350 100644
+--- a/dlls/ntdll/aros/server_winstation.h
++++ b/dlls/ntdll/aros/server_winstation.h
+@@ -10,10 +10,13 @@ struct wine_aros_winstations {
+     struct wine_aros_namespace *namespace;
+     const uint16_t *lower;
+     struct wine_aros_winstation *head;
+-    uint32_t current;unsigned live;
++    uint32_t current;unsigned live,failed;size_t monitor_bytes;
++    void *monitor_opaque;
++    int (*publish_monitors)(void *,struct wine_aros_winstation *,uint64_t);
+ };
+ uint32_t wine_aros_winstation_acquire(struct wine_aros_winstations *,uint32_t handle,uint32_t access,struct wine_aros_winstation **);
+ void wine_aros_winstation_release(struct wine_aros_winstation *);
++uint64_t wine_aros_winstation_monitor_serial(const struct wine_aros_winstation *);
+ uint32_t wine_aros_winstation_flags(const struct wine_aros_winstation *);
+ size_t wine_aros_winstation_name(const struct wine_aros_winstation *,void *,size_t);
+ int wine_aros_winstations_init(struct wine_aros_winstations *,struct wine_aros_namespace *,const struct wine_aros_atoms *);
+diff --git a/dlls/ntdll/aros/tests/server-winstation-layout.c b/dlls/ntdll/aros/tests/server-winstation-layout.c
+index faed089..7b16099 100644
+--- a/dlls/ntdll/aros/tests/server-winstation-layout.c
++++ b/dlls/ntdll/aros/tests/server-winstation-layout.c
+@@ -12,3 +12,7 @@ _Static_assert(offsetof(struct get_process_winstation_reply,handle)==8 && offset
+ _Static_assert(offsetof(struct set_user_object_info_request,handle)==12 && offsetof(struct set_user_object_info_request,flags)==16 && offsetof(struct set_user_object_info_request,obj_flags)==20,"info request");
+ _Static_assert(offsetof(struct set_user_object_info_reply,is_desktop)==8 && offsetof(struct set_user_object_info_reply,old_obj_flags)==12,"info reply");
+ _Static_assert(WINSTA_ALL_ACCESS==0x37f && WSF_VISIBLE==1,"station rights");
++
++_Static_assert(REQ_set_winstation_monitors==173,"monitor opcode");
++_Static_assert(sizeof(struct monitor_info)==40 && offsetof(struct monitor_info,virt)==16 && offsetof(struct monitor_info,flags)==32 && offsetof(struct monitor_info,dpi)==36,"monitor layout");
++_Static_assert(offsetof(struct set_winstation_monitors_request,increment)==12 && offsetof(struct set_winstation_monitors_reply,serial)==8,"monitor request/reply");
+diff --git a/dlls/ntdll/aros/tests/server_desktop.c b/dlls/ntdll/aros/tests/server_desktop.c
+index fdb73d7..7b79804 100644
+--- a/dlls/ntdll/aros/tests/server_desktop.c
++++ b/dlls/ntdll/aros/tests/server_desktop.c
+@@ -63,7 +63,7 @@ static void finish(struct fixture *f,int expected)
+     assert(wine_aros_desktops_destroy(&f->desktops)==expected);
+     assert(wine_aros_users_destroy(&f->users)==expected);
+     assert(wine_aros_classes_destroy(&f->classes)==expected);
+-    assert(wine_aros_winstations_destroy(&f->stations));
++    int station_ok=!f->stations.failed;assert(wine_aros_winstations_destroy(&f->stations)==station_ok);
+     assert(wine_aros_shared_destroy(&f->shared)==expected);
+     assert(wine_aros_thread_finish(&f->threads,f->worker,0) && wine_aros_thread_finish(&f->threads,f->main,0));
+     assert(wine_aros_threads_destroy(&f->threads));wine_aros_namespace_destroy(&f->ns);wine_aros_handles_destroy(&f->handles);
+@@ -127,9 +127,53 @@ static void root_checks(void)
+     }
+     puts("PASS roots: actual USER handles/locators/DPI, detached classes, per-desktop identity, repeat calls and ordered invalidation");
+ }
++static uint32_t monitor_request(struct fixture *f,unsigned increment,const unsigned char *data,size_t bytes,uint64_t *serial)
++{
++    unsigned char request[2640]={0},reply[64];size_t written=0;assert(bytes<=2560);
++    put(request,173);put(request+4,(uint32_t)bytes);put(request+12,increment);if(bytes)memcpy(request+64,data,bytes);
++    uint32_t status=wine_aros_winstations_execute(&f->stations,11,request,64+bytes,reply,64,&written);
++    if(status)return status;assert(written==64);*serial=get64(reply+8);return get(reply);
++}
++static uint32_t monitor_handles[16];static uint64_t monitor_offsets[16];static unsigned monitor_cached;
++static uint64_t desktop_serial(struct fixture *f,uint32_t handle)
++{
++    for(unsigned i=0;i<monitor_cached;++i)if(monitor_handles[i]==handle)return get64(memory+monitor_offsets[i]+16+288);
++    unsigned char reply[640];assert(monitor_cached<16 && !rpc(f,0,11,183,handle,0,0,0,NULL,reply));
++    monitor_handles[monitor_cached]=handle;monitor_offsets[monitor_cached++]=get64(reply+16);
++    return get64(memory+get64(reply+16)+16+288);
++}
++static void monitor_checks(void)
++{
++    struct fixture f;unsigned char reply[640],data[80]={0};uint64_t serial;
++    put(data+8,1024);put(data+12,768);put(data+24,1024);put(data+28,768);put(data+32,1);put(data+36,96);
++    monitor_cached=0;init(&f);uint32_t first=create(&f,"First",reply),second=create(&f,"Second",reply);
++    assert(!monitor_request(&f,0,data,40,&serial) && serial==2 && f.stations.monitor_bytes==40);
++    assert(desktop_serial(&f,first)==2 && desktop_serial(&f,second)==2);
++    assert(!monitor_request(&f,0,data,40,&serial) && serial==2);
++    assert(!monitor_request(&f,1,data,40,&serial) && serial==3);
++    uint32_t third=create(&f,"Third",reply);assert(desktop_serial(&f,third)==3);
++    assert(!rpc(&f,1,11,170,0,0xf037f,0xc0,f.root,"Other",reply));uint32_t other=get(reply+8);
++    assert(!rpc(&f,1,11,175,other,0,0,0,NULL,reply));uint32_t isolated=create(&f,"Isolated",reply);
++    assert(desktop_serial(&f,isolated)==1);
++    assert(!monitor_request(&f,0,data,40,&serial) && serial==2 && desktop_serial(&f,isolated)==2);
++    assert(desktop_serial(&f,first)==3);
++    assert(!rpc(&f,1,11,175,f.station,0,0,0,NULL,reply));
++    put(data+36,144);assert(!monitor_request(&f,0,data,40,&serial) && serial==4 && desktop_serial(&f,first)==4);
++    assert(monitor_request(&f,0,data,39,&serial)==0xc000000du && desktop_serial(&f,first)==4);
++    memcpy(data+40,data,40);assert(!monitor_request(&f,0,data,80,&serial) && serial==5 && f.stations.monitor_bytes==120);
++    assert(!monitor_request(&f,0,NULL,0,&serial) && serial==6 && f.stations.monitor_bytes==40);
++    finish(&f,1);
++    for(unsigned failure=1;failure<=6;++failure) {
++        init(&f);create(&f,"First",reply);create(&f,"Second",reply);fail_at=writes+failure;
++        assert(monitor_request(&f,0,data,40,&serial)==0xc0000001u && !serial);
++        assert(f.desktops.failed && f.shared.poisoned && f.stations.failed && !f.stations.monitor_bytes);
++        fail_at=0;finish(&f,0);
++    }
++    puts("PASS monitors: retained station topology, stable/forced/changed serial, new desktop inheritance, station isolation, malformed size and six publication fail-stop cases");
++}
+ int main(int argc,char **argv)
+ {
+-    assert(argc==2);nls_path=argv[1];root_checks();
++    assert(argc==2);nls_path=argv[1];root_checks();monitor_checks();
+     struct fixture f;init(&f);unsigned char reply[640];
+     assert(!rpc(&f,0,11,182,2,0,0,0,NULL,reply) && !get(reply+24));
+     assert(rpc(&f,0,11,182,999,0,0,0,NULL,reply)==0xc000000bu);
+-- 
+2.54.0 (Apple Git-157)
+

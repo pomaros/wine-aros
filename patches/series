@@ -63,3 +63,4 @@
 0062-ntdll-aros-luid-provider.patch
 0063-ntdll-aros-registry-links.patch
 0064-ntdll-aros-registry-value-delete.patch
+0065-ntdll-aros-monitor-topology.patch

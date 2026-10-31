@@ -692,3 +692,13 @@ delete_key_value/delete_value. It uses owned counted names, genuine value
 accounting and the native timestamp provider; no external patch imported and
 no upstream submission. HOST snapshot interleaving and actual Windows deletion
 have separate evidence.
+
+
+## Station-owned monitor topology
+
+Patch0065 is John Knipper's LGPL-2.1-or-later backend extension. Contracts were
+inspected in pinned server/winstation.c set_winstation_monitors and station/
+desktop constructors, win32u/sysparams.c producer, monitor_info and desktop_shm_t
+layouts. Storage and serials are owned native state with failure-aware shared
+publication. No external patch imported and no upstream submission. Wine's
+monitor data is distinct from native hardware discovery/presentation.
