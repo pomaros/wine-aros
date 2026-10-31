@@ -163,3 +163,14 @@ a callback, with no Wine source copied into MIT/APL. Fourteen-patch replay
 matches source4080130695395fcde4c57de70c9ad17f96828940 and tree
 cd1448cfd1408eba267ba69197fddbf3ee2f1471. Private downstream work only.
 [Contract](AROS-SECTIONS.md).
+
+## Private image views
+
+Patch0015 is original LGPL-2.1-or-later protocol/state-machine/test work by John
+Knipper. The callback provider reuses the independent MIT PE copier and native
+memory API; no Wine implementation is copied into MIT/APL sources. The mapping
+shape and relocation ownership are inspected in pinned loader.c load_native_dll
+and build_module. Fifteen-patch replay matches source
+6b602317f3c241ebf4195f641d2b12a870adba92 and tree
+ee4363c2f58c590a5ae52c08609f9dbda4ddc4b1. Private downstream only.
+[Contract](AROS-VIEWS.md).

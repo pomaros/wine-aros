@@ -3,6 +3,17 @@
 
 # Journal
 
+## 2026-10-31 — Private image views map kernel32.dll
+
+Patch0015 prepares/copies/publishes private image views through protocol12,
+with owned lifetime and explicit unmap. HOST sanitizer object/failure tests and
+AROS compilation pass;15-patch replay matches. An assembly label error was
+caught at compilation and corrected. Actual Wine maps kernel32.dll; debugger
+verifies headers/section samples and subsequent file-identity query.
+Heap/query regression passes coherent AROS. Native view teardown and DLL
+relocation/initialization remain unqualified. Evidence lives in wincompat-aros
+at docs/console/view-evidence.json; no Windows console acceptance claimed.
+
 ## 2026-10-31 — SEC_IMAGE creation and query
 
 Patch0014 snapshots real file backing, validates PE through a native callback,
