@@ -243,3 +243,13 @@ matches source c04938a621504894225c89864f6c180a9a09ba71 and tree
 6c37cee53f788f79a285fdfe39bb3b89913126be. Sanitized HOST object tests and AROS compilation pass; no event
 syscall transport or scheduler/wait behavior is claimed.
 [Contract](AROS-EVENTS.md).
+
+## Unnamed event transport
+
+Patch0022 is original LGPL-2.1-or-later request/reply, assembly and test work by
+John Knipper. The unnamed OPENIF shape is inspected in pinned kernelbase/sync.c;
+constant and scalar widths are checked against pinned headers. Twenty-two-patch
+replay matches source a13bf1491dcdbcdc74f8bf509cbbd6938ec6c7dd and tree
+cb54d2a68920887b918258669f4429711c616c69. HOST event object/transport tests, ARM64/AROS compilation and
+native controller linkage pass. Native event/thread execution remains unqualified.
+[Contract](AROS-EVENTS.md#unnamed-event-transport).

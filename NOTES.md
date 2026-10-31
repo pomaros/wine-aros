@@ -3,6 +3,13 @@
 
 # Journal
 
+## 2026-10-31 — Unnamed event creation and signaling transport
+
+Patch0022 admits the kernelbase unnamed OPENIF event shape and SetEvent previous
+state output. HOST object/transport/layout and ARM64 compilation checks pass;
+22-patch replay matches and the native controller links. Wait scheduling is
+not implemented, and native event execution remains a separate pending check.
+
 ## 2026-10-31 — Retained event object foundation
 
 Patch0021 adds controller-serialized unnamed event state, rights and references

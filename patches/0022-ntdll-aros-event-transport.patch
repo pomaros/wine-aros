@@ -1,0 +1,197 @@
+From a13bf1491dcdbcdc74f8bf509cbbd6938ec6c7dd Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 12:54:36 +0100
+Subject: [PATCH] ntdll: marshal unnamed event creation and signaling for AROS
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S     | 49 ++++++++++++++++++++++++++++
+ dlls/ntdll/aros/event.c              | 30 +++++++++++++++++
+ dlls/ntdll/aros/event.h              |  6 ++++
+ dlls/ntdll/aros/tests/event-layout.c |  3 ++
+ dlls/ntdll/aros/tests/event.c        | 27 +++++++++++++++
+ 5 files changed, 115 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index d55f455..2c37141 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -277,6 +277,38 @@ __wine_aros_dispatcher:
+     add x14, x14, #1
+     b .Laros_name_copy
+ .Laros_not_registry:
++    cmp x8, #0xe /* NtSetEvent, optional LONG previous-state output. */
++    b.ne .Laros_not_set_event
++    str x1, [sp, #48]
++    b 6f
++.Laros_not_set_event:
++    cmp x8, #0x48 /* NtCreateEvent, unnamed process-local object. */
++    b.ne .Laros_not_create_event
++    cbz x0, 7f
++    str x0, [sp, #48]
++    mov w10, w1
++    str x10, [x20, #40]
++    mov w10, w3
++    and w11, w4, #0xff
++    stp x10, x11, [x20, #56]
++    cbz x2, .Laros_event_submit
++    ldr w10, [x2]
++    str x10, [x20, #120]
++    cmp w10, #48
++    b.ne 10f
++    ldp x10, x11, [x2, #32]
++    orr x10, x10, x11
++    cbnz x10, 10f
++    ldr x10, [x2, #8]
++    ldr w11, [x2, #24]
++    stp x10, x11, [x20, #96]
++    ldr x10, [x2, #16]
++    str x10, [x20, #112]
++.Laros_event_submit:
++    mov x10, #17
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_create_event:
+     cmp x8, #6 /* NtReadFile */
+     b.eq .Laros_file_io
+     cmp x8, #8 /* NtWriteFile */
+@@ -739,6 +771,23 @@ __wine_aros_dispatcher:
+     str x10, [x13]
+     b 4f
+ .Laros_not_io_reply:
++    cmp x8, #0x48
++    b.eq .Laros_event_reply
++    cmp x8, #0xe
++    b.ne .Laros_not_event_reply
++    cbnz w0, 4f
++    ldr x12, [sp, #48]
++    cbz x12, 4f
++    ldr w10, [x20, #8]
++    str w10, [x12]
++    b 4f
++.Laros_event_reply:
++    cbnz w0, 4f
++    ldr x12, [sp, #48]
++    ldr x10, [x20, #8]
++    str x10, [x12]
++    b 4f
++.Laros_not_event_reply:
+     tbnz w0, #31, 4f
+     ldr x8, [sp, #64]
+     cmp x8, #0x33
+diff --git a/dlls/ntdll/aros/event.c b/dlls/ntdll/aros/event.c
+index 569c15c..92d9b49 100644
+--- a/dlls/ntdll/aros/event.c
++++ b/dlls/ntdll/aros/event.c
+@@ -2,6 +2,7 @@
+  * SPDX-License-Identifier: LGPL-2.1-or-later */
+ #include "event.h"
+ #include <stdlib.h>
++#include <string.h>
+ #define INVALID_HANDLE 0xc0000008u
+ #define INVALID_PARAMETER 0xc000000du
+ #define NO_MEMORY 0xc0000017u
+@@ -64,3 +65,32 @@ int wine_aros_event_consume(struct wine_aros_event *event)
+     if(event->automatic)event->signaled=0;
+     return 1;
+ }
++
++static uint64_t get(const unsigned char *p)
++{uint64_t v=0;for(unsigned i=0;i<8;++i)v|=(uint64_t)p[i]<<(8*i);return v;}
++static void put(unsigned char *p,uint64_t v)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(v>>(8*i));}
++static int range(uint64_t p,uint64_t n) {return p && p<=UINT64_MAX-n;}
++void wine_aros_events_dispatch(struct wine_aros_events *events,unsigned char packet[256])
++{
++    uint64_t w[16];uint32_t status=0xc00000bbu;
++    for(unsigned i=0;i<16;++i)w[i]=get(packet+8*i);
++    memset(packet,0,256);
++    if(!events || !events->handles || w[0]!=3)goto done;
++    if(w[1]==0x48 && w[2]==17) {
++        uint64_t handle;
++        if(!range(w[4],8) || (w[6] && !range(w[6],48))) {status=0xc0000005u;goto done;}
++        if(w[12] || w[14] || (w[13]!=0 && w[13]!=0x80))goto done;
++        if(w[6]) {if(w[15]!=48)goto done;}
++        else if(w[13] || w[15])goto done;
++        if(w[5]>UINT32_MAX || w[7]>1 || w[8]>1) {status=INVALID_PARAMETER;goto done;}
++        status=wine_aros_event_create(events,(uint32_t)w[5],(unsigned)w[7],(unsigned)w[8],&handle);
++        if(!status)put(packet+8,handle);
++    } else if(w[1]==0xe && w[2]==1) {
++        unsigned previous;
++        if(w[5] && !range(w[5],4)) {status=0xc0000005u;goto done;}
++        status=wine_aros_event_set(events,w[4],&previous);
++        if(!status)put(packet+8,previous);
++    }
++done:put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/event.h b/dlls/ntdll/aros/event.h
+index 66704d8..d5c58ea 100644
+--- a/dlls/ntdll/aros/event.h
++++ b/dlls/ntdll/aros/event.h
+@@ -22,4 +22,10 @@ int wine_aros_event_ready(const struct wine_aros_event *);
+  * objects first, then consume them without leaving controller serialization.
+  * Manual events remain signaled; auto-reset events satisfy one consumption. */
+ int wine_aros_event_consume(struct wine_aros_event *);
++/* Protocol17 NtCreateEvent: words4..8=x0..x4, words12..15=root,flags,
++ * name pointer,attributes length. Only unnamed objects and flags0/OPENIF.
++ * Security/QoS are refused by the guest. Null attributes require zero metadata.
++ * Protocol1 NtSetEvent: word4=handle,word5=optional previous-state pointer.
++ * Reply word0=status,word1=created handle or previous ULONG state. */
++void wine_aros_events_dispatch(struct wine_aros_events *,unsigned char packet[256]);
+ #endif
+diff --git a/dlls/ntdll/aros/tests/event-layout.c b/dlls/ntdll/aros/tests/event-layout.c
+index 8dab53a..fadd4e4 100644
+--- a/dlls/ntdll/aros/tests/event-layout.c
++++ b/dlls/ntdll/aros/tests/event-layout.c
+@@ -7,3 +7,6 @@ _Static_assert(NotificationEvent==0 && SynchronizationEvent==1,"event types");
+ _Static_assert(EVENT_ALL_ACCESS==0x1f0003,"event access mask");
+ _Static_assert(EVENT_MODIFY_STATE==2 && EVENT_QUERY_STATE==1,"event state rights");
+ _Static_assert(SYNCHRONIZE==0x100000,"wait access");
++
++_Static_assert(OBJ_OPENIF==0x80,"unnamed Win32 event attributes");
++_Static_assert(sizeof(BOOLEAN)==1 && sizeof(LONG)==4,"event scalar widths");
+diff --git a/dlls/ntdll/aros/tests/event.c b/dlls/ntdll/aros/tests/event.c
+index ac27322..da72880 100644
+--- a/dlls/ntdll/aros/tests/event.c
++++ b/dlls/ntdll/aros/tests/event.c
+@@ -3,6 +3,12 @@
+ #include "../event.h"
+ #include <assert.h>
+ #include <stdio.h>
++#include <string.h>
++static void create_request(uint64_t p[32])
++{
++ memset(p,0,256);p[0]=3;p[1]=0x48;p[2]=17;p[4]=0x1000;p[5]=0x1f0003;
++ p[6]=0x4000;p[13]=0x80;p[15]=48;
++}
+ int main(void)
+ {
+  struct wine_aros_handles handles={0},other_handles={0};struct wine_aros_events events={0},other={0};
+@@ -44,4 +50,25 @@ int main(void)
+  uint64_t fresh=0;assert(!wine_aros_event_create(&events,0,0,0,&fresh) && fresh!=manual && fresh!=automatic && fresh!=denied);
+  wine_aros_events_destroy(&events);assert(!handles.objects);
+  puts("PASS event lifetime: rights, unallocated-table IDs, invalid parameters, handle exhaustion, retained state after close/teardown and monotonic IDs");
++ uint64_t packet[32];create_request(packet);wine_aros_events_dispatch(&events,(void *)packet);
++ assert(!packet[0] && packet[1]);uint64_t wire=packet[1];
++ create_request(packet);packet[6]=packet[13]=packet[15]=0;wine_aros_events_dispatch(&events,(void *)packet);
++ assert(!packet[0] && packet[1] && packet[1]!=wire);
++ const unsigned fields[]={0,1,2,4,5,6,7,8,12,13,14,15};
++ for(unsigned i=0;i<sizeof(fields)/sizeof(fields[0]);++i){
++  create_request(packet);packet[fields[i]]=UINT64_MAX;next=handles.next;
++  wine_aros_events_dispatch(&events,(void *)packet);assert(packet[0] && !packet[1] && handles.next==next);
++ }
++ create_request(packet);packet[6]=0;wine_aros_events_dispatch(&events,(void *)packet);assert(packet[0] && !packet[1]);
++ uint64_t set[32]={3,0xe,1,0,wire,0x2000};wine_aros_events_dispatch(&events,(void *)set);assert(!set[0] && !set[1]);
++ memset(set,0,256);set[0]=3;set[1]=0xe;set[2]=1;set[4]=wire;wine_aros_events_dispatch(&events,(void *)set);assert(!set[0] && set[1]==1);
++ assert(!wine_aros_event_reset(&events,wire,NULL));
++ memset(set,0,256);set[0]=3;set[1]=0xe;set[2]=1;set[4]=wire;set[5]=UINT64_MAX-2;
++ wine_aros_events_dispatch(&events,(void *)set);assert(set[0]==0xc0000005u && !set[1]);
++ a=NULL;assert(!wine_aros_event_acquire(&events,wire,&a) && !wine_aros_event_ready(a));wine_aros_event_release(a);
++ assert(!wine_aros_handle_close(&handles,wire));
++ memset(set,0,256);set[0]=3;set[1]=0xe;set[2]=1;set[4]=wire;wine_aros_events_dispatch(&events,(void *)set);assert(set[0]==0xc0000008u);
++ wine_aros_events_destroy(&events);assert(!handles.objects);
++ puts("PASS event transport: unnamed OPENIF/null attributes, malformed/name/root refusals before allocation, SetEvent previous state and numeric output validation");
++
+ }
+-- 
+2.50.1 (Apple Git-155)
+

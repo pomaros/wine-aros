@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 John Knipper
-"""Test the Wine AROS retained event objects (no scheduler or Windows wait) on HOST; optionally compile for AROS."""
+"""Test the Wine AROS event objects and create/set transport (no scheduler or Windows wait) on HOST; optionally compile for AROS."""
 import argparse,hashlib,json,subprocess
 from pathlib import Path
 p=argparse.ArgumentParser(description=__doc__)
@@ -14,6 +14,7 @@ if bool(a.sdk)!=bool(a.cross):p.error('--sdk and --cross must be supplied togeth
 if subprocess.check_output(['git','status','--porcelain'],cwd=source):p.error('commit the Wine candidate before recording evidence')
 files=[source/'dlls/ntdll/aros'/name for name in ['event.c','event.h','tests/event.c','tests/event-layout.c','object.c','object.h']]
 extra_sources=files[4::2]
+files.append(source/'dlls/ntdll/aros/dispatch_arm64.S')
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 result={'result':'FAIL','scope':__doc__,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip(),'inputs':{str(f):sha(f) for f in files},'commands':[], 'tool_sha256':sha(Path(__file__).resolve()), 'host_compiler':subprocess.check_output(['clang','--version'],text=True).splitlines()[0]}
 result['wine_headers']={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}
@@ -21,6 +22,7 @@ result['windows_compiler_sha256']=sha(a.windows_clang.resolve())
 out.mkdir(parents=True)
 try:
  commands=[['clang','-std=c11','-Wall','-Wextra','-Werror','-g','-fsanitize=address,undefined',str(files[0]),*[str(f) for f in extra_sources],str(files[2]),'-o',str(out/'test')],[str(out/'test')],[str(a.windows_clang.resolve()),'--target=aarch64-windows-gnu','-fsyntax-only','-Werror','-I'+str(source/'include'),'-I'+str(source/'include/msvcrt'),str(files[3])]]
+ commands.append([str(a.windows_clang.resolve()),'--target=aarch64-unknown-aros','-c',str(files[-1]),'-o',str(out/'dispatcher.o')])
  if a.sdk:
   sdk=a.sdk.resolve();cross=a.cross.resolve()
   result['cross_sha256']=sha(cross)
@@ -33,7 +35,7 @@ try:
   (out/f'step-{i}.log').write_text(run.stdout+run.stderr)
   result['commands'].append({'argv':cmd,'exit':run.returncode})
   if run.returncode or run.stderr:raise RuntimeError(f'step {i} failed or emitted diagnostics')
-  if i==1 and run.stdout.count('PASS ')!=2:raise RuntimeError('missing workload markers')
+  if i==1 and run.stdout.count('PASS ')!=3:raise RuntimeError('missing workload markers')
  if result['wine_headers']!={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}:raise RuntimeError('headers changed')
  if result['inputs']!={str(f):sha(f) for f in files}:raise RuntimeError('inputs changed')
  result['test_sha256']=sha(out/'test')
