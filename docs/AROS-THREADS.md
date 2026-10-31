@@ -64,3 +64,19 @@ separate. One actual child reaches its Windows worker and event wait; general
 thread waits, termination, failure recovery and complete process acceptance are
 not qualified by that capture. Full integration status and receipts live in
 [wincompat-aros](https://github.com/pomaros/wincompat-aros/blob/main/docs/console/README.md).
+
+## Last-thread query transport
+
+Protocol1 NtQueryInformationThread(0x25), class12, uses the trusted service
+channel for the self pseudo-handle(-2). Public handles require query-limited
+rights; query-information rights also imply that permission. The result is
+whether the owning registry contains exactly one pending/live execution,
+including when queried through a retained exited handle, matching pinned Wine's
+process-count semantics. Handle closure does not change this count.
+
+The four-byte size is exact; null data permits a length-only query. Output
+ranges are checked for overflow before reply; actual mapped-memory stores occur
+in the guest. Successful replies alone copy data and optional ULONG ReturnLength.
+The transport zero-extends class and size from their Windows32-bit arguments.
+Other information classes are explicitly unsupported, including basic thread
+information pending the remaining termination/exit-code integration.

@@ -1,0 +1,159 @@
+From 8546f6806562c66383c31e512969de766466eaa9 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 13:40:58 +0100
+Subject: [PATCH] ntdll: Query AROS last-thread state through trusted caller
+ identity
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S      | 14 +++++++++
+ dlls/ntdll/aros/tests/thread-layout.c |  2 ++
+ dlls/ntdll/aros/tests/thread.c        | 41 +++++++++++++++++++++++++++
+ dlls/ntdll/aros/thread.c              | 23 +++++++++++++++
+ dlls/ntdll/aros/thread.h              |  5 ++++
+ 5 files changed, 85 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 681ad85..483dd2e 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -326,6 +326,15 @@ __wine_aros_dispatcher:
+     stp x1, x0, [sp, #128]
+     b 6f
+ .Laros_not_wait:
++    cmp x8, #0x25 /* NtQueryInformationThread */
++    b.ne .Laros_not_thread_query
++    stp x2, x4, [sp, #48]
++    mov w10, w1
++    str x10, [x20, #40]
++    mov w10, w3
++    str x10, [x20, #56]
++    b 6f
++.Laros_not_thread_query:
+     cmp x8, #0x52 /* NtResumeThread, optional ULONG previous count. */
+     b.ne .Laros_not_resume_thread
+     str x1, [sp, #48]
+@@ -794,6 +803,11 @@ __wine_aros_dispatcher:
+     b.eq .Laros_system_reply
+     b 4f
+ .Laros_not_process_info_reply:
++    cmp x8, #0x25
++    b.ne .Laros_not_thread_query_reply
++    cbz w0, .Laros_system_reply
++    b 4f
++.Laros_not_thread_query_reply:
+     cmp x8, #0x21
+     b.ne .Laros_not_token_reply
+     cbz w0, .Laros_system_reply
+diff --git a/dlls/ntdll/aros/tests/thread-layout.c b/dlls/ntdll/aros/tests/thread-layout.c
+index e7b6288..c7585a1 100644
+--- a/dlls/ntdll/aros/tests/thread-layout.c
++++ b/dlls/ntdll/aros/tests/thread-layout.c
+@@ -27,3 +27,5 @@ _Static_assert(offsetof(THREAD_BASIC_INFORMATION,BasePriority)==44,"thread base
+ _Static_assert(THREAD_QUERY_INFORMATION==0x40,"thread query access");
+ _Static_assert(SYNCHRONIZE==0x100000,"wait access");
+ _Static_assert(ThreadAmILastThread==12,"last-thread query class");
++
++_Static_assert(THREAD_QUERY_LIMITED_INFORMATION==0x800,"limited query access");
+diff --git a/dlls/ntdll/aros/tests/thread.c b/dlls/ntdll/aros/tests/thread.c
+index ba89530..c202f2d 100644
+--- a/dlls/ntdll/aros/tests/thread.c
++++ b/dlls/ntdll/aros/tests/thread.c
+@@ -76,9 +76,50 @@ static void transport(void)
+     assert(!handles.objects);
+     puts("PASS thread resume transport: provider prior counts, native refusal, pointer/access checks and no resume of exited threads");
+ }
++static void query_last(void)
++{
++    struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
++    struct wine_aros_thread *main_thread,*child;uint64_t main_handle,handle;
++    assert(wine_aros_threads_init(&threads,&handles,1));
++    assert(!wine_aros_thread_prepare(&threads,ALL,0,&main_thread,&main_handle));
++    assert(wine_aros_thread_bind(&threads,main_thread,10,0x201000000));
++    uint64_t request[32]={3,0x25,1,0,UINT64_MAX-1,12,0x1000,4,0x2000},p[32];
++#define QUERY_LAST() do {memcpy(p,request,256);wine_aros_thread_query_dispatch(&threads,10,(void *)p);} while(0)
++    QUERY_LAST();assert(!p[0] && p[1]==4 && p[2]==4 && p[3]==1 && !p[31]);
++    assert(!wine_aros_thread_prepare(&threads,QUERY,1,&child,&handle));
++    QUERY_LAST();assert(!p[0] && !p[3]); /* Pending native startup counts. */
++    assert(wine_aros_thread_bind(&threads,child,11,0x201020000));
++    request[4]=handle;QUERY_LAST();assert(!p[0] && !p[3]);
++    assert(wine_aros_thread_finish(&threads,child,0));
++    QUERY_LAST();assert(!p[0] && p[3]==1); /* Wine queries the owning process count, even through a retained exit. */
++    request[4]=UINT64_MAX-1;QUERY_LAST();assert(!p[0] && p[3]==1);
++    assert(!wine_aros_thread_prepare(&threads,0x800,1,&child,&handle));
++    assert(wine_aros_thread_bind(&threads,child,13,0x201040000));
++    request[4]=handle;QUERY_LAST();assert(!p[0] && !p[3]);
++    assert(wine_aros_thread_finish(&threads,child,0));
++    assert(!wine_aros_thread_prepare(&threads,SYNC,1,&child,&handle));
++    assert(wine_aros_thread_bind(&threads,child,12,0x201030000));
++    request[4]=handle;QUERY_LAST();assert(p[0]==0xc0000022u && !p[1] && !p[2]);
++    assert(!wine_aros_handle_close(&handles,handle));
++    request[4]=UINT64_MAX-1;QUERY_LAST();assert(!p[0] && !p[3]);
++    assert(wine_aros_thread_finish(&threads,child,0));
++    request[6]=0;QUERY_LAST();assert(!p[0] && p[1]==4 && !p[2]);
++    request[6]=UINT64_MAX;QUERY_LAST();assert(p[0]==0xc0000005u && !p[1]);
++    request[6]=0x1000;request[8]=UINT64_MAX;QUERY_LAST();assert(p[0]==0xc0000005u);
++    request[8]=0;request[7]=8;QUERY_LAST();assert(p[0]==0xc0000004u && !p[1]);
++    request[7]=4;request[5]=0;QUERY_LAST();assert(p[0]==0xc00000bbu);
++    request[5]=12;request[4]=handle;QUERY_LAST();assert(p[0]==0xc0000008u);
++    request[4]=UINT64_MAX-1;memcpy(p,request,256);
++    wine_aros_thread_query_dispatch(&threads,99,(void *)p);assert(p[0]==0xc0000008u);
++    assert(wine_aros_thread_finish(&threads,main_thread,0) && wine_aros_threads_destroy(&threads));
++    assert(!handles.objects);
++#undef QUERY_LAST
++    puts("PASS last-thread query: pending/live membership, retained exit, handle-close independence, rights, caller identity and output validation");
++}
+ int main(void)
+ {
+     transport();
++    query_last();
+     struct wine_aros_handles handles={0},foreign_handles={0};
+     struct wine_aros_threads threads={0},foreign={0};
+     struct wine_aros_events events={0};
+diff --git a/dlls/ntdll/aros/thread.c b/dlls/ntdll/aros/thread.c
+index a69bc97..385df96 100644
+--- a/dlls/ntdll/aros/thread.c
++++ b/dlls/ntdll/aros/thread.c
+@@ -164,3 +164,26 @@ void wine_aros_thread_resume_dispatch(struct wine_aros_threads *threads,const st
+ done:
+     wine_aros_thread_release(thread);put(packet,status);
+ }
++
++void wine_aros_thread_query_dispatch(struct wine_aros_threads *threads,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t op=get(packet),id=get(packet+8),protocol=get(packet+16);
++    uint64_t handle=get(packet+32),cls=get(packet+40),output=get(packet+48);
++    uint64_t size=get(packet+56),length=get(packet+64);
++    uint32_t status=0xc00000bbu;struct wine_aros_thread *held=NULL;
++    memset(packet,0,256);
++    if(op!=3 || id!=0x25 || protocol!=1 || cls!=12)goto done;
++    if(size!=4) {status=0xc0000004u;goto done;}
++    if((output && !range(output,4)) || (length && !range(length,4))) {status=0xc0000005u;goto done;}
++    if(!wine_aros_thread_by_channel(threads,channel)) {status=INVALID_HANDLE;goto done;}
++    if(handle!=UINT64_MAX-1) {
++        status=wine_aros_thread_acquire(threads,handle,0x800,&held);
++        /* QUERY_INFORMATION implies QUERY_LIMITED_INFORMATION. */
++        if(status==ACCESS_DENIED)status=wine_aros_thread_acquire(threads,handle,0x40,&held);
++        if(status)goto done;
++    }
++    status=0;put(packet+8,4);
++    if(output) {put(packet+16,4);put(packet+24,threads->live_count==1);}
++done:
++    wine_aros_thread_release(held);put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/thread.h b/dlls/ntdll/aros/thread.h
+index 063873c..5a835a8 100644
+--- a/dlls/ntdll/aros/thread.h
++++ b/dlls/ntdll/aros/thread.h
+@@ -63,4 +63,9 @@ void wine_aros_thread_create_reply(unsigned char packet[256],uint32_t status,uin
+  * Reply word0 status,word1 prior count; no simulated scheduling state. */
+ struct wine_aros_thread_ops {void *opaque;int64_t (*resume)(void *,uint64_t channel);};
+ void wine_aros_thread_resume_dispatch(struct wine_aros_threads *,const struct wine_aros_thread_ops *,unsigned char packet[256]);
++/* Protocol1 NtQueryInformationThread: words4..8 carry handle,class,buffer,
++ * ULONG size,optional ULONG ReturnLength. Class12 uses live registry membership.
++ * Reply word0=status,word1=ReturnLength,word2=copied bytes,bytes24+=data.
++ * Caller channel is trusted native work metadata, never supplied by the guest. */
++void wine_aros_thread_query_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
+ #endif
+-- 
+2.50.1 (Apple Git-155)
+

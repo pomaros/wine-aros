@@ -288,3 +288,13 @@ wait and worker return0, stopping at its real exit query. The initial duplicate
 NTSTATUS-header inclusion failed compile checks before any guest launch; the
 fixture now uses the constants already supplied by winnt.h.
 [Contract](AROS-WAITS.md).
+
+## Last-thread query
+
+Patch0026 is original LGPL-2.1-or-later transport and tests by John Knipper.
+Pinned Wine ntdll/unix/thread.c and server/thread.c establish query size,
+query-limited access and owning-process count semantics; no source is copied
+into MIT integration. Six sanitized HOST suites and Windows/AROS compilation
+pass. Native debugger evidence observes success/false and arrival at NtTerminateThread;
+actual termination and full process acceptance remain unqualified. Replay of
+26 patches matches tree9414ad20066f46c11dc1e15b3a9078035b0f7eb1.

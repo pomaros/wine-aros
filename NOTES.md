@@ -3,6 +3,15 @@
 
 # Journal
 
+## Last-thread query transport
+
+Add class12 NtQueryInformationThread using trusted caller identity and actual
+registry membership. Check pending creation, handle-close independence, retained
+exit handles, query-limited rights and output refusal paths. Six HOST suites,
+Windows layout and AROS object/assembly compilation pass in
+wincompat-aros/artifacts/w-con-thread-query-checks. Native debugger evidence observes query success/false and arrival at
+NtTerminateThread. Actual thread termination remains unqualified.
+
 ## 2026-10-31 — Windows event wait releases an actual worker
 
 Patch0025 coordinates retained event/thread waits with non-consuming WaitAll
