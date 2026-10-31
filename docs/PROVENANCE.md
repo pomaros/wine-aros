@@ -18,3 +18,17 @@ D4Mac is an application/dependency reference, not a Wine source distribution.
 Its reported export fix and synchronization choices require locating the actual
 source changes and checking semantics before reuse. The project does not import
 GPTK, Rosetta, game assets, redistributables or Wine prefixes.
+
+## AROS restricted ARM64 dispatcher
+
+Original AROS transport by John Knipper, maintained as a Wine LGPL-2.1-or-later
+patch against the locked Wine11.0 base. The ABI references are upstream
+include/wine/asm.h (ARM64 syscall thunk), dlls/ntdll/unix/unix_private.h
+(TEB-private frame offset) and dlls/ntdll/ntsyscalls.h (service identifiers).
+No upstream Unix dispatcher body is copied into MIT or APL code.
+
+Purpose: connect the actual PE thunk to an isolated, copied native-service
+transport, preserving Wine's two return addresses. It does not implement Wine
+process initialization or arbitrary NT services. See [the ABI](AROS-DISPATCH.md).
+Upstream disposition: private PomAROS experiment, not submitted upstream.
+Replay and runtime validation are recorded separately in dispatch-evidence.json.

@@ -20,7 +20,8 @@ live in wincompat-aros. Read them before adding build or runtime code.
 - Apple platform code belongs in the private native product.
 
 See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
-[provenance](docs/PROVENANCE.md), and [journal](NOTES.md).
+[provenance](docs/PROVENANCE.md), [AROS NT transport](docs/AROS-DISPATCH.md),
+and [journal](NOTES.md).
 
 ## License
 

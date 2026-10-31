@@ -1,0 +1,48 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) 2026 John Knipper -->
+
+# Restricted ARM64 NT dispatch
+
+The AROS backend runs the PE thunk and dispatcher inside the isolated domain.
+The native service controller receives copied packets, never a native pointer
+to a Windows argument. The transport uses the qualified W-MEM SUBMIT/COLLECT
+operations and their ownership, cancellation and output-lifetime checks.
+
+`dlls/ntdll/aros/dispatch_arm64.S` is included in the immutable bootstrap image.
+Its relocated guest address is written into the real ntdll PE export
+`__wine_syscall_dispatcher` before executable publication. This entry is not a
+replacement for Wine's PE functions or process loader.
+
+The Wine ARM64 thunk supplies the syscall number in x8, the caller's return
+address in x9 and the thunk continuation in x30. The dispatcher restores the
+caller address into x30 and returns to the thunk continuation. It preserves
+x18, nonvolatile integer registers, SP and NZCV; it does not touch SIMD/FP state.
+It needs 64 bytes of guest stack, aligned to sixteen bytes. The private
+TEB syscall-frame pointer at offset0x378 identifies a per-thread mailbox in
+a committed dynamic region. Fixed thread stacks are not admitted service
+buffers. Each active thread needs its own mailbox; a shared mailbox would race. A rejected
+submission returns STATUS_UNSUCCESSFUL. Context restoration, APC dispatch and
+nested/reentrant NT dispatch need additional implementation.
+
+The 256-byte request contains little-endian 64-bit words:
+
+| Offset | Value |
+|---|---|
+| 0 | Service opcode 3 |
+| 8 | Wine syscall number |
+| 16 | Protocol version 1 |
+| 24 | Original guest stack address |
+| 32–95 | Arguments x0 through x7 |
+| 96–255 | Zero |
+
+Reply word zero is NTSTATUS. Addresses in a request are untrusted numeric guest
+addresses. The controller must not dereference them. Stack arguments and buffer
+copying need a validated transport extension before those NT calls can execute.
+The diagnostic controller implements only NtYieldExecution, using AROS's
+scheduler, and rejects an unknown service number. This does not implement the
+file/thread/virtual-memory services required for Wine process initialization.
+
+The integration diagnostic and runtime receipts belong to private wincompat-aros.
+Qualification must exercise the actual ntdll thunk, its return convention,
+service replies and complete domain teardown. A compiled dispatcher is not
+runtime qualification or full W-CON acceptance.

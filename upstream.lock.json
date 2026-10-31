@@ -10,5 +10,5 @@
     "clone": "shallow partial; inspection only"
   },
   "patch_series": "patches/series",
-  "qualification": "inspection only; no AROS build or runtime qualification"
+  "qualification": "Pinned PE DLL diagnostic and downstream NT yield transport qualified under AROS/QEMU; not Wine application runtime"
 }

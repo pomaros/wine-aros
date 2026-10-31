@@ -1,0 +1,106 @@
+From 2ae00e74b5f0ff712d6aa8545cd0d76b4fc1befc Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 07:47:10 +0100
+Subject: [PATCH] ntdll: Add isolated ARM64 AROS syscall transport
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 87 ++++++++++++++++++++++++++++++++
+ 1 file changed, 87 insertions(+)
+ create mode 100644 dlls/ntdll/aros/dispatch_arm64.S
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+new file mode 100644
+index 0000000..c021e98
+--- /dev/null
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -0,0 +1,87 @@
++/*
++ * AROS restricted-mode ARM64 syscall transport.
++ * Copyright 2026 John Knipper
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Included in an immutable AROS bootstrap image. No native pointers or
++ * relocations: the controller installs its guest address in ntdll's exported
++ * __wine_syscall_dispatcher slot before publishing the image.
++ *
++ * Wine ARM64 thunk ABI: x8 = number, x9 = application's LR, x30 = thunk's
++ * return instruction. Return to x30 with the application's LR restored.
++ * x18 (TEB), x19-x29, SP, SIMD/FP and NZCV survive the transport.
++ *
++ * [x18+0x378], Wine's private syscall-frame pointer, identifies a per-thread
++ * 256-byte mailbox in an admitted dynamic region. Fixed stacks are not
++ * service-buffer regions. The mailbox cannot be shared by active threads.
++ *
++ * Copied 256-byte request, all fields little-endian uint64:
++ *   0: opcode 3; 8: syscall number; 16: protocol version 1;
++ *  24: original guest SP; 32..95: x0..x7; 96..255: zero.
++ * Reply word 0 is NTSTATUS. Guest pointer arguments are numeric addresses,
++ * NEVER native pointers. Stack arguments and pointed-to buffers require a
++ * separate validated copy protocol before any such service is implemented.
++ * No APC/context restore or recursive dispatch is supported by this entry.
++ */
++.balign 16
++.global __wine_aros_dispatcher
++__wine_aros_dispatcher:
++    sub sp, sp, #64
++    stp x9, x30, [sp]
++    stp x19, x20, [sp, #16]
++    mrs x10, NZCV
++    stp x18, x10, [sp, #32]
++    ldr x20, [x18, #0x378] /* Wine TEB private syscall frame / mailbox */
++    cbz x20, 3f
++    mov x10, #0
++1:
++    add x11, x20, x10
++    stp xzr, xzr, [x11]
++    add x10, x10, #16
++    cmp x10, #256
++    b.lo 1b
++    stp x0, x1, [x20, #32]
++    stp x2, x3, [x20, #48]
++    stp x4, x5, [x20, #64]
++    stp x6, x7, [x20, #80]
++    mov x10, #3
++    stp x10, x8, [x20]
++    mov x10, #1
++    add x11, sp, #64
++    stp x10, x11, [x20, #16]
++    mov x0, x20
++    mov x1, x20
++    mov x2, #256
++    mov x3, #0
++    svc #0xa542
++    cbz x0, 3f
++    mov x19, x0
++2:
++    mov x0, x19
++    svc #0xa543
++    cbz x0, 2b
++    ldr w0, [x20]
++    b 4f
++3:
++    mov w0, #0xc0000001 /* STATUS_UNSUCCESSFUL: transport rejected */
++4:
++    ldp x30, x16, [sp]
++    ldp x19, x20, [sp, #16]
++    ldp x18, x10, [sp, #32]
++    msr NZCV, x10
++    add sp, sp, #64
++    ret x16
+-- 
+2.50.1 (Apple Git-155)
+

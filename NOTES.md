@@ -21,3 +21,14 @@ Verified both GitHub repositories are private. Local Markdown links and JSON
 parse checks passed; source commits, URLs, clean checkouts, disabled upstream
 push URLs and agreement of the two Wine locks were checked. The Wine patch
 series is empty. These checks qualify setup only, not build or runtime support.
+
+
+## First AROS ARM64 NT transport
+
+Added the LGPL isolated dispatcher as an ordered patch on Wine11.0, preserving
+the PE thunk's two return addresses and copying scalar requests via W-MEM.
+Clean replay matches the development tree; assembly compiles for AROS.
+Real ntdll NtYieldExecution passes16 calls under coherent two-CPU AROS/QEMU,
+with unknown-service refusal and zero ownership after close. This is not full
+process initialization or console acceptance. [Evidence](docs/dispatch-evidence.json)
+and [ABI/limits](docs/AROS-DISPATCH.md). No external upstream submission.

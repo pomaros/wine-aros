@@ -1,1 +1,2 @@
-# Ordered Wine-derived patches; empty until the first reviewed implementation.
+# Ordered Wine patches against upstream.lock.json
+0001-ntdll-Add-isolated-ARM64-AROS-syscall-transport.patch
