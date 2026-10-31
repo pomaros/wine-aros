@@ -3,6 +3,16 @@
 
 # Journal
 
+## 2026-10-31 — Actual suspended Windows thread reaches its worker
+
+Patch0024 marshals validated thread creation and actual native resume. The
+native controller supplies distinct TEB/channel/stack and acknowledges initial
+suspension before returning handle/CLIENT_ID/TEB. Independent QEMU debugging
+observes successful creation, resume, LdrInitializeThunk, NtContinue and the
+actual worker's event wait. Five HOST suites and24-patch replay pass. This is
+one exploratory thread-start observation, not full W-CON acceptance.
+[Contract](docs/AROS-THREADS.md#suspended-creation-and-resume-transport).
+
 ## 2026-10-31 — Thread identity and retained-exit foundation
 
 Patch0023 adds controller-serialized thread metadata with pending admission,

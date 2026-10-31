@@ -263,3 +263,15 @@ Twenty-three-patch replay matches source c75f41b2f88d579fc869e25a67a5be9990206e0
 and tree c5ecb5cc588698c967edf08fe2b7302a17d11ae2. HOST sanitizer, Windows
 layout and AROS object compilation checks pass. No NT thread transport or
 native Windows thread execution is claimed. [Contract](AROS-THREADS.md).
+
+## Suspended thread creation transport
+
+Patch0024 is original LGPL-2.1-or-later AROS request/reply, ARM64 marshalling and
+test work by John Knipper. Pinned NtCreateThreadEx syscall0x85 and resume0x52
+are verified from the actual built DLL; field widths and attribute layouts
+are checked against pinned headers. Twenty-four-patch replay matches source
+63f45f4f57f329dce2997d61a8a880f130befc23 and tree
+72bb455d7c5299282972b3521e82c59c7bdeb4da. Five HOST suites, Windows
+layout and AROS object/assembly compilation pass. An independent native capture
+reaches the first Windows worker and its event wait through real Wine startup;
+waits/termination/full process acceptance remain incomplete.

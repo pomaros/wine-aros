@@ -12,8 +12,8 @@ refuse without publishing outputs. The initial process thread can omit a handle.
 A prepared handle cannot be acquired until the controller binds an actual
 channel and page-aligned TEB. Channel and TEB must be unique among live members.
 Binding does not suspend or start native execution: the controller must establish
-both native startup and the requested suspension before invoking it. The registry
-has no thread creation transport or scheduler. Pending members count toward
+both native startup and the requested suspension before invoking it. The registry itself does not perform native creation or scheduling; the
+transport and native controller integrate those operations as described below. Pending members count toward
 process membership so a creation already admitted cannot be ignored by a
 concurrent last-thread query.
 
@@ -38,3 +38,29 @@ tests cover admission rollback, ownership, live lookup, retained exit and access
 checks. Pinned-header checks verify thread attributes and query layouts; cross
 compilation verifies native object compilation. None of these establishes
 native scheduling, Windows creation, suspension, waiting or termination.
+
+## Suspended creation and resume transport
+
+Protocol18 transports NtCreateThreadEx (pinned ARM64 syscall0x85). It copies
+ULONG access/create flags without stack/structure padding, two stack sizes and
+the72-byte PS_ATTRIBUTE_LIST. Unnamed OBJECT_ATTRIBUTES may be null or48 bytes;
+security descriptors, QoS, roots, names and flags are refused. Only current
+process(-1), CREATE_SUSPENDED1, default stack sizes and zero ZeroBits are admitted.
+The two required attributes are CLIENT_ID(size16) and TEB_ADDRESS(size8), in either
+order, with null ReturnLength. Output address ranges must be nonnull and disjoint;
+actual loads/stores occur in the guest, so unmapped pointers still fault.
+
+The native controller reserves metadata/TEB, starts a restricted pthread and
+keeps the parent's creation request pending. Child bootstrap initializes its
+own TEB/context without resetting the shared PEB/images, then reports readiness.
+The controller suspends that actual channel, completes its readiness reply and
+waits for PARKED plus SUSPENDED acknowledgement before publishing the handle and
+both outputs to the parent. Protocol1 NtResumeThread(0x52) checks rights and calls
+the actual native resume provider. Its ULONG output contains the native prior
+count. The child enters real LdrInitializeThunk/NtContinue after resumption.
+
+HOST request/resume tests and native exploratory first-worker evidence are
+separate. One actual child reaches its Windows worker and event wait; general
+thread waits, termination, failure recovery and complete process acceptance are
+not qualified by that capture. Full integration status and receipts live in
+[wincompat-aros](https://github.com/pomaros/wincompat-aros/blob/main/docs/console/README.md).
