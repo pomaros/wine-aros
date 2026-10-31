@@ -49,3 +49,4 @@
 0048-ntdll-aros-registry-values.patch
 0049-ntdll-aros-window-stations.patch
 0050-ntdll-aros-shared-object-store.patch
+0051-ntdll-aros-desktop-ownership.patch

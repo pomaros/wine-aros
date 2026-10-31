@@ -6,7 +6,8 @@
 The process-owned native server profile implements the pinned Wine requests
 create/open/close/get-process/set-process window station and station object
 information (170,171,172,174,175,184). This is a handle/name/binding service;
-it does not provide desktops, native windows, input or font rasterization.
+the [desktop provider](AROS-DESKTOP.md) adds desktop objects and bindings.
+Native windows, input delivery and font rasterization are separate work.
 
 The compatibility namespace provisions real native NT object directories
 `\Sessions\0\Windows\WindowStations` before guest entry. Creation/opening
@@ -33,8 +34,8 @@ Normal handle-table rundown intentionally ignores close-protection pins.
 Station object information returns is_desktop0, original-case names and shared
 flags. Updating flags through one handle is observable through another handle
 to the same object. Per-station atom/clipboard/monitor ownership, inheritance,
-station enumeration, desktop objects and cross-process sessions are not supplied
-by this lifecycle profile. The initial process binding is correctly null;
+station enumeration and cross-process sessions are not supplied by this lifecycle
+profile. Desktop ownership is provided by the separate linked desktop manager. The initial process binding is correctly null;
 Wine's real winstation_init creates and assigns WinSta0 itself.
 
 `tools/test-winstation.py` runs sanitizer ownership tests with an isolated ASCII

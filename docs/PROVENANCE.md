@@ -543,3 +543,13 @@ Layout references are pinned Wine11.0 server_protocol.h and server/mapping.c.
 The native write callback retains the qualified API31 contract; no OS code is
 copied. Private PomAROS change, not submitted upstream. [Contract](AROS-SHARED-OBJECTS.md);
 evidence: wincompat-aros/docs/desktop/shared-objects-evidence.json.
+
+## Desktop ownership and guarded shared invalidation
+
+Patch0051 is original John Knipper LGPL-2.1-or-later backend code against pinned
+Wine11.0. Semantic references are server/winstation.c, server/handle.c and
+win32u/winstation.c; layout/status references are server_protocol.h and ntstatus.h.
+The implementation shares the existing object table, real thread registry, NLS
+map and native shared-session store. No OS graphics driver or window framework
+is imported. Private PomAROS change, not submitted upstream.
+[Contract](AROS-DESKTOP.md); receipts: wincompat-aros/docs/desktop/desktop-evidence.json.

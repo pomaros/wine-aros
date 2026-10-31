@@ -42,5 +42,5 @@ extent and each publication failure. PE assertions bind the common wrapper and
 class/desktop/queue payload sizes to pinned Wine headers. The AROS/QEMU class
 fixture checks the actual read-only shared bytes on three Windows threads and
 preserves station/registry/TLS/DLL/W-CON regressions with no active slots at
-teardown. This qualifies the store and its class consumer; it does not implement
-the desktop/queue request protocols or an interactive GUI.
+teardown. The [desktop provider](AROS-DESKTOP.md) also uses this store. Queue protocols
+and an interactive GUI require separate implementation and qualification.
