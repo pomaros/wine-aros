@@ -78,5 +78,15 @@ code. File/directory protocol4 retains its smaller one-packet bound.
 Protocol7 supports bounded system-information output and optional ULONG length.
 The Wine-version extension uses actual pinned version/build and native OS
 metadata. [Contract and short-buffer behavior](AROS-SYSTEM.md). Other system
-classes are explicitly unsupported; successful metadata does not imply token,
-process-information or full system-query support.
+classes are explicitly unsupported. Separate protocol8 supplies
+[current-user identity](AROS-TOKEN.md); protocol9 supplies
+[process image information](AROS-IMAGE-INFO.md). These bounded classes do not
+imply complete token/process/system-query support.
+
+## Virtual protection copyback
+
+Protocol10 copies input base/size values and returns page-rounded base/size plus
+ULONG old protection for NtProtectVirtualMemory. All outputs are written only
+on success. The [native ledger](AROS-VIRTUAL.md#protection-and-loader-relocation)
+checks ownership, committed pages, output aliasing and supported protections,
+and delegates real permission/publication changes to the domain controller.

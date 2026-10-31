@@ -134,3 +134,12 @@ compile-checked against Wine winternl.h. No Wine implementation is copied into
 MIT/APL integration. The controller supplies its actual immutable PE bytes and
 published base. Eleven-patch replay matches the editing tree. Private downstream
 work, no upstream submission. [Contract](AROS-IMAGE-INFO.md).
+
+## Virtual protection and relocation ownership
+
+Patch0012 is original LGPL-2.1-or-later ledger/transport work by John Knipper.
+It delegates real page changes to the native controller, with rollback and
+metadata consistency. The separate MIT PE helper adds unrelocated image copying;
+Wine loader.c perform_relocations owns the main-image delta. No Wine source is
+copied into MIT/APL files. Twelve-patch replay matches the editing tree; private
+downstream work, no upstream submission. [Contract](AROS-VIRTUAL.md#protection-and-loader-relocation).

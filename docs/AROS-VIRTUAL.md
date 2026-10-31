@@ -23,8 +23,9 @@ The native controller binds callbacks to the owned AROS domain API.
 The supported subset is private reserve/commit, page-range decommit and complete
 allocation release with size0. Read/write, read-only and no-access are supported;
 execute/guard/cache policies and additional allocation flags are explicitly
-refused. Partial release, mapped sections and protection changes require additional
-implementation. MemoryBasicInformation queries cover the tracked pool and
+refused during allocation. Protection changes on committed pages also admit
+execute/read through the native publication callback. Writable executable pages,
+guard/cache policy, partial release and mapped-section allocation are unsupported. MemoryBasicInformation queries cover the tracked pool and
 registered PE images. This is not a complete NT VM backend.
 
 Every record survives until native release acknowledges retirement. A failed
@@ -73,7 +74,7 @@ Unregistered addresses outside that pool are unsupported, never guessed free.
 published by the native controller outside the pool. It neither allocates nor
 changes native mappings. Registered images report MEM_IMAGE with SEC_IMAGE
 allocation policy and their current section protections. The controller must
-forget the record before unmapping or changing its permissions. Destroy releases
+forget the record before unmapping; change permissions through the ledger. Destroy releases
 private allocations through callbacks and frees image metadata; native image
 backing is owned by the enclosing domain, not by this registration. Duplicate,
 overlapping, overflowing, misaligned and unsupported-protection registrations
@@ -86,3 +87,33 @@ at byte16. The dispatcher copies it to the guest output buffer, then writes the
 optional length in the guest root. No guest pointer is dereferenced natively.
 Other classes, remote processes and invalid guest pointer exception conversion
 remain unsupported. [HOST, replay and runtime evidence](query-evidence.json).
+
+## Protection and loader relocation
+
+NtProtectVirtualMemory uses protocol10: original arguments in words4..8,
+copied base/size in words12..13. The current process is the only admitted target.
+All three output ranges (base8, size8, old-protection4) must be non-null, numerically
+valid and disjoint. Replies contain status, rounded base/size and old protection.
+Copyback happens only on success, with a ULONG old-protection write.
+
+The ledger rounds to4K pages and requires a fully committed range inside one
+tracked private reservation or image. The old protection describes the first
+page. NOACCESS/READONLY/READWRITE/EXECUTE_READ map to native access0/1/3/5.
+A successful callback includes TLB invalidation and instruction publication;
+changing permissions never replaces or zeroes backing. Equal-permission pages
+need no callback. Metadata records each successful operation. A native failure
+rolls back changed pages; rollback failure poisons the ledger, prevents further
+queries/mutations and preserves ownership for teardown. Outputs remain unchanged
+on any failure. Native operations must be serialized by the controller.
+
+The integration copies the main PE without applying its relocation delta.
+Wine's actual perform_relocations requests writable sections, fixes addresses,
+and restores their original permissions. ntdll is separately relocated by the
+bootstrap because its code must execute before Wine initializes the main module.
+No executable/writable alias is introduced. A real relocation slot must be
+checked before and after Wine runs; service-success logs alone do not prove it.
+
+`tools/test-protect.py` checks image/private protections, rounding, mixed prior
+permissions, memory-query consistency, refusal cases, rollback and poisoning
+under HOST sanitizers; `test-virtual.py` retains the allocation regression.
+[Protection and relocation evidence](protect-evidence.json).
