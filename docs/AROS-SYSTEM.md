@@ -28,7 +28,7 @@ For a short buffer, the metadata extension returns INFO_LENGTH_MISMATCH and a
 NUL-terminated prefix, matching the pinned Wine behavior. Zero capacity writes
 no data. Optional return length may be null. Numeric overflow and overlapping
 output/result-length ranges are refused before successful-output fields are set.
-Classes other than0 and1000 return NOT_SUPPORTED. Bad guest mappings still
+Classes other than0,23 and1000 return NOT_SUPPORTED. Bad guest mappings still
 need future exception-to-NTSTATUS conversion, as with the other pointer protocols.
 
 `tools/test-system.py` covers provider snapshot integrity, every short length,
@@ -55,3 +55,28 @@ KeMaximumIncrement is zero, matching the pinned Wine implementation's unmodelled
 timer field. Sparse affinity and rejected profile updates are tested on HOST.
 The integration verifies exact lengths, page geometry, processor/PEB coherence
 and the original TLS/class/console workload on AROS/QEMU.
+
+
+## Display UUID entropy
+
+Wine's SystemInterruptInformation (class23) deliberately returns random bytes
+in the pinned Unix backend; win32u/sysparams.c uuid_create consumes them for a
+version4 display UUID. This backend follows that Wine contract rather than
+inventing interrupt counters. Required length is the effective Windows CPU
+count from the same basic/PEB profile multiplied by the pinned24-byte interrupt
+structure. Short buffers return INFO_LENGTH_MISMATCH and required length with
+no partial data. Larger capacities receive only the required bytes. Optional
+ULONG length, numeric address bounds and output/length non-overlap follow the
+existing copied-output contract.
+
+The native controller uses the shared POSIX getentropy provider, backed by
+entropy.resource. No Wine PRNG, constant GUID or compiler-host random source is
+introduced. The provider is called anew for each successful request. Native
+staging retains the complete result before publication; provider failure returns
+UNSUCCESSFUL without copied bytes. Missing providers and requests exceeding the
+232-byte packet capacity return NOT_SUPPORTED. The qualified process CPU
+profile has one effective CPU, requiring24 bytes; larger packet transport is a
+separate extension. The HOST fixture injects a deterministic provider solely to
+verify length/call/failure behavior. Actual Windows tests under QEMU verify
+native delivery, required size, unaligned output, untouched tails, optional
+length and separate reads; they do not establish cryptographic entropy quality.

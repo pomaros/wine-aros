@@ -652,3 +652,13 @@ Pinned contracts were inspected in ntdll/unix/registry.c NtEnumerateValueKey/
 copy_key_value_info and server/registry.c enum_value/enum_key_value. Returned-
 prefix lengths, unaligned full data offset and short-buffer OVERFLOW follow
 those sources. No external patch imported and no upstream submission.
+
+
+## Native Wine UUID entropy
+
+Patch0061 is John Knipper's LGPL-2.1-or-later backend extension. Pinned contracts
+are ntdll/unix/system.c SystemInterruptInformation and win32u/sysparams.c
+uuid_create, plus the pinned Windows24-byte structure. Entropy is supplied by
+the existing AROS POSIX provider; no external random implementation imported,
+no kernel/Apple code changed, no upstream submission. HOST injection is distinct
+from native provider execution and from entropy-quality assessment.

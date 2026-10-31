@@ -1,0 +1,133 @@
+From ee5678480429fc493cea173b8c2b2b1ac9d125a2 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 23:45:42 +0100
+Subject: [PATCH] ntdll: Supply Wine interrupt-information entropy from native
+ providers.
+
+---
+ dlls/ntdll/aros/system.c              | 17 ++++++++++++++
+ dlls/ntdll/aros/system.h              |  4 +++-
+ dlls/ntdll/aros/tests/system-layout.c |  3 +++
+ dlls/ntdll/aros/tests/system.c        | 32 +++++++++++++++++++++++++++
+ 4 files changed, 55 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/system.c b/dlls/ntdll/aros/system.c
+index c4b4a53..0e67d6c 100644
+--- a/dlls/ntdll/aros/system.c
++++ b/dlls/ntdll/aros/system.c
+@@ -34,6 +34,11 @@ int wine_aros_system_basic(struct wine_aros_system *s,uint64_t memory,uint64_t a
+     put(b+24,granularity);put(b+32,minimum);put(b+40,maximum);put(b+48,affinity);b[56]=(unsigned char)cpus;
+     memcpy(s->basic,b,64);s->basic_valid=1;return 1;
+ }
++int wine_aros_system_random(struct wine_aros_system *s,void *opaque,int (*read)(void *,void *,size_t))
++{
++    if(!s || !s->length || !read)return 0;
++    s->random_opaque=opaque;s->random=read;return 1;
++}
+ static int range(uint64_t p,uint64_t n) {return p && p<=UINT64_MAX-n;}
+ void wine_aros_system_dispatch(const struct wine_aros_system *system,unsigned char packet[256])
+ {
+@@ -49,6 +54,18 @@ void wine_aros_system_dispatch(const struct wine_aros_system *system,unsigned ch
+         if(h[7] && h[5]<h[7]+4 && h[7]<h[5]+64){status=0xc000000du;goto done;}
+         put(packet+8,64);put(packet+16,64);memcpy(packet+24,system->basic,64);status=0;goto done;
+     }
++    if(h[4]==23) {
++        if(!system->basic_valid || !system->basic[56])goto done;
++        size_t length=(size_t)system->basic[56]*24; /* pinned SYSTEM_INTERRUPT_INFORMATION */
++        if(h[7] && !range(h[7],4)) {status=0xc0000005u;goto done;}
++        if(h[6]<length) {put(packet+8,length);status=0xc0000004u;goto done;}
++        if(!range(h[5],length)) {status=0xc0000005u;goto done;}
++        if(h[7] && h[5]<h[7]+4 && h[7]<h[5]+length) {status=0xc000000du;goto done;}
++        if(length>232 || !system->random)goto done;
++        unsigned char bytes[232];
++        if(!system->random(system->random_opaque,bytes,length)) {status=0xc0000001u;goto done;}
++        put(packet+8,length);put(packet+16,length);memcpy(packet+24,bytes,length);status=0;goto done;
++    }
+     if(h[4]!=1000)goto done;
+     size_t copied=h[6]<system->length?(size_t)h[6]:system->length;
+     if((copied && !range(h[5],copied)) || (h[7] && !range(h[7],4))) {status=0xc0000005u;goto done;}
+diff --git a/dlls/ntdll/aros/system.h b/dlls/ntdll/aros/system.h
+index 8022925..1f00de2 100644
+--- a/dlls/ntdll/aros/system.h
++++ b/dlls/ntdll/aros/system.h
+@@ -4,7 +4,7 @@
+ #define WINE_AROS_SYSTEM_H
+ #include <stddef.h>
+ #include <stdint.h>
+-struct wine_aros_system { size_t length; unsigned char version[232],basic[64]; unsigned basic_valid; };
++struct wine_aros_system { size_t length; unsigned char version[232],basic[64]; unsigned basic_valid; void *random_opaque; int (*random)(void *,void *,size_t); };
+ /* Actual Wine version/build and native uname sysname/release. Four counted
+  * NUL-terminated strings, no truncation on initialization. Failure leaves the
+  * previous snapshot untouched. Provider strings must be stable native buffers. */
+@@ -15,6 +15,8 @@ int wine_aros_system_init(struct wine_aros_system *,const char *version,const ch
+  * A zero timer increment matches Wine's explicitly unmodelled field. */
+ int wine_aros_system_basic(struct wine_aros_system *,uint64_t memory_bytes,uint64_t affinity,
+                            uint64_t minimum,uint64_t maximum,uint32_t page,uint64_t granularity);
++/* Native entropy provider; failure must never publish a partial buffer. */
++int wine_aros_system_random(struct wine_aros_system *,void *,int (*)(void *,void *,size_t));
+ /* Protocol7 NtQuerySystemInformation: original x0..x3 in words4..7.
+  * Classes0 (exact64-byte basic info) and Wine1000 are implemented. Reply words0..2=status,required,copied;
+  * bytes24..255=output. Optional ULONG return length is copied in the guest.
+diff --git a/dlls/ntdll/aros/tests/system-layout.c b/dlls/ntdll/aros/tests/system-layout.c
+index ad211ad..bfafb58 100644
+--- a/dlls/ntdll/aros/tests/system-layout.c
++++ b/dlls/ntdll/aros/tests/system-layout.c
+@@ -18,3 +18,6 @@ _Static_assert(offsetof(SYSTEM_BASIC_INFORMATION,LowestUserAddress)==32,"lowest"
+ _Static_assert(offsetof(SYSTEM_BASIC_INFORMATION,HighestUserAddress)==40,"highest");
+ _Static_assert(offsetof(SYSTEM_BASIC_INFORMATION,ActiveProcessorsAffinityMask)==48,"affinity");
+ _Static_assert(offsetof(SYSTEM_BASIC_INFORMATION,NumberOfProcessors)==56,"cpus");
++
++_Static_assert(SystemInterruptInformation==23,"Wine entropy class");
++_Static_assert(sizeof(SYSTEM_INTERRUPT_INFORMATION)==24,"per-CPU entropy length");
+diff --git a/dlls/ntdll/aros/tests/system.c b/dlls/ntdll/aros/tests/system.c
+index aefda6b..8b97a95 100644
+--- a/dlls/ntdll/aros/tests/system.c
++++ b/dlls/ntdll/aros/tests/system.c
+@@ -4,6 +4,12 @@
+ #include <assert.h>
+ #include <stdio.h>
+ #include <string.h>
++static unsigned entropy_calls,entropy_fail;
++static int entropy(void *opaque,void *buffer,size_t length)
++{
++    assert(opaque==&entropy_calls);++entropy_calls;
++    memset(buffer,(unsigned char)entropy_calls,length);return !entropy_fail;
++}
+ int main(void)
+ {
+     struct wine_aros_system system={0},before;uint64_t packet[32];
+@@ -53,5 +59,31 @@ int main(void)
+         }
+     }
+     puts("PASS basic info: native/profile snapshot, sparse CPU affinity, exact size and failure-atomic range/count validation");
++    assert(wine_aros_system_random(&system,&entropy_calls,entropy));
++    for(unsigned capacity=0;capacity<=64;++capacity) {
++        memset(packet,0,sizeof(packet));packet[0]=3;packet[1]=0x36;packet[2]=7;
++        packet[4]=23;packet[5]=0x1001;packet[6]=capacity;packet[7]=0x2001;
++        unsigned calls=entropy_calls;wine_aros_system_dispatch(&system,(void *)packet);
++        assert(packet[1]==48);
++        if(capacity<48)assert(packet[0]==0xc0000004u && !packet[2] && entropy_calls==calls);
++        else {
++            assert(!packet[0] && packet[2]==48 && entropy_calls==calls+1);
++            for(unsigned i=24;i<72;++i)assert(((unsigned char *)packet)[i]==(unsigned char)entropy_calls);
++        }
++        for(unsigned i=72;i<256;++i)assert(!((unsigned char *)packet)[i]);
++    }
++    for(unsigned test=0;test<6;++test) {
++        memset(packet,0,sizeof(packet));packet[0]=3;packet[1]=0x36;packet[2]=7;
++        packet[4]=23;packet[5]=0x1000;packet[6]=4096;packet[7]=0x2000;
++        unsigned calls=entropy_calls;
++        switch(test) {case 0:packet[5]=0;break;case 1:packet[5]=UINT64_MAX-2;break;
++            case 2:packet[7]=0x1001;break;case 3:packet[7]=UINT64_MAX-2;break;
++            case 4:entropy_fail=1;break;case 5:system.random=NULL;break;}
++        wine_aros_system_dispatch(&system,(void *)packet);assert(packet[0] && !packet[1] && !packet[2]);
++        assert(entropy_calls==calls+(test==4));
++        for(unsigned i=24;i<256;++i)assert(!((unsigned char *)packet)[i]);
++        entropy_fail=0;
++    }
++    puts("PASS Wine interrupt entropy: actual CPU-sized provider requests, capacity boundaries, fresh reads and failure-atomic refusal");
+     return 0;
+ }
+-- 
+2.54.0 (Apple Git-157)
+
