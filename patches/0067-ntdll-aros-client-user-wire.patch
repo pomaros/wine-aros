@@ -1,0 +1,94 @@
+From e2c4c9f58a687f28a05d6facf0147f1c488a8375 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 00:42:38 +0100
+Subject: [PATCH] ntdll: Dispatch client USER allocation and free wire
+ requests.
+
+---
+ dlls/ntdll/aros/server_user.c              | 15 +++++++++++++++
+ dlls/ntdll/aros/server_user.h              |  3 +++
+ dlls/ntdll/aros/tests/server-user-layout.c |  8 ++++++++
+ dlls/ntdll/aros/tests/server_user.c        | 11 +++++++++++
+ 4 files changed, 37 insertions(+)
+
+diff --git a/dlls/ntdll/aros/server_user.c b/dlls/ntdll/aros/server_user.c
+index fc65ad7..a28e17f 100644
+--- a/dlls/ntdll/aros/server_user.c
++++ b/dlls/ntdll/aros/server_user.c
+@@ -119,6 +119,21 @@ int wine_aros_user_clients_destroy(struct wine_aros_users *s)
+         if(e->client && wine_aros_user_free(s,handle_of(e),e->type))ok=0;
+     return ok && !s->clients;
+ }
++static uint32_t get32(const unsigned char *p)
++{uint32_t n=0;for(unsigned i=0;i<4;++i)n|=(uint32_t)p[i]<<(8*i);return n;}
++uint32_t wine_aros_user_client_execute(struct wine_aros_users *s,uint32_t pid,uint32_t tid,
++    const unsigned char *req,size_t size,unsigned char *reply,size_t capacity,size_t *written)
++{
++    if(!s || !s->shared || !pid || !tid || !req || !reply || !written ||
++       size!=64 || capacity!=64 || get32(req+4) || get32(req+8))return INVALID;
++    uint32_t op=get32(req),status,h=0;
++    uint16_t type=(uint16_t)(req[12]|((uint16_t)req[13]<<8));
++    if(op!=277 && op!=278)return 0xc00000bbu;
++    memset(reply,0,64);
++    if(op==277){status=wine_aros_user_client_alloc(s,type,pid,tid,&h);if(!status)put32(reply+8,h);}
++    else status=wine_aros_user_client_free(s,get32(req+16),type);
++    put32(reply,status);*written=64;return 0;
++}
+ int wine_aros_users_destroy(struct wine_aros_users *s)
+ {
+     if(!s || !s->shared)return 0;
+diff --git a/dlls/ntdll/aros/server_user.h b/dlls/ntdll/aros/server_user.h
+index 98500cf..ac4008c 100644
+--- a/dlls/ntdll/aros/server_user.h
++++ b/dlls/ntdll/aros/server_user.h
+@@ -28,6 +28,9 @@ uint32_t wine_aros_user_client_alloc(struct wine_aros_users *,uint16_t type,
+     uint32_t pid,uint32_t tid,uint32_t *handle);
+ uint32_t wine_aros_user_client_free(struct wine_aros_users *,uint32_t handle,uint16_t type);
+ int wine_aros_user_clients_destroy(struct wine_aros_users *);
++/* pid/tid must be resolved by the controller from its native channel registry. */
++uint32_t wine_aros_user_client_execute(struct wine_aros_users *,uint32_t pid,uint32_t tid,
++    const unsigned char *request,size_t size,unsigned char *reply,size_t capacity,size_t *written);
+ /* Stopped clients only. Revoke entries; owners/payloads remain caller-owned. */
+ int wine_aros_users_destroy(struct wine_aros_users *);
+ #endif
+diff --git a/dlls/ntdll/aros/tests/server-user-layout.c b/dlls/ntdll/aros/tests/server-user-layout.c
+index f4e4aa6..1120276 100644
+--- a/dlls/ntdll/aros/tests/server-user-layout.c
++++ b/dlls/ntdll/aros/tests/server-user-layout.c
+@@ -20,3 +20,11 @@ _Static_assert(FIRST_USER_HANDLE==WINE_AROS_USER_FIRST,"first");
+ _Static_assert(MAX_USER_HANDLES==WINE_AROS_USER_MAX,"count");
+ _Static_assert(sizeof(session_shm_t)==WINE_AROS_SESSION_HEADER_SIZE,"session table");
+ _Static_assert(NTUSER_OBJ_WINDOW==1,"window type");
++
++_Static_assert(REQ_alloc_user_handle==277 && REQ_free_user_handle==278,"USER opcodes");
++_Static_assert(offsetof(struct alloc_user_handle_request,type)==12,"alloc type");
++_Static_assert(offsetof(struct alloc_user_handle_reply,handle)==8,"alloc reply");
++_Static_assert(offsetof(struct free_user_handle_request,type)==12,"free type");
++_Static_assert(offsetof(struct free_user_handle_request,handle)==16,"free handle");
++_Static_assert(NTUSER_OBJ_MENU==2 && NTUSER_OBJ_ICON==3 && NTUSER_OBJ_WINPOS==4 &&
++ NTUSER_OBJ_ACCEL==8 && NTUSER_OBJ_IMC==17 && NTUSER_OBJ_HOOK==15,"client types");
+diff --git a/dlls/ntdll/aros/tests/server_user.c b/dlls/ntdll/aros/tests/server_user.c
+index cae749a..7168b43 100644
+--- a/dlls/ntdll/aros/tests/server_user.c
++++ b/dlls/ntdll/aros/tests/server_user.c
+@@ -30,6 +30,17 @@ int main(void)
+ {
+     struct backing b={0};struct wine_aros_shared_objects shared={0};struct wine_aros_users users={0};
+     setup(&b,&shared,&users);
++    unsigned char req[64]={21,1},reply[64];size_t written=999;
++    req[12]=3;
++    assert(!wine_aros_user_client_execute(&users,1,19,req,64,reply,64,&written));
++    assert(written==64 && !get64(reply) && get64(reply+8)==0x10020);
++    req[0]=22;req[16]=0x20;req[18]=1;
++    assert(!wine_aros_user_client_execute(&users,1,19,req,64,reply,64,&written));
++    assert(!get64(reply) && !users.clients);
++    assert(!wine_aros_user_client_execute(&users,1,19,req,64,reply,64,&written));
++    assert((uint32_t)get64(reply)==0xc0000008u);
++    assert(wine_aros_user_client_execute(&users,1,19,req,63,reply,64,&written)==0xc000000du);
++    assert(wine_aros_users_destroy(&users));assert(wine_aros_users_init(&users,&shared));
+     uint32_t client=0,stale=0;
+     assert(wine_aros_user_client_alloc(&users,1,1,19,&client)==0xc000000du);
+     assert(wine_aros_user_client_alloc(&users,15,1,19,&client)==0xc000000du);
+-- 
+2.54.0 (Apple Git-157)
+

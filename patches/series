@@ -64,3 +64,5 @@
 0063-ntdll-aros-registry-links.patch
 0064-ntdll-aros-registry-value-delete.patch
 0065-ntdll-aros-monitor-topology.patch
+0066-ntdll-aros-client-user-identities.patch
+0067-ntdll-aros-client-user-wire.patch

@@ -702,3 +702,13 @@ desktop constructors, win32u/sysparams.c producer, monitor_info and desktop_shm_
 layouts. Storage and serials are owned native state with failure-aware shared
 publication. No external patch imported and no upstream submission. Wine's
 monitor data is distinct from native hardware discovery/presentation.
+
+
+## Client-owned USER identities
+
+Patches0066/0067 are John Knipper's LGPL-2.1-or-later backend extensions.
+Contracts inspected in pinned server/user.c allocation/free/process cleanup,
+include/ntuser.h object types and wine/server_protocol.h layouts. Client entries
+share the existing allocator and owned token lifetime; no upstream code or
+external patch copied and no upstream submission. Generic window/hook allocation
+is refused to preserve native typed owner integrity.
