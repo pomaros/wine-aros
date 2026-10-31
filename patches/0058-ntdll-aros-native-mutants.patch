@@ -1,0 +1,761 @@
+From 549b5c6baed9b4aed64521fbaa8722f70a7f4099 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 23:25:51 +0100
+Subject: [PATCH] ntdll: own named mutants and commit ownership-aware native
+ waits
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S      |  84 ++++++++++
+ dlls/ntdll/aros/mutant.c              | 218 ++++++++++++++++++++++++++
+ dlls/ntdll/aros/mutant.h              |  27 ++++
+ dlls/ntdll/aros/namespace.c           |  18 +++
+ dlls/ntdll/aros/namespace.h           |   4 +
+ dlls/ntdll/aros/server_queue.c        |   9 +-
+ dlls/ntdll/aros/server_queue.h        |   3 +-
+ dlls/ntdll/aros/tests/mutant-layout.c |  13 ++
+ dlls/ntdll/aros/tests/mutant.c        |  72 +++++++++
+ dlls/ntdll/aros/tests/server_queue.c  |   6 +-
+ dlls/ntdll/aros/wait.c                |  59 +++++--
+ dlls/ntdll/aros/wait.h                |   5 +-
+ dlls/ntdll/aros/waitable.h            |  18 +++
+ 13 files changed, 518 insertions(+), 18 deletions(-)
+ create mode 100644 dlls/ntdll/aros/mutant.c
+ create mode 100644 dlls/ntdll/aros/mutant.h
+ create mode 100644 dlls/ntdll/aros/tests/mutant-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/mutant.c
+ create mode 100644 dlls/ntdll/aros/waitable.h
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index a50a51f..5fa6073 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -231,6 +231,60 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_atom_query:
++    cmp x8, #0x20 /* NtReleaseMutant: copied optional LONG previous state */
++    b.ne .Laros_not_mutant_release
++    str x1, [sp, #48]
++    mov x10, #25
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_mutant_release:
++    cmp x8, #0xc5 /* NtQueryMutant: exact basic-information structure */
++    b.ne .Laros_not_mutant_query
++    stp x2, x4, [sp, #48]
++    uxtw x10, w1
++    str x10, [x20, #40]
++    uxtw x10, w3
++    str x10, [x20, #56]
++    mov x10, #26
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_mutant_query:
++    cmp x8, #0x7e
++    b.eq .Laros_mutant_name
++    cmp x8, #0xb4
++    b.ne .Laros_not_mutant_name
++.Laros_mutant_name:
++    cbz x0, 7f
++    str xzr, [x0] /* Wine clears create/open output even on failure. */
++    stp x0, xzr, [sp, #48]
++    uxtw x10, w1
++    str x10, [x20, #40]
++    cmp x8, #0x7e
++    uxtb w10, w3
++    csel x10, x10, xzr, eq
++    str x10, [x20, #56]
++    cbnz x2, .Laros_mutant_attributes
++    cmp x8, #0xb4
++    b.eq 7f
++    mov x10, #0
++    mov x12, #0
++    b .Laros_name_length_ready
++.Laros_mutant_attributes:
++    ldr w10, [x2]
++    cmp w10, #48
++    b.ne 10f
++    ldr x10, [x2, #32]
++    ldr x11, [x2, #40]
++    orr x10, x10, x11
++    cbnz x10, 10f
++    ldr x10, [x2, #8]
++    ldr w11, [x2, #24]
++    stp x10, x11, [x20, #96]
++    ldr x12, [x2, #16]
++    cbnz x12, .Laros_name_begin
++    mov x10, #0
++    b .Laros_name_length_ready
++.Laros_not_mutant_name:
+     cmp x8, #0x36 /* NtQuerySystemInformation: buffer=x1, optional ULONG length=x3 */
+     b.ne .Laros_not_system
+     stp x1, x3, [sp, #48]
+@@ -1139,6 +1193,21 @@ __wine_aros_dispatcher:
+     add x14, x14, #1
+     b .Laros_system_copy
+ .Laros_not_system_reply:
++    cmp x8, #0x20
++    b.ne .Laros_not_mutant_release_reply
++    ldr x12, [sp, #48]
++    cbz x12, 4f
++    ldr x10, [x20, #16]
++    cbz x10, 4f
++    ldr w10, [x20, #8]
++    str w10, [x12]
++    b 4f
++.Laros_not_mutant_release_reply:
++    cmp x8, #0xc5
++    b.ne .Laros_not_mutant_query_reply
++    cbz w0, .Laros_system_reply
++    b 4f
++.Laros_not_mutant_query_reply:
+     cmp x8, #0xbf
+     b.ne .Laros_not_atom_reply
+     ldr x10, [sp, #216]
+@@ -1156,6 +1225,10 @@ __wine_aros_dispatcher:
+     str w10, [x13]
+     b .Laros_value_reply_setup
+ .Laros_not_atom_reply:
++    cmp x8, #0x7e
++    b.eq .Laros_name_reply
++    cmp x8, #0xb4
++    b.eq .Laros_name_reply
+     cmp x8, #0x60
+     b.eq .Laros_name_reply
+     cmp x8, #0x58
+@@ -1186,6 +1259,17 @@ __wine_aros_dispatcher:
+     str x10, [sp, #216]
+     b .Laros_name_fragment
+ .Laros_name_complete:
++    cmp x8, #0x7e
++    b.eq .Laros_mutant_handle_reply
++    cmp x8, #0xb4
++    b.ne .Laros_not_mutant_handle_reply
++.Laros_mutant_handle_reply:
++    tbnz w0, #31, 4f
++    ldr x12, [sp, #48]
++    ldr x10, [x20, #8]
++    str x10, [x12]
++    b 4f
++.Laros_not_mutant_handle_reply:
+     cmp x8, #0x60
+     b.eq 4f
+     cmp x8, #0x17
+diff --git a/dlls/ntdll/aros/mutant.c b/dlls/ntdll/aros/mutant.c
+new file mode 100644
+index 0000000..9bba52a
+--- /dev/null
++++ b/dlls/ntdll/aros/mutant.c
+@@ -0,0 +1,218 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "mutant.h"
++#include <stdlib.h>
++#include <string.h>
++#define INVALID 0xc000000du
++#define BAD_HANDLE 0xc0000008u
++#define DENIED 0xc0000022u
++#define NO_MEMORY 0xc0000017u
++#define PENDING 0x103u
++#define ABANDONED 0x80u
++#define ALL_ACCESS 0x1f0001u
++struct wine_aros_mutant {
++    struct wine_aros_mutant *next;struct wine_aros_mutants *manager;
++    uint64_t owner;unsigned recursion,refs,handles,abandoned;
++    size_t length;unsigned char *name;
++};
++struct mutant_handle {struct wine_aros_mutant *mutant;uint32_t access;};
++static uint64_t get(const unsigned char *p){uint64_t n=0;for(unsigned i=0;i<8;++i)n|=(uint64_t)p[i]<<(8*i);return n;}
++static void put(unsigned char *p,uint64_t n){for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(8*i));}
++static struct wine_aros_handles *table(struct wine_aros_mutants *s){return s->threads->handles;}
++static uint64_t identity(struct wine_aros_mutants *s,uint64_t channel)
++{
++    struct wine_aros_thread *t=wine_aros_thread_by_channel(s->threads,channel);struct wine_aros_thread_info info;
++    return t && wine_aros_thread_snapshot(t,&info) && !info.exited?info.thread_id:0;
++}
++static void drop(void *opaque)
++{
++    struct wine_aros_mutant *m=opaque;if(--m->refs)return;
++    struct wine_aros_mutants *s=m->manager;struct wine_aros_mutant **p=&s->head;
++    while(*p!=m)p=&(*p)->next;*p=m->next;--s->live;s->name_bytes-=m->length;free(m->name);free(m);
++}
++static void close_handle(void *opaque)
++{struct mutant_handle *h=opaque;--h->mutant->handles;drop(h->mutant);free(h);}
++static uint32_t access_mask(uint32_t *mask)
++{
++    uint32_t a=*mask;
++    if(a&0x80000000u)a=(a&~0x80000000u)|0x20001u;
++    if(a&0x40000000u)a=(a&~0x40000000u)|0x20000u;
++    if(a&0x20000000u)a=(a&~0x20000000u)|0x120000u;
++    if(a&0x10000000u)a=(a&~0x10000000u)|ALL_ACCESS;
++    if(a&0x02000000u)a=(a&~0x02000000u)|ALL_ACCESS;
++    if(a&~ALL_ACCESS)return DENIED;*mask=a;return 0;
++}
++static uint32_t make_handle(struct wine_aros_mutants *s,struct wine_aros_mutant *m,uint32_t access,uint64_t *out)
++{
++    if(m->refs==UINT32_MAX || m->handles==UINT32_MAX)return NO_MEMORY;
++    struct mutant_handle *h=malloc(sizeof(*h));if(!h)return NO_MEMORY;
++    h->mutant=m;h->access=access;++m->refs;++m->handles;
++    uint64_t id=wine_aros_handle_add(table(s),WINE_AROS_MUTANT,h,close_handle);
++    if(!id){close_handle(h);return NO_MEMORY;}*out=id;return 0;
++}
++int wine_aros_mutants_init(struct wine_aros_mutants *s,struct wine_aros_threads *threads,struct wine_aros_namespace *ns,const struct wine_aros_atoms *atoms)
++{
++    if(!s || s->threads || s->head || !threads || !ns || threads->handles!=ns->handles || !atoms || !atoms->lower)return 0;
++    s->threads=threads;s->namespace=ns;s->lower=atoms->lower;return 1;
++}
++static int equal(struct wine_aros_mutants *s,const struct wine_aros_mutant *m,const unsigned char *name,size_t length,int fold)
++{
++    if(m->length!=length || !length)return 0;
++    for(size_t i=0;i<length;i+=2){unsigned a=m->name[i]|(unsigned)m->name[i+1]<<8,b=name[i]|(unsigned)name[i+1]<<8;
++        if((fold?s->lower[a]:a)!=(fold?s->lower[b]:b))return 0;}return 1;
++}
++uint32_t wine_aros_mutant_create(struct wine_aros_mutants *s,uint64_t channel,uint32_t access,unsigned initial,
++    const unsigned char *name,size_t length,unsigned flags,int open,uint64_t *out)
++{
++    if(!s || !s->threads || !out || length>65534 || (length&1) || (length && !name) || flags&~0xc2u)return INVALID;
++    uint64_t tid=identity(s,channel);if(!tid)return 0xc000000bu;
++    uint32_t status=access_mask(&access);if(status)return status;
++    struct wine_aros_mutant *m=s->head;while(m && (!m->handles || !equal(s,m,name,length,!!(flags&0x40))))m=m->next;
++    if(m && !open && !(flags&0x80))return 0xc0000035u;
++    if(!m && open)return 0xc0000034u;
++    int created=!m;
++    if(created) {
++        if(s->live>=4096 || length>1048576-s->name_bytes)return NO_MEMORY;
++        if(!(m=calloc(1,sizeof(*m))))return NO_MEMORY;
++        if(length && !(m->name=malloc(length))){free(m);return NO_MEMORY;}
++        if(length)memcpy(m->name,name,length);
++        m->length=length;m->manager=s;m->refs=1;m->next=s->head;s->head=m;++s->live;s->name_bytes+=length;
++    }
++    status=make_handle(s,m,access,out);
++    if(!status && created && initial){m->owner=tid;m->recursion=1;++m->refs;}
++    if(created)drop(m);
++    return status?status:(!created && !open?0x40000000u:0);
++}
++static uint32_t probe(void *opaque,uint64_t channel,unsigned prior)
++{
++    struct wine_aros_mutant *m=opaque;uint64_t tid=identity(m->manager,channel);if(!tid)return 0xc000000bu;
++    if(m->owner && m->owner!=tid)return PENDING;
++    if(prior>INT32_MAX-1 || m->recursion>(unsigned)INT32_MAX-1-prior)return 0xc0000191u;
++    if(!m->owner && m->refs==UINT32_MAX)return NO_MEMORY;
++    return m->abandoned?ABANDONED:0;
++}
++static uint32_t commit(void *opaque,uint64_t channel)
++{
++    struct wine_aros_mutant *m=opaque;uint32_t status=probe(m,channel,0);if(status && status!=ABANDONED)return status;
++    if(!m->owner){m->owner=identity(m->manager,channel);++m->refs;}
++    ++m->recursion;m->abandoned=0;return status;
++}
++uint32_t wine_aros_mutant_wait(void *opaque,uint64_t handle,struct wine_aros_waitable *out)
++{
++    struct wine_aros_mutants *s=opaque;if(!s || !s->threads || !out)return BAD_HANDLE;
++    struct mutant_handle *h=wine_aros_handle_get(table(s),handle,WINE_AROS_MUTANT);if(!h)return BAD_HANDLE;
++    if(!(h->access&0x100000u))return DENIED;if(h->mutant->refs==UINT32_MAX)return NO_MEMORY;
++    struct wine_aros_waitable cap={h->mutant,probe,commit,drop};++h->mutant->refs;*out=cap;return 0;
++}
++uint32_t wine_aros_mutant_release(struct wine_aros_mutants *s,uint64_t channel,uint64_t handle,int32_t *previous)
++{
++    uint64_t tid=identity(s,channel);if(!tid)return 0xc000000bu;
++    struct mutant_handle *h=wine_aros_handle_get(table(s),handle,WINE_AROS_MUTANT);if(!h)return BAD_HANDLE;
++    struct wine_aros_mutant *m=h->mutant;if(previous)*previous=1-(int32_t)m->recursion;
++    if(!m->owner || m->owner!=tid)return 0xc0000046u;
++    if(!--m->recursion){m->owner=0;drop(m);}return 0;
++}
++uint32_t wine_aros_mutant_query(struct wine_aros_mutants *s,uint64_t channel,uint64_t handle,unsigned char info[8])
++{
++    uint64_t tid=identity(s,channel);if(!tid)return 0xc000000bu;
++    struct mutant_handle *h=wine_aros_handle_get(table(s),handle,WINE_AROS_MUTANT);if(!h)return BAD_HANDLE;
++    if(!(h->access&1))return DENIED;
++    int32_t count=1-(int32_t)h->mutant->recursion;memset(info,0,8);memcpy(info,&count,4);
++    info[4]=h->mutant->owner==tid;info[5]=(unsigned char)h->mutant->abandoned;return 0;
++}
++void wine_aros_mutants_abandon(struct wine_aros_mutants *s,uint64_t channel)
++{
++    uint64_t tid=identity(s,channel);if(!tid)return;
++    struct wine_aros_mutant *m=s->head,*next;
++    while(m){next=m->next;if(m->owner==tid){m->owner=0;m->recursion=0;m->abandoned=1;drop(m);}m=next;}
++}
++int wine_aros_mutants_destroy(struct wine_aros_mutants *s)
++{
++    if(!s || !s->threads)return 0;
++    for(struct wine_aros_mutant *m=s->head;m;m=m->next)if(m->refs!=m->handles+!!m->owner)return 0;
++    wine_aros_handles_close_type(table(s),WINE_AROS_MUTANT);
++    while(s->head){struct wine_aros_mutant *m=s->head;if(!m->owner)return 0;m->owner=0;m->recursion=0;drop(m);}
++    int ok=!s->live && !s->name_bytes;memset(s,0,sizeof(*s));return ok;
++}
++
++static uint32_t resolve(struct wine_aros_mutants *s,const struct wine_aros_name *in,unsigned char **out,size_t *length)
++{
++    uint64_t root=in->header[12],flags=in->header[13];size_t n=in->length;
++    if(n>65534 || (n&1) || (n && !in->bytes))return INVALID;
++    if(!n){if(root || in->header[1]==0xb4)return 0xc0000033u;*out=NULL;*length=0;return 0;}
++    char *prefix=NULL;uint32_t status=0;size_t pre=0;
++    if(root) {
++        status=wine_aros_namespace_directory_name(s->namespace,root,2,&prefix);if(status)return status;
++        if(in->bytes[0]=='\\' && !in->bytes[1]){free(prefix);return 0xc000003bu;}
++        pre=strlen(prefix);if(pre>1)++pre;
++    } else if(in->bytes[0]!='\\' || in->bytes[1])return 0xc000003bu;
++    if(pre*2+n>65534){free(prefix);return 0xc0000106u;}
++    size_t total=pre*2+n;unsigned char *name=malloc(total);if(!name){free(prefix);return NO_MEMORY;}
++    if(prefix) {
++        size_t z=strlen(prefix);for(size_t i=0;i<z;++i){name[i*2]=(unsigned char)prefix[i];name[i*2+1]=0;}
++        if(pre>z){name[z*2]='\\';name[z*2+1]=0;}
++    }
++    memcpy(name+pre*2,in->bytes,n);free(prefix);
++    size_t last=0;
++    for(size_t i=0;i<total;i+=2) {
++        unsigned c=name[i]|(unsigned)name[i+1]<<8;
++        if(!c){free(name);return 0xc0000033u;}
++        if(c=='\\'){if(i && last==i-2){free(name);return 0xc000003bu;}last=i;}
++    }
++    if(last+2==total){free(name);return 0xc0000033u;}
++    size_t plen=last?last/2:1;char *parent=malloc(plen+1);if(!parent){free(name);return NO_MEMORY;}
++    for(size_t i=0;i<plen;++i) {
++        unsigned c=name[i*2]|(unsigned)name[i*2+1]<<8;
++        if(c>=128){free(parent);free(name);return 0xc00000bbu;}parent[i]=(char)c;
++    }
++    parent[plen]=0;status=wine_aros_namespace_directory_access(s->namespace,parent,!!(flags&0x40),2);
++    struct wine_aros_mutant *m=s->head;while(m && (!m->handles || !equal(s,m,name,total,!!(flags&0x40))))m=m->next;
++    if(!status && !m && in->header[1]==0x7e) {
++        status=wine_aros_namespace_directory_access(s->namespace,parent,!!(flags&0x40),4);
++        if(!status && root) {
++            char *check=NULL;status=wine_aros_namespace_directory_name(s->namespace,root,4,&check);free(check);
++        }
++    }
++    free(parent);
++    if(status){free(name);return status;}
++    char *ascii=malloc(total/2+1);if(!ascii){free(name);return NO_MEMORY;}
++    int is_ascii=1;for(size_t i=0;i<total/2;++i) {
++        unsigned c=name[i*2]|(unsigned)name[i*2+1]<<8;if(c>=128){is_ascii=0;break;}ascii[i]=(char)c;
++    }
++    ascii[total/2]=0;
++    if(is_ascii && wine_aros_namespace_exists(s->namespace,ascii,!!(flags&0x40)))status=0xc0000024u;
++    free(ascii);if(status){free(name);return status;}*out=name;*length=total;return 0;
++}
++void wine_aros_mutants_named(struct wine_aros_mutants *s,uint64_t channel,const struct wine_aros_name *in,unsigned char reply[256])
++{
++    memset(reply,0,256);uint32_t status=INVALID;uint64_t handle=0;unsigned char *name=NULL;size_t length=0;
++    if(!s || !s->threads || !in || in->header[0]!=3 || in->header[2]!=6 ||
++       (in->header[1]!=0x7e && in->header[1]!=0xb4))goto done;
++    if(!in->header[4] || in->header[4]>UINT64_MAX-8){status=0xc0000005u;goto done;}
++    if(in->header[5]>UINT32_MAX || (in->header[13]&~UINT64_C(0xc2)))goto done;
++    status=resolve(s,in,&name,&length);
++    if(!status)status=wine_aros_mutant_create(s,channel,(uint32_t)in->header[5],!!in->header[7],name,length,(unsigned)in->header[13],in->header[1]==0xb4,&handle);
++    if(!(status&0x80000000u))put(reply+8,handle);
++done:free(name);put(reply,status);
++}
++static int range(uint64_t p,unsigned n){return p && p<=UINT64_MAX-n;}
++void wine_aros_mutants_dispatch(struct wine_aros_mutants *s,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t w[9];for(unsigned i=0;i<9;++i)w[i]=get(packet+8*i);memset(packet,0,256);uint32_t status=INVALID;
++    if(!s || !s->threads || w[0]!=3)goto done;
++    if(w[1]==0x20 && w[2]==25) {
++        if(w[5] && !range(w[5],4)){status=0xc0000005u;goto done;}
++        int32_t previous=1;status=wine_aros_mutant_release(s,channel,w[4],&previous);
++        put(packet+8,(uint32_t)previous);put(packet+16,!!w[5]);
++    } else if(w[1]==0xc5 && w[2]==26) {
++        if((uint32_t)w[5]){status=0xc0000003u;goto done;}
++        if((uint32_t)w[7]!=8){status=0xc0000004u;goto done;}
++        unsigned char info[8];status=wine_aros_mutant_query(s,channel,w[4],info);
++        if(!status) {
++            if(!range(w[6],8) || (w[8] && !range(w[8],4))){status=0xc0000005u;goto done;}
++            if(w[8] && w[6]<w[8]+4 && w[8]<w[6]+8){status=INVALID;goto done;}
++            put(packet+8,8);put(packet+16,8);memcpy(packet+24,info,8);
++        }
++    }
++done:put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/mutant.h b/dlls/ntdll/aros/mutant.h
+new file mode 100644
+index 0000000..2bdba07
+--- /dev/null
++++ b/dlls/ntdll/aros/mutant.h
+@@ -0,0 +1,27 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_MUTANT_H
++#define WINE_AROS_MUTANT_H
++#include "thread.h"
++#include "namespace.h"
++#include "server_atoms.h"
++#include "waitable.h"
++#define WINE_AROS_MUTANT 12
++struct wine_aros_mutant;
++struct wine_aros_mutants {
++    struct wine_aros_threads *threads;
++    struct wine_aros_namespace *namespace;
++    const uint16_t *lower;
++    struct wine_aros_mutant *head;
++    unsigned live;size_t name_bytes;
++};
++int wine_aros_mutants_init(struct wine_aros_mutants *,struct wine_aros_threads *,struct wine_aros_namespace *,const struct wine_aros_atoms *);
++uint32_t wine_aros_mutant_create(struct wine_aros_mutants *,uint64_t channel,uint32_t access,unsigned initial,const unsigned char *absolute_name,size_t length,unsigned flags,int open,uint64_t *handle);
++uint32_t wine_aros_mutant_release(struct wine_aros_mutants *,uint64_t channel,uint64_t handle,int32_t *previous);
++uint32_t wine_aros_mutant_query(struct wine_aros_mutants *,uint64_t channel,uint64_t handle,unsigned char info[8]);
++uint32_t wine_aros_mutant_wait(void *,uint64_t handle,struct wine_aros_waitable *);
++void wine_aros_mutants_abandon(struct wine_aros_mutants *,uint64_t channel);
++int wine_aros_mutants_destroy(struct wine_aros_mutants *);
++void wine_aros_mutants_named(struct wine_aros_mutants *,uint64_t,const struct wine_aros_name *,unsigned char reply[256]);
++void wine_aros_mutants_dispatch(struct wine_aros_mutants *,uint64_t,unsigned char packet[256]);
++#endif
+diff --git a/dlls/ntdll/aros/namespace.c b/dlls/ntdll/aros/namespace.c
+index e1f5927..a2475ea 100644
+--- a/dlls/ntdll/aros/namespace.c
++++ b/dlls/ntdll/aros/namespace.c
+@@ -99,3 +99,21 @@ uint32_t wine_aros_namespace_check_directory(struct wine_aros_namespace *ns,uint
+     if(access&~d->access)return 0xc0000022u;
+     return 0;
+ }
++
++uint32_t wine_aros_namespace_directory_name(struct wine_aros_namespace *ns,uint64_t id,uint32_t access,char **out)
++{
++    if(!ns || !ns->handles || !out)return 0xc000000du;
++    struct directory *d=wine_aros_handle_get(ns->handles,id,WINE_AROS_OBJECT_DIRECTORY);
++    if(!d)return 0xc0000008u;if(access&~d->access)return 0xc0000022u;
++    size_t n=strlen(d->node->path)+1;char *p=malloc(n);if(!p)return 0xc0000017u;
++    memcpy(p,d->node->path,n);*out=p;return 0;
++}
++uint32_t wine_aros_namespace_directory_access(struct wine_aros_namespace *ns,const char *path,int fold,uint32_t access)
++{
++    if(!ns || !ns->handles || !path)return 0xc000000du;
++    struct wine_aros_namespace_node *n=find(ns,path,fold);
++    if(!n)return 0xc000003au;if(n->section)return 0xc0000024u;
++    return access&~n->access?0xc0000022u:0;
++}
++int wine_aros_namespace_exists(struct wine_aros_namespace *ns,const char *path,int fold)
++{return ns && path && find(ns,path,fold)!=NULL;}
+diff --git a/dlls/ntdll/aros/namespace.h b/dlls/ntdll/aros/namespace.h
+index 68fec03..b1f0cd2 100644
+--- a/dlls/ntdll/aros/namespace.h
++++ b/dlls/ntdll/aros/namespace.h
+@@ -15,6 +15,10 @@ int wine_aros_namespace_init(struct wine_aros_namespace *,struct wine_aros_handl
+ int wine_aros_namespace_directory(struct wine_aros_namespace *,const char *,uint32_t access);
+ int wine_aros_namespace_section(struct wine_aros_namespace *,const char *,struct wine_aros_section *,uint32_t access);
+ uint32_t wine_aros_namespace_check_directory(struct wine_aros_namespace *,uint64_t,const char *,uint32_t);
++/* Copied real directory path for other native object providers. */
++uint32_t wine_aros_namespace_directory_name(struct wine_aros_namespace *,uint64_t,uint32_t access,char **);
++uint32_t wine_aros_namespace_directory_access(struct wine_aros_namespace *,const char *,int fold,uint32_t access);
++int wine_aros_namespace_exists(struct wine_aros_namespace *,const char *,int fold);
+ void wine_aros_namespace_dispatch(struct wine_aros_namespace *,const struct wine_aros_name *,unsigned char reply[256]);
+ void wine_aros_namespace_destroy(struct wine_aros_namespace *);
+ #endif
+diff --git a/dlls/ntdll/aros/server_queue.c b/dlls/ntdll/aros/server_queue.c
+index b0763e7..74bb0f5 100644
+--- a/dlls/ntdll/aros/server_queue.c
++++ b/dlls/ntdll/aros/server_queue.c
+@@ -114,14 +114,19 @@ int wine_aros_queues_destroy(struct wine_aros_queues *s)
+     s->desktops->switch_opaque=NULL;s->desktops->switch_input=NULL;
+     memset(s,0,sizeof(*s));return ok;
+ }
+-uint32_t wine_aros_queue_wait(void *opaque,uint64_t handle,struct wine_aros_event **out)
++static uint32_t event_probe(void *opaque,uint64_t channel,unsigned prior)
++{(void)channel;(void)prior;return wine_aros_event_ready(opaque)?0:0x103u;}
++static uint32_t event_commit(void *opaque,uint64_t channel)
++{(void)channel;return wine_aros_event_consume(opaque)?0:UINT32_MAX;}
++static void event_release(void *opaque){wine_aros_event_release(opaque);}
++uint32_t wine_aros_queue_wait(void *opaque,uint64_t handle,struct wine_aros_waitable *out)
+ {
+     struct wine_aros_queues *s=opaque;
+     if(!s || !s->desktops || !out || s->failed || store(s)->poisoned)return BAD_HANDLE;
+     struct wine_aros_queue *q=wine_aros_handle_get(handles(s),handle,WINE_AROS_MESSAGE_QUEUE);
+     if(!q || q->owner!=s)return BAD_HANDLE;
+     if(!wine_aros_event_retain(q->event))return NO_MEMORY;
+-    *out=q->event;return 0;
++    struct wine_aros_waitable cap={q->event,event_probe,event_commit,event_release};*out=cap;return 0;
+ }
+ uint32_t wine_aros_queue_bits(struct wine_aros_queues *s,uint64_t channel,uint32_t set,uint32_t clear)
+ {
+diff --git a/dlls/ntdll/aros/server_queue.h b/dlls/ntdll/aros/server_queue.h
+index e8a05b6..4aa9cf9 100644
+--- a/dlls/ntdll/aros/server_queue.h
++++ b/dlls/ntdll/aros/server_queue.h
+@@ -4,6 +4,7 @@
+ #define WINE_AROS_SERVER_QUEUE_H
+ #include "server_desktop.h"
+ #include "event.h"
++#include "waitable.h"
+ struct wine_aros_queue;
+ struct wine_aros_queues {
+     struct wine_aros_desktops *desktops;
+@@ -17,7 +18,7 @@ int wine_aros_queues_init(struct wine_aros_queues *,struct wine_aros_desktops *,
+ int wine_aros_queues_forget(struct wine_aros_queues *,uint64_t channel);
+ int wine_aros_queues_destroy(struct wine_aros_queues *);
+ /* Additional typed native waitable handle for the existing real wait coordinator. */
+-uint32_t wine_aros_queue_wait(void *,uint64_t,struct wine_aros_event **);
++uint32_t wine_aros_queue_wait(void *,uint64_t,struct wine_aros_waitable *);
+ /* Serialized native producer bookkeeping; callers must own the actual source
+  * of these bits. This does not enqueue or manufacture a Windows message. */
+ uint32_t wine_aros_queue_bits(struct wine_aros_queues *,uint64_t channel,uint32_t set,uint32_t clear);
+diff --git a/dlls/ntdll/aros/tests/mutant-layout.c b/dlls/ntdll/aros/tests/mutant-layout.c
+new file mode 100644
+index 0000000..9af6828
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/mutant-layout.c
+@@ -0,0 +1,13 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#include <stdarg.h>
++#include <stddef.h>
++#include <ntstatus.h>
++#define WIN32_NO_STATUS
++#include <windows.h>
++#include <winternl.h>
++_Static_assert(sizeof(MUTANT_BASIC_INFORMATION)==8 && offsetof(MUTANT_BASIC_INFORMATION,CurrentCount)==0 && offsetof(MUTANT_BASIC_INFORMATION,OwnedByCaller)==4 && offsetof(MUTANT_BASIC_INFORMATION,AbandonedState)==5,"mutant query ABI");
++_Static_assert(MUTANT_ALL_ACCESS==0x1f0001 && MUTANT_QUERY_STATE==1 && MutantBasicInformation==0,"mutant constants");
++_Static_assert(STATUS_MUTANT_NOT_OWNED==0xc0000046 && STATUS_MUTANT_LIMIT_EXCEEDED==0xc0000191 && STATUS_ABANDONED_WAIT_0==0x80,"mutant statuses");
++
+diff --git a/dlls/ntdll/aros/tests/mutant.c b/dlls/ntdll/aros/tests/mutant.c
+new file mode 100644
+index 0000000..7a67687
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/mutant.c
+@@ -0,0 +1,72 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define main desktop_test_main
++#include "server_desktop.c"
++#undef main
++#include "../mutant.h"
++#include "../wait.h"
++static uint64_t clock_value=100;static unsigned wakes;
++static uint64_t clock_us(void *unused){(void)unused;return clock_value;}
++static int wake(void *unused,uint64_t channel){(void)unused;assert(channel==11 || channel==22);++wakes;return 1;}
++static uint64_t wait_begin(struct wine_aros_waits *w,uint64_t channel,const uint64_t *handles,unsigned count,int all,uint32_t expected)
++{
++ uint64_t p[32]={3,count==1?4:0x5b,19,0};p[4]=count;p[5]=all;p[9]=channel;p[10]=5;
++ for(unsigned i=0;i<count;++i)p[16+i]=handles[i];assert(wine_aros_waits_dispatch(w,channel,(void *)p) && p[0]==expected);return p[1];
++}
++static void collect(struct wine_aros_waits *w,uint64_t channel,uint64_t id,uint32_t expected)
++{uint64_t p[32]={3,4,19,1};p[9]=channel;p[11]=id;assert(wine_aros_waits_dispatch(w,channel,(void *)p) && p[0]==expected);}
++static uint32_t named(struct wine_aros_mutants *s,uint64_t channel,unsigned op,uint64_t root,const unsigned char *text,size_t length,unsigned flags,unsigned owned,uint64_t *out)
++{
++ struct wine_aros_name n={0};n.header[0]=3;n.header[1]=op;n.header[2]=6;n.header[4]=0x1000;n.header[5]=0x1f0001;
++ n.header[7]=owned;n.header[12]=root;n.header[13]=flags;n.header[14]=length;n.length=length;n.bytes=(unsigned char *)text;
++ unsigned char reply[256];wine_aros_mutants_named(s,channel,&n,reply);*out=get64(reply+8);return get(reply);
++}
++int main(int argc,char **argv)
++{
++ assert(argc==2);nls_path=argv[1];struct fixture f;init(&f);
++ struct wine_aros_mutants m={0};assert(wine_aros_mutants_init(&m,&f.threads,&f.ns,&f.atoms));
++ struct wine_aros_events events={0};assert(wine_aros_events_init(&events,&f.handles));
++ struct wine_aros_waits waits={0};struct wine_aros_wait_ops ops={NULL,clock_us,wake};
++ assert(wine_aros_waits_init(&waits,&events,&f.threads,&ops));waits.extra_opaque=&m;waits.extra_acquire=wine_aros_mutant_wait;
++ const unsigned char name[]={'O',0,'w',0,'n',0,'e',0,'r',0,0xc9,0},folded[]={'o',0,'W',0,'N',0,'E',0,'R',0,0xe9,0};
++ uint64_t a,b,c;assert(!named(&m,11,0x7e,f.root,name,sizeof(name),0xc0,1,&a));
++ assert(named(&m,22,0x7e,f.root,folded,sizeof(folded),0xc0,1,&b)==0x40000000u && b!=a && m.live==1);
++ unsigned char info[8];assert(!wine_aros_mutant_query(&m,11,a,info) && !get(info) && info[4] && !info[5]);
++ wait_begin(&waits,11,&a,1,0,0);assert(!wine_aros_mutant_query(&m,11,a,info) && (int32_t)get(info)==-1);
++ int32_t previous=99;assert(wine_aros_mutant_release(&m,22,b,&previous)==0xc0000046u && previous==-1);
++ uint64_t auto_event;assert(!wine_aros_event_create(&events,0x1f0003,1,1,&auto_event));uint64_t pair[]={b,auto_event};
++ uint64_t pending=wait_begin(&waits,22,pair,2,1,0x103u);assert(!wine_aros_handle_close(&f.handles,b));
++ struct wine_aros_event *event;assert(!wine_aros_event_acquire(&events,auto_event,&event) && wine_aros_event_ready(event));
++ assert(!wine_aros_mutant_release(&m,11,a,&previous) && previous==-1 && wine_aros_waits_poll(&waits) && !wakes && wine_aros_event_ready(event));
++ assert(!wine_aros_mutant_release(&m,11,a,&previous) && !previous && wine_aros_waits_poll(&waits) && wakes==1 && !wine_aros_event_ready(event));
++ collect(&waits,22,pending,0);wine_aros_event_release(event);
++ assert(!wine_aros_mutant_query(&m,22,a,info) && !get(info) && info[4]);
++ assert(!wine_aros_mutant_release(&m,22,a,NULL));
++ wait_begin(&waits,22,&a,1,0,0);pending=wait_begin(&waits,11,&a,1,0,0x103u);
++ wine_aros_mutants_abandon(&m,22);assert(!wine_aros_mutant_query(&m,11,a,info) && get(info)==1 && !info[4] && info[5]);
++ assert(wine_aros_waits_poll(&waits));collect(&waits,11,pending,0x80);
++ assert(!wine_aros_mutant_query(&m,11,a,info) && !get(info) && info[4] && !info[5]);
++ assert(!wine_aros_mutant_release(&m,11,a,NULL));
++ assert(!named(&m,11,0xb4,f.root,name,sizeof(name),0x40,0,&b));
++ pair[0]=a;pair[1]=b;wait_begin(&waits,11,pair,2,1,0);
++ assert(!wine_aros_mutant_query(&m,11,a,info) && (int32_t)get(info)==-1);
++ assert(!wine_aros_mutant_release(&m,11,a,&previous) && previous==-1);
++ assert(!wine_aros_mutant_release(&m,11,b,&previous) && previous==0);
++ assert(!wine_aros_handle_close(&f.handles,a) && !wine_aros_handle_close(&f.handles,b) && !m.live);
++ puts("PASS mutants: Unicode named aliases, recursion, nonowner refusal, retained waits after close, atomic WaitAll with auto event, abandonment and duplicate-object acquisitions");
++ assert(!named(&m,11,0x7e,f.root,name,sizeof(name),0xc0,1,&a));assert(!wine_aros_handle_close(&f.handles,a));
++ assert(named(&m,22,0xb4,f.root,name,sizeof(name),0x40,0,&b)==0xc0000034u && !b);
++ assert(!named(&m,22,0x7e,f.root,name,sizeof(name),0xc0,0,&b) && m.live==2);
++ wine_aros_mutants_abandon(&m,11);assert(m.live==1);assert(!wine_aros_handle_close(&f.handles,b) && !m.live);
++ assert(!wine_aros_mutant_create(&m,11,0,0,NULL,0,0,0,&a));struct wine_aros_waitable cap={0};
++ assert(wine_aros_mutant_wait(&m,a,&cap)==0xc0000022u && wine_aros_mutant_query(&m,11,a,info)==0xc0000022u);
++ assert(!wine_aros_handle_close(&f.handles,a));
++ assert(!wine_aros_mutant_create(&m,11,0x1f0001,0,NULL,0,0,0,&a));
++ assert(!wine_aros_mutant_wait(&m,a,&cap));assert(!wine_aros_mutants_destroy(&m));cap.release(cap.object);
++ assert(!wine_aros_handle_close(&f.handles,a));
++ uint64_t packet[32]={3,0xc5,26};packet[4]=a;packet[5]=0;packet[6]=0x1000;packet[7]=7;packet[8]=0x2000;
++ wine_aros_mutants_dispatch(&m,11,(void *)packet);assert(packet[0]==0xc0000004u);
++ assert(!wine_aros_mutant_create(&m,11,0x1f0001,1,NULL,0,0,0,&c));
++ wine_aros_waits_destroy(&waits);assert(wine_aros_mutants_destroy(&m) && !m.head && !m.live && !m.name_bytes);
++ finish(&f,1);puts("PASS mutant lifetime: closed names disappear while ownership survives, rights, query validation, held-cap teardown refusal and complete native rundown");
++}
+diff --git a/dlls/ntdll/aros/tests/server_queue.c b/dlls/ntdll/aros/tests/server_queue.c
+index 0d3945d..32f4895 100644
+--- a/dlls/ntdll/aros/tests/server_queue.c
++++ b/dlls/ntdll/aros/tests/server_queue.c
+@@ -42,14 +42,14 @@ int main(int argc,char **argv)
+     memset(packet,0,sizeof(packet));packet[0]=3;packet[1]=4;packet[2]=19;packet[3]=1;packet[9]=11;packet[11]=wait_id;
+     assert(wine_aros_waits_dispatch(&waits,11,(void *)packet) && !packet[0] && !waits.count);
+     assert(!qr(&q,11,117,8,0,0,out) && get(out+8)==8 && get(out+12)==8 && !get(memory+offset+16+20));
+-    assert(!wine_aros_queue_bits(&q,11,0,8));struct wine_aros_event *ref=NULL;
+-    assert(!wine_aros_queue_wait(&q,alias,&ref) && !wine_aros_event_ready(ref));wine_aros_event_release(ref);
++    assert(!wine_aros_queue_bits(&q,11,0,8));struct wine_aros_waitable ref={0};
++    assert(!wine_aros_queue_wait(&q,alias,&ref) && ref.probe(ref.object,11,0)==0x103u);ref.release(ref.object);
+     uint32_t b=create(&f,"Second",out);assert(!rpc(&f,0,11,183,b,0,0,0,NULL,out));
+     assert(!qr(&q,11,188,1,0,0,out) && get64(out+8)!=input_id && !get64(memory+input_offset+8));
+     assert(!qr(&q,11,114,0,0,0,out) && get64(out+8)==id && get64(out+16)==offset);
+     assert(!qr(&q,22,114,0,0,0,out) && get64(out+8)!=id && q.active==2);
+     assert(wine_aros_queues_forget(&q,11) && !get64(memory+offset+8));
+-    assert(!wine_aros_queue_wait(&q,alias,&ref) && !wine_aros_event_ready(ref));wine_aros_event_release(ref);
++    assert(!wine_aros_queue_wait(&q,alias,&ref) && ref.probe(ref.object,11,0)==0x103u);ref.release(ref.object);
+     assert(!wine_aros_handle_close(&f.handles,alias));
+     wine_aros_waits_destroy(&waits);assert(wine_aros_queues_destroy(&q));finish(&f,1);
+     puts("PASS queues: pinned shared state, typed wait handles, real pending/wake/collection, retained wait after close and desktop migration");
+diff --git a/dlls/ntdll/aros/wait.c b/dlls/ntdll/aros/wait.c
+index 8034ede..1a832b1 100644
+--- a/dlls/ntdll/aros/wait.c
++++ b/dlls/ntdll/aros/wait.c
+@@ -9,7 +9,7 @@
+ #define INVALID_HANDLE 0xc0000008u
+ #define NOT_SUPPORTED 0xc00000bbu
+ #define NO_MEMORY 0xc0000017u
+-struct wait_object {struct wine_aros_event *event;struct wine_aros_thread *thread;};
++struct wait_object {struct wine_aros_event *event;struct wine_aros_thread *thread;struct wine_aros_waitable extra;};
+ struct wine_aros_wait {
+     struct wine_aros_wait *next;
+     struct wait_object objects[16];
+@@ -26,21 +26,50 @@ static void release(struct wine_aros_wait *w)
+     for(unsigned i=0;i<w->count;++i) {
+         wine_aros_event_release(w->objects[i].event);
+         wine_aros_thread_release(w->objects[i].thread);
++        if(w->objects[i].extra.object)w->objects[i].extra.release(w->objects[i].extra.object);
+     }
+     free(w);
+ }
+-static int ready(struct wait_object *o)
+-{return o->event?wine_aros_event_ready(o->event):wine_aros_thread_ready(o->thread);}
+-static void consume(struct wait_object *o)
+-{if(o->event)wine_aros_event_consume(o->event);}
++static uint32_t ready(struct wait_object *o,uint64_t channel,unsigned prior)
++{
++    if(o->extra.object)return o->extra.probe(o->extra.object,channel,prior);
++    return (o->event?wine_aros_event_ready(o->event):wine_aros_thread_ready(o->thread))?0:PENDING;
++}
++static uint32_t consume(struct wait_object *o,uint64_t channel)
++{
++    if(o->extra.object)return o->extra.commit(o->extra.object,channel);
++    if(o->event && !wine_aros_event_consume(o->event))return UINT32_MAX;
++    return 0;
++}
+ static uint32_t predicate(struct wine_aros_wait *w)
+ {
+     if(w->all) {
+-        for(unsigned i=0;i<w->count;++i)if(!ready(&w->objects[i]))return PENDING;
+-        for(unsigned i=0;i<w->count;++i)consume(&w->objects[i]);
+-        return 0;
++        for(unsigned i=0;i<w->count;++i) {
++            unsigned prior=0;
++            if(w->objects[i].extra.object)for(unsigned j=0;j<i;++j)
++                if(w->objects[j].extra.object==w->objects[i].extra.object &&
++                   w->objects[j].extra.probe==w->objects[i].extra.probe)++prior;
++            uint32_t status=ready(&w->objects[i],w->channel,prior);
++            if(status && status!=0x80u)return status;
++        }
++        uint32_t result=0;
++        for(unsigned i=0;i<w->count;++i) {
++            uint32_t status=consume(&w->objects[i],w->channel);
++            /* A provider violating its probe/commit contract must fail-stop;
++             * never return a partially acquired WaitAll to a guest. */
++            if(status && status!=0x80u)return UINT32_MAX;
++            result|=status;
++        }
++        return result;
++    }
++    for(unsigned i=0;i<w->count;++i) {
++        uint32_t status=ready(&w->objects[i],w->channel,0);
++        if(status==PENDING)continue;
++        if(status && status!=0x80u)return status;
++        status=consume(&w->objects[i],w->channel);
++        if(status && status!=0x80u)return UINT32_MAX;
++        return status+i;
+     }
+-    for(unsigned i=0;i<w->count;++i)if(ready(&w->objects[i])) {consume(&w->objects[i]);return i;}
+     return PENDING;
+ }
+ int wine_aros_waits_init(struct wine_aros_waits *waits,struct wine_aros_events *events,
+@@ -55,6 +84,7 @@ static int poll_at(struct wine_aros_waits *waits,uint64_t now)
+     int ok=1;
+     for(struct wine_aros_wait *w=waits->head;w;w=w->next) {
+         if(w->status==PENDING)w->status=w->deadline && now>=w->deadline?TIMEOUT:predicate(w);
++        if(w->status==UINT32_MAX)return 0;
+         if(w->status!=PENDING && !w->notified) {
+             if(waits->ops.wake(waits->ops.opaque,w->channel))w->notified=1;
+             else ok=0;
+@@ -115,11 +145,20 @@ int wine_aros_waits_dispatch(struct wine_aros_waits *waits,uint64_t channel,unsi
+         for(unsigned j=0;j<i;++j)if(v[16+j]==v[16+i]) {status=INVALID_PARAMETER;goto failed;}
+         status=wine_aros_event_acquire(waits->events,v[16+i],&w->objects[i].event);
+         if(status==INVALID_HANDLE && waits->extra_acquire)
+-            status=waits->extra_acquire(waits->extra_opaque,v[16+i],&w->objects[i].event);
++            status=waits->extra_acquire(waits->extra_opaque,v[16+i],&w->objects[i].extra);
+         if(status==INVALID_HANDLE)status=wine_aros_thread_acquire(waits->threads,v[16+i],0x100000,&w->objects[i].thread);
+         if(status)goto failed;
++        if(!w->objects[i].event && !w->objects[i].thread &&
++           (!w->objects[i].extra.object || !w->objects[i].extra.probe || !w->objects[i].extra.commit || !w->objects[i].extra.release)) {
++            /* Do not leak previously admitted references on a broken native
++             * provider. An object without a release callback is untrustworthy. */
++            if(w->objects[i].extra.object && w->objects[i].extra.release)
++                w->objects[i].extra.release(w->objects[i].extra.object);
++            memset(&w->objects[i].extra,0,sizeof(w->objects[i].extra));release(w);return 0;
++        }
+     }
+     status=predicate(w);
++    if(status==UINT32_MAX){release(w);return 0;}
+     if(status!=PENDING)goto failed;
+     if(v[7] && !duration) {status=TIMEOUT;goto failed;}
+     if(!waits->next || waits->next==UINT64_MAX || waits->count==SIZE_MAX) {status=NO_MEMORY;goto failed;}
+diff --git a/dlls/ntdll/aros/wait.h b/dlls/ntdll/aros/wait.h
+index a236a07..2e3b52a 100644
+--- a/dlls/ntdll/aros/wait.h
++++ b/dlls/ntdll/aros/wait.h
+@@ -4,6 +4,7 @@
+ #define WINE_AROS_WAIT_H
+ #include "event.h"
+ #include "thread.h"
++#include "waitable.h"
+ struct wine_aros_wait;
+ struct wine_aros_wait_ops {
+     void *opaque;
+@@ -16,10 +17,10 @@ struct wine_aros_waits {
+     struct wine_aros_events *events;
+     struct wine_aros_threads *threads;
+     struct wine_aros_wait_ops ops;
+-    /* Optional additional typed waitable handles. Returns a retained real event
++    /* Optional additional typed waitable handles. Returns a retained native capability
+      * or INVALID_HANDLE; no dependency on desktop services in the base waiter. */
+     void *extra_opaque;
+-    uint32_t (*extra_acquire)(void *,uint64_t,struct wine_aros_event **);
++    uint32_t (*extra_acquire)(void *,uint64_t,struct wine_aros_waitable *);
+     struct wine_aros_wait *head;
+     uint64_t next;
+     size_t count;
+diff --git a/dlls/ntdll/aros/waitable.h b/dlls/ntdll/aros/waitable.h
+new file mode 100644
+index 0000000..8e09c26
+--- /dev/null
++++ b/dlls/ntdll/aros/waitable.h
+@@ -0,0 +1,18 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_WAITABLE_H
++#define WINE_AROS_WAITABLE_H
++#include <stdint.h>
++/* A retained native capability, never exposed to guest memory. probe is pure
++ * and returns PENDING, SUCCESS, ABANDONED or an error. commit executes only
++ * after every WaitAll probe succeeds, without dropping serialization. prior
++ * counts earlier aliases in that WaitAll so recursive limits can be checked
++ * before any acquisition. commit may return only SUCCESS or ABANDONED;
++ * violation is fail-stop, never a partial WaitAll completion. */
++struct wine_aros_waitable {
++    void *object;
++    uint32_t (*probe)(void *,uint64_t channel,unsigned prior_acquisitions);
++    uint32_t (*commit)(void *,uint64_t channel);
++    void (*release)(void *);
++};
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

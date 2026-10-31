@@ -49,6 +49,7 @@ See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [thread queues and input ownership](docs/AROS-QUEUES.md),
 [window properties](docs/AROS-PROPERTIES.md),
 [NT atom information](docs/AROS-ATOM-QUERY.md),
+[native mutants and typed wait capabilities](docs/AROS-MUTANTS.md),
 [current user identity](docs/AROS-TOKEN.md),
 [NT object namespace](docs/AROS-NAMESPACE.md),
 [process image information](docs/AROS-IMAGE-INFO.md), and [journal](NOTES.md).

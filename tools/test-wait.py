@@ -15,6 +15,7 @@ if subprocess.check_output(['git','status','--porcelain'],cwd=source):p.error('c
 files=[source/'dlls/ntdll/aros'/name for name in ['wait.c','wait.h','tests/wait.c','tests/wait-layout.c','object.c','object.h','event.c','event.h','thread.c','thread.h']]
 extra_sources=files[4::2]
 files.append(source/'dlls/ntdll/aros/dispatch_arm64.S')
+files.append(source/'dlls/ntdll/aros/waitable.h')
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 result={'result':'FAIL','scope':__doc__,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip(),'inputs':{str(f):sha(f) for f in files},'commands':[], 'tool_sha256':sha(Path(__file__).resolve()), 'host_compiler':subprocess.check_output(['clang','--version'],text=True).splitlines()[0]}
 result['wine_headers']={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}

@@ -20,7 +20,7 @@ create a queue. Querying status before queue creation returns empty state.
 A queue handle uses a distinct native type with SYNCHRONIZE behavior. Its
 private manual-reset event has no public event handle and cannot be signalled
 by NtSetEvent. The existing wait coordinator accepts additional typed handles
-through an optional acquire callback returning a retained real event; ordinary
+through an optional acquire callback returning a retained native capability; ordinary
 event/thread admission is unchanged. Closing a handle preserves an admitted
 wait's reference. Producer bit bookkeeping updates real shared state and the
 wait predicate; it does not create or deliver a Windows message.

@@ -15,6 +15,7 @@ if subprocess.check_output(['git','status','--porcelain'],cwd=source):p.error('c
 files=[source/'dlls/ntdll/aros'/name for name in ['server_queue.c','server_queue.h','tests/server_queue.c','tests/server-queue-layout.c','server_desktop.c','server_desktop.h','server_winstation.c','server_winstation.h','server_shared.c','server_shared.h','thread.c','thread.h','namespace.c','namespace.h','object.c','object.h','section.c','section.h','file.c','file.h','image_info.c','image_info.h','name.h','server_atoms.h','server_session.h','server_user.c','server_user.h','server_classes.c','server_classes.h','server_atoms.c','event.c','event.h','wait.c','wait.h','tests/server_desktop.c']]
 files += [source/'dlls/ntdll/aros'/n for n in ['server_properties.c','server_properties.h']]
 extra_sources=[f for f in files[4:] if f.suffix=='.c' and f.parent.name!='tests']
+files.append(source/'dlls/ntdll/aros/waitable.h')
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 result={'result':'FAIL','scope':__doc__,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip(),'inputs':{str(f):sha(f) for f in files},'commands':[], 'tool_sha256':sha(Path(__file__).resolve()), 'host_compiler':subprocess.check_output(['clang','--version'],text=True).splitlines()[0]}
 result['nls_sha256']=sha(source/'nls/l_intl.nls')

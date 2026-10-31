@@ -47,8 +47,12 @@ ThreadAmILastThread. It does not qualify both worker exits, native WaitAll,
 stdout or full process shutdown. Evidence lives in wincompat-aros.
 
 
-The optional extra_acquire callback admits another native handle type only by
-returning a retained real event. The base waiter has no desktop dependency.
-[Queue handles](AROS-QUEUES.md) use this hook with a private manual-reset event;
-wrong-type handles still fail. Their native timeout and HOST pending/wake/collect
-evidence is separate from Windows message delivery or MsgWait acceptance.
+The optional extra_acquire callback admits another native handle type through
+a retained capability with probe/commit/release operations. Probes include the
+number of earlier aliases in a WaitAll, allowing recursion limits to be checked
+before any mutation. [Mutants](AROS-MUTANTS.md) acquire ownership only on commit;
+abandoned results propagate through WaitAny/WaitAll. [Queue handles](AROS-QUEUES.md)
+retain their private manual-reset event through the same callback contract.
+The base waiter has no dependency on their implementations. A broken native
+commit contract fails before guest completion rather than returning a partial
+WaitAll. Wrong-type handles still fail admission.

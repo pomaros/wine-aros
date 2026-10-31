@@ -621,3 +621,15 @@ the copied guest continuation loop retain explicit channel/token ownership.
 No external patch imported and no upstream submission. HOST, Windows layouts,
 AROS compilation, complete series replay, Windows QEMU and exploratory GUI
 observations have distinct evidence; display/presentation is not claimed.
+
+
+## Native mutant ownership and typed wait commit
+
+Patch0058 is John Knipper's LGPL-2.1-or-later Wine backend and ARM64 bridge.
+Reference contracts are pinned ntdll/unix/sync.c mutant APIs, server/mutex.c
+owner/sync lifetime, MUTANT_BASIC_INFORMATION and NTSTATUS layouts. Native
+probe/commit capabilities extend the existing waiter without event aliases for
+mutex ownership. Names use the established copied protocol and real directory
+metadata. No external patch imported and no upstream submission. HOST,
+PE/layout/AROS compilation, full replay, real Windows workers and GUI boundary
+inspection are recorded separately from presentation/editor qualification.
