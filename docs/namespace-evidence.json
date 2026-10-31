@@ -1,0 +1,32 @@
+{
+  "status": "ACTUAL_WINE_KNOWNDLLS_OPENED_NOT_WCON_COMPLETE",
+  "wine_source": "4aa1164860a260c2178689320349ff1618fa1edb",
+  "replay": {
+    "source": "4aa1164860a260c2178689320349ff1618fa1edb",
+    "replay": "275545d5797220510ab42e12ed91869ee08fb651",
+    "tree": "82641909a717092879f9b7214c58baf64d5b48ad",
+    "patches": 10,
+    "patch_sha256": {
+      "0001-ntdll-Add-isolated-ARM64-AROS-syscall-transport.patch": "6e76fa879b1b4c5aede6b04e0884f01dc89de62dba54b911647910ed6fd5793e",
+      "0002-ntdll-track-aros-virtual-memory.patch": "9fc50a44d2ae2204535a963c0e0b2553067dcb1b96b6f1c76c00dfaaf83d96d6",
+      "0003-ntdll-marshal-aros-virtual-memory.patch": "ee57a04fafb7a0f2062ae1008b3c89836419221049ff7e23d7a09b8452d858f3",
+      "0004-ntdll-query-aros-virtual-memory.patch": "9f1ff56d84568e42c4f204b90bdae38072158a70eb8784dc85ada6d515e971fb",
+      "0005-ntdll-serialize-aros-process-parameters.patch": "3cef3c9fee3adb2769a92f63320a14374d5e4b76c5286e9e4cefb178d9dcf160",
+      "0006-ntdll-marshal-aros-directory-handles.patch": "b7c33de6c9590c6ac7ab43817c1a050afc291cf660d2c970c29a0b1b4caa724a",
+      "0007-ntdll-shared-handles-and-fragmented-registry.patch": "9a9adc2d50d00be4c3c80e7b8a8d9252be65fa9c8c6fb67341c7fb4df79c3df7",
+      "0008-ntdll-aros-system-version-metadata.patch": "8b705aa970602ddb62089f363a65342498ec6a70716228af0facf34496c1c180",
+      "0009-ntdll-aros-user-token-and-registry.patch": "6d4de9646449bf29581af589fd311e6439e38777a5dfab9a1532112f8ddac1fc",
+      "0010-ntdll-aros-object-namespace.patch": "6aa18dec9974f9b00990d4bae1894c9bb39046825c9cdba156ad9b1476c47aa5"
+    }
+  },
+  "integration_evidence": "https://github.com/pomaros/wincompat-aros/blob/main/docs/console/namespace-evidence.json",
+  "host_result": "HOST_PASS_AROS_OBJECT_NOT_EXECUTED",
+  "regression": "PASS_COHERENT_AROS",
+  "limits": [
+    "NtOpenSection missing-name behavior is HOST-tested, not reached by real loader yet",
+    "No named section mapping or DLL file loading",
+    "No console entry/stdout or Windows file data",
+    "No Windows thread creation/synchronization/join or full process shutdown qualification",
+    "No complete Windows ACL or cross-process namespace"
+  ]
+}

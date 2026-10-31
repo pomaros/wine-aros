@@ -1,0 +1,255 @@
+From 4aa1164860a260c2178689320349ff1618fa1edb Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 11:08:57 +0100
+Subject: [PATCH] ntdll: Add an AROS object-directory namespace for loader
+ lookup.
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S         |  8 +++
+ dlls/ntdll/aros/namespace.c              | 82 ++++++++++++++++++++++++
+ dlls/ntdll/aros/namespace.h              | 16 +++++
+ dlls/ntdll/aros/object.h                 |  1 +
+ dlls/ntdll/aros/tests/namespace-layout.c | 17 +++++
+ dlls/ntdll/aros/tests/namespace.c        | 56 ++++++++++++++++
+ 6 files changed, 180 insertions(+)
+ create mode 100644 dlls/ntdll/aros/namespace.c
+ create mode 100644 dlls/ntdll/aros/namespace.h
+ create mode 100644 dlls/ntdll/aros/tests/namespace-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/namespace.c
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index e790d21..edb26ac 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -98,6 +98,10 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_system:
++    cmp x8, #0x58 /* NtOpenDirectoryObject */
++    b.eq .Laros_key_open
++    cmp x8, #0x37 /* NtOpenSection */
++    b.eq .Laros_key_open
+     cmp x8, #0x1d /* NtCreateKey uses the same copied object name. */
+     b.eq .Laros_key_open
+     cmp x8, #0x12 /* NtOpenKey: copied object name, handle output */
+@@ -299,6 +303,10 @@ __wine_aros_dispatcher:
+     add x14, x14, #1
+     b .Laros_system_copy
+ .Laros_not_system_reply:
++    cmp x8, #0x58
++    b.eq .Laros_name_reply
++    cmp x8, #0x37
++    b.eq .Laros_name_reply
+     cmp x8, #0x1d
+     b.eq .Laros_name_reply
+     cmp x8, #0x12
+diff --git a/dlls/ntdll/aros/namespace.c b/dlls/ntdll/aros/namespace.c
+new file mode 100644
+index 0000000..94a6512
+--- /dev/null
++++ b/dlls/ntdll/aros/namespace.c
+@@ -0,0 +1,82 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "namespace.h"
++#include <stdlib.h>
++#include <string.h>
++struct wine_aros_namespace_node { struct wine_aros_namespace_node *next;char *path;uint32_t access; };
++struct directory { struct wine_aros_namespace_node *node;uint32_t access; };
++static unsigned lower(unsigned c) {return c>='A' && c<='Z'?c+32:c;}
++static int equal(const char *a,const char *b,int fold)
++{
++    while(*a && *b) {if((fold?lower((unsigned char)*a):(unsigned char)*a)!=(fold?lower((unsigned char)*b):(unsigned char)*b))return 0;++a;++b;}
++    return *a==*b;
++}
++static struct wine_aros_namespace_node *find(struct wine_aros_namespace *ns,const char *path,int fold)
++{for(struct wine_aros_namespace_node *n=ns->nodes;n;n=n->next)if(equal(n->path,path,fold))return n;return NULL;}
++static int valid(const char *p)
++{
++    if(*p!='\\')return 0;
++    for(size_t i=0;p[i];++i)if((unsigned char)p[i]<32 || (unsigned char)p[i]>=128 || p[i]=='/' || (p[i]=='\\' && i && (!p[i+1] || p[i-1]=='\\')))return 0;
++    return 1;
++}
++static int parent_exists(struct wine_aros_namespace *ns,char *path,int fold)
++{
++    char *last=strrchr(path,'\\');if(!last)return 0;if(last==path)return 1;
++    *last=0;int exists=find(ns,path,fold)!=NULL;*last='\\';return exists;
++}
++int wine_aros_namespace_directory(struct wine_aros_namespace *ns,const char *path,uint32_t access)
++{
++    if(!ns || !ns->handles || !path || !valid(path) || access&~0xf000fu)return 0;
++    size_t len=strlen(path);char *p=malloc(len+1);if(!p)return 0;memcpy(p,path,len+1);
++    if(find(ns,p,1) || !parent_exists(ns,p,1)) {free(p);return 0;}
++    struct wine_aros_namespace_node *n=malloc(sizeof(*n));if(!n) {free(p);return 0;}
++    n->path=p;n->access=access;n->next=ns->nodes;ns->nodes=n;return 1;
++}
++int wine_aros_namespace_init(struct wine_aros_namespace *ns,struct wine_aros_handles *handles)
++{
++    if(!ns || !handles || ns->handles || ns->nodes)return 0;
++    ns->handles=handles;
++    if(wine_aros_namespace_directory(ns,"\\",0xf000f))return 1;
++    ns->handles=NULL;return 0;
++}
++void wine_aros_namespace_destroy(struct wine_aros_namespace *ns)
++{
++    if(ns->handles)wine_aros_handles_close_type(ns->handles,WINE_AROS_OBJECT_DIRECTORY);
++    while(ns->nodes) {struct wine_aros_namespace_node *n=ns->nodes;ns->nodes=n->next;free(n->path);free(n);}
++    ns->handles=NULL;
++}
++static void put(unsigned char *p,uint64_t v) {for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(v>>(8*i));}
++void wine_aros_namespace_dispatch(struct wine_aros_namespace *ns,const struct wine_aros_name *in,unsigned char reply[256])
++{
++    const uint64_t *h=in->header;uint32_t status=0xc00000bbu;char *path=NULL;
++    memset(reply,0,256);
++    if(!ns->handles || h[0]!=3 || h[2]!=6 || (h[1]!=0x58 && h[1]!=0x37))goto done;
++    if(!h[4] || h[4]>UINT64_MAX-8) {status=0xc0000005u;goto done;}
++    if(h[5]>UINT32_MAX || (h[13]&~UINT64_C(0x40)))goto done;
++    if(in->length>65534 || in->length&1 || (in->length && !in->bytes)) {status=0xc0000033u;goto done;}
++    struct directory *root=NULL;
++    if(h[12] && !(root=wine_aros_handle_get(ns->handles,h[12],WINE_AROS_OBJECT_DIRECTORY))) {status=0xc0000008u;goto done;}
++    size_t prefix=root?strlen(root->node->path):0,len=in->length/2;
++    path=malloc(prefix+len+2);if(!path) {status=0xc0000017u;goto done;}
++    if(root) {memcpy(path,root->node->path,prefix);if(prefix>1 && len)path[prefix++]='\\';}
++    for(size_t i=0;i<len;++i) {
++        unsigned c=in->bytes[i*2]|(unsigned)in->bytes[i*2+1]<<8;
++        if(!c || c<32 || c=='/') {status=0xc0000033u;goto done;}
++        if(c>=128)goto done;
++        path[prefix+i]=(char)c;
++    }
++    path[prefix+len]=0;
++    if(root && len && in->bytes[0]=='\\') {status=0xc000003bu;goto done;}
++    if(!valid(path)) {status=0xc000003bu;goto done;}
++    int fold=!!(h[13]&0x40);struct wine_aros_namespace_node *node=find(ns,path,fold);
++    if(!node) {status=parent_exists(ns,path,fold)?0xc0000034u:0xc000003au;goto done;}
++    /* A directory is never a section; empty KnownDlls has no section children. */
++    if(h[1]==0x37) {status=0xc0000024u;goto done;}
++    if(h[5]&~(uint64_t)node->access) {status=0xc0000022u;goto done;}
++    struct directory *dir=malloc(sizeof(*dir));if(!dir) {status=0xc0000017u;goto done;}
++    dir->node=node;dir->access=(uint32_t)h[5];
++    uint64_t id=wine_aros_handle_add(ns->handles,WINE_AROS_OBJECT_DIRECTORY,dir,free);
++    if(!id) {free(dir);status=0xc0000017u;goto done;}
++    put(reply+8,id);status=0;
++done:free(path);put(reply,status);
++}
+diff --git a/dlls/ntdll/aros/namespace.h b/dlls/ntdll/aros/namespace.h
+new file mode 100644
+index 0000000..ef0d7d7
+--- /dev/null
++++ b/dlls/ntdll/aros/namespace.h
+@@ -0,0 +1,16 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_NAMESPACE_H
++#define WINE_AROS_NAMESPACE_H
++#include "object.h"
++#include "name.h"
++struct wine_aros_namespace_node;
++struct wine_aros_namespace { struct wine_aros_handles *handles; struct wine_aros_namespace_node *nodes; };
++/* Controller-owned namespace, independent of DOS paths and registry keys.
++ * Provision absolute ASCII directory names before opening handles. Parent must
++ * already exist; root is implicit. No section objects are provisioned yet. */
++int wine_aros_namespace_init(struct wine_aros_namespace *,struct wine_aros_handles *);
++int wine_aros_namespace_directory(struct wine_aros_namespace *,const char *,uint32_t access);
++void wine_aros_namespace_dispatch(struct wine_aros_namespace *,const struct wine_aros_name *,unsigned char reply[256]);
++void wine_aros_namespace_destroy(struct wine_aros_namespace *);
++#endif
+diff --git a/dlls/ntdll/aros/object.h b/dlls/ntdll/aros/object.h
+index 05427af..e795202 100644
+--- a/dlls/ntdll/aros/object.h
++++ b/dlls/ntdll/aros/object.h
+@@ -5,6 +5,7 @@
+ #include <stdint.h>
+ #define WINE_AROS_DIRECTORY 1
+ #define WINE_AROS_KEY 2
++#define WINE_AROS_OBJECT_DIRECTORY 3
+ struct wine_aros_object;
+ struct wine_aros_handles { struct wine_aros_object *objects; uint64_t next; };
+ /* Zero-initialized, process-owned table; controller serializes access. Insert
+diff --git a/dlls/ntdll/aros/tests/namespace-layout.c b/dlls/ntdll/aros/tests/namespace-layout.c
+new file mode 100644
+index 0000000..b98bf59
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/namespace-layout.c
+@@ -0,0 +1,17 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include <stdarg.h>
++#include <stddef.h>
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "ddk/ntddk.h"
++#include "ddk/wdm.h"
++_Static_assert(DIRECTORY_ALL_ACCESS==0xf000f,"directory rights");
++_Static_assert(MAXIMUM_ALLOWED==0x2000000,"maximum access");
++_Static_assert(OBJ_CASE_INSENSITIVE==0x40,"name flag");
++_Static_assert(sizeof(OBJECT_ATTRIBUTES)==48,"object attributes");
++_Static_assert(offsetof(OBJECT_ATTRIBUTES,RootDirectory)==8,"root");
++_Static_assert(offsetof(OBJECT_ATTRIBUTES,ObjectName)==16,"name");
++_Static_assert(offsetof(OBJECT_ATTRIBUTES,Attributes)==24,"flags");
+diff --git a/dlls/ntdll/aros/tests/namespace.c b/dlls/ntdll/aros/tests/namespace.c
+new file mode 100644
+index 0000000..d12d3d5
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/namespace.c
+@@ -0,0 +1,56 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../namespace.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++static uint64_t request(struct wine_aros_namespace *ns,unsigned id,uint64_t root,const char *name,unsigned access,unsigned attrs,uint32_t expected)
++{
++    unsigned char bytes[512];size_t len=strlen(name);assert(len<256);
++    for(size_t i=0;i<len;++i) {bytes[i*2]=name[i];bytes[i*2+1]=0;}
++    struct wine_aros_name in={.header={3,id,6,0,0x1000,access},.bytes=bytes,.length=len*2};
++    in.header[12]=root;in.header[13]=attrs;uint64_t reply[32];
++    wine_aros_namespace_dispatch(ns,&in,(void *)reply);assert(reply[0]==expected);
++    if(expected)assert(!reply[1]);return reply[1];
++}
++int main(void)
++{
++    struct wine_aros_handles handles={0};struct wine_aros_namespace ns={0};
++    assert(wine_aros_namespace_init(&ns,&handles));
++    assert(wine_aros_namespace_directory(&ns,"\\KnownDlls",0xf000f));
++    assert(wine_aros_namespace_directory(&ns,"\\Restricted",1));
++    assert(!wine_aros_namespace_directory(&ns,"\\knowndlls",1));
++    assert(!wine_aros_namespace_directory(&ns,"\\Absent\\Child",1));
++    assert(!wine_aros_namespace_directory(&ns,"\\Bad\\",1));
++    uint64_t root=request(&ns,0x58,0,"\\",0xf000f,0,0);
++    uint64_t known=request(&ns,0x58,root,"knowndlls",0xf000f,0x40,0);
++    uint64_t other=request(&ns,0x58,0,"\\KnownDlls",1,0,0);assert(known!=other && root!=known);
++    assert(wine_aros_handle_get(&handles,known,WINE_AROS_OBJECT_DIRECTORY));
++    assert(!wine_aros_handle_get(&handles,known,WINE_AROS_DIRECTORY));
++    assert(!wine_aros_handle_get(&handles,known,WINE_AROS_KEY));
++    request(&ns,0x37,known,"kernel32.dll",0x2000000,0x40,0xc0000034u);
++    request(&ns,0x37,root,"KnownDlls",0x2000000,0x40,0xc0000024u);
++    request(&ns,0x58,0,"\\knowndlls",1,0,0xc0000034u);
++    request(&ns,0x58,0,"\\Missing\\Child",1,0x40,0xc000003au);
++    request(&ns,0x58,0,"\\Restricted",0xf000f,0x40,0xc0000022u);
++    request(&ns,0x58,known,"\\KnownDlls",1,0x40,0xc000003bu);
++    request(&ns,0x58,0,"\\KnownDlls",1,0x80,0xc00000bbu);
++    request(&ns,0x58,0,"\\KnownDlls",0x1000000,0x40,0xc0000022u);
++    uint64_t foreign=wine_aros_handle_add(&handles,WINE_AROS_DIRECTORY,malloc(1),free);assert(foreign);
++    request(&ns,0x58,foreign,"KnownDlls",1,0x40,0xc0000008u);
++    assert(!wine_aros_handle_close(&handles,known));
++    request(&ns,0x58,known,"",1,0x40,0xc0000008u);
++    puts("PASS namespace lookup: actual directories, distinct typed handles, case, relative root, rights, missing sections");
++    struct wine_aros_name in={.header={3,0x58,6,0,0,1},.length=0};uint64_t reply[32];
++    wine_aros_namespace_dispatch(&ns,&in,(void *)reply);assert(reply[0]==0xc0000005u);
++    in.header[4]=UINT64_MAX-4;wine_aros_namespace_dispatch(&ns,&in,(void *)reply);assert(reply[0]==0xc0000005u);
++    in.header[4]=0x1000;in.length=1;wine_aros_namespace_dispatch(&ns,&in,(void *)reply);assert(reply[0]==0xc0000033u);
++    in.length=2;wine_aros_namespace_dispatch(&ns,&in,(void *)reply);assert(reply[0]==0xc0000033u);
++    unsigned char bad[]={0xe9,0};in.bytes=bad;wine_aros_namespace_dispatch(&ns,&in,(void *)reply);assert(reply[0]==0xc00000bbu);
++    wine_aros_namespace_destroy(&ns);assert(!ns.nodes && !ns.handles);
++    assert(wine_aros_handle_get(&handles,foreign,WINE_AROS_DIRECTORY));
++    assert(!wine_aros_handle_get(&handles,other,WINE_AROS_OBJECT_DIRECTORY));
++    wine_aros_handles_destroy(&handles);assert(!handles.objects);
++    puts("PASS namespace lifetime: invalid output/name refusal, stale handles, typed teardown preserves unrelated objects, full drain");
++}
+-- 
+2.50.1 (Apple Git-155)
+

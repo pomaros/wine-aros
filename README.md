@@ -26,7 +26,8 @@ See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [directory handles](docs/AROS-FILES.md),
 [registry and shared handles](docs/AROS-REGISTRY.md),
 [Wine system metadata](docs/AROS-SYSTEM.md),
-[current user identity](docs/AROS-TOKEN.md), and [journal](NOTES.md).
+[current user identity](docs/AROS-TOKEN.md),
+[NT object namespace](docs/AROS-NAMESPACE.md), and [journal](NOTES.md).
 
 ## License
 

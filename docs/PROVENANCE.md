@@ -114,3 +114,13 @@ is checked against pinned Wine headers. Native UID comes from canonical AROS
 POSIX getuid. No Wine implementation is copied into MIT/APL integration.
 Nine-patch replay matches the editing tree. Private downstream work, no upstream
 submission. [Contract](AROS-TOKEN.md).
+
+## NT object-directory namespace
+
+Patch0010 is original LGPL-2.1-or-later backend/transport work by John Knipper.
+The loader's KnownDlls lookup and fallback are inspected in pinned loader.c;
+constants/layouts are compile-checked against Wine winternl.h and DDK headers.
+No Wine implementation is copied into MIT/APL integration. The integration
+provisions actual directory state, independently of DOS filesystem objects.
+Ten-patch replay matches the editing tree. Private downstream work, no upstream
+submission. [Contract](AROS-NAMESPACE.md).
