@@ -1,0 +1,224 @@
+From 1d4d698e0036df5d6fd578967541bb09fde1f534 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 17:54:30 +0100
+Subject: [PATCH] ntdll: Implement global atom server operations with Wine
+ Unicode data
+
+---
+ dlls/ntdll/aros/server_atoms.c              | 109 ++++++++++++++++++++
+ dlls/ntdll/aros/server_atoms.h              |  16 +++
+ dlls/ntdll/aros/tests/server-atoms-layout.c |  13 +++
+ dlls/ntdll/aros/tests/server_atoms.c        |  42 ++++++++
+ 4 files changed, 180 insertions(+)
+ create mode 100644 dlls/ntdll/aros/server_atoms.c
+ create mode 100644 dlls/ntdll/aros/server_atoms.h
+ create mode 100644 dlls/ntdll/aros/tests/server-atoms-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/server_atoms.c
+
+diff --git a/dlls/ntdll/aros/server_atoms.c b/dlls/ntdll/aros/server_atoms.c
+new file mode 100644
+index 0000000..58ae340
+--- /dev/null
++++ b/dlls/ntdll/aros/server_atoms.c
+@@ -0,0 +1,109 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "server_atoms.h"
++#include <stdlib.h>
++#include <string.h>
++#define INVALID 0xc000000du
++#define BAD_HANDLE 0xc0000008u
++#define NO_MEMORY 0xc0000017u
++struct wine_aros_atom {uint32_t count;unsigned length;unsigned char name[510];};
++static uint16_t get16(const unsigned char *p){return p[0]|((uint16_t)p[1]<<8);}
++static uint32_t get32(const unsigned char *p){return get16(p)|((uint32_t)get16(p+2)<<16);}
++static void put32(unsigned char *p,uint32_t n){for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(n>>(8*i));}
++static unsigned integer(const unsigned char *name,unsigned size)
++{
++    unsigned n=0;if(size<2 || get16(name)!='#')return 0;
++    for(unsigned i=2;i<size;i+=2)
++    {unsigned ch=get16(name+i);if(ch<'0' || ch>'9')return 0;n=n*10+ch-'0';if(n>=0xc000)return 0;}
++    return n;
++}
++static uint32_t lookup(struct wine_aros_atoms *s,const unsigned char *name,unsigned size,int add,uint32_t *atom)
++{
++    unsigned slot=0,n;
++    if(!size)return 0xc0000033u;
++    if(size>510)return INVALID;
++    if((n=integer(name,size))){*atom=n;return 0;}
++    for(unsigned i=1;i<0x4000;++i)
++    {
++        struct wine_aros_atom *a=s->entries[i];
++        if(!a){if(!slot)slot=i;continue;}
++        if(a->length!=size)continue;
++        unsigned j=0;for(;j<size;j+=2)if(s->lower[get16(a->name+j)]!=s->lower[get16(name+j)])break;
++        if(j<size)continue;
++        if(add){if(a->count==0x7fffffffu)return 0xc0000095u;++a->count;}
++        *atom=0xc000+i;return 0;
++    }
++    if(!add)return 0xc0000034u;
++    if(!slot)return NO_MEMORY;
++    struct wine_aros_atom *a=malloc(sizeof(*a));if(!a)return NO_MEMORY;
++    a->count=1;a->length=size;memcpy(a->name,name,size);s->entries[slot]=a;++s->live;
++    *atom=0xc000+slot;return 0;
++}
++void wine_aros_atoms_destroy(struct wine_aros_atoms *s)
++{
++    if(s->entries){for(unsigned i=1;i<0x4000;++i)free(s->entries[i]);free(s->entries);}
++    free(s->lower);memset(s,0,sizeof(*s));
++}
++int wine_aros_atoms_init(struct wine_aros_atoms *s,const unsigned char *nls,size_t bytes)
++{
++    size_t words=bytes/2,offset,count;struct wine_aros_atoms candidate={0};
++    if(!s || s->entries || s->lower || !nls || bytes<2 || (bytes&1))return 0;
++    offset=get16(nls);if(!offset || offset>=words)return 0;
++    count=get16(nls+2*offset);if(!count || count>=words-offset)return 0;offset+=count;
++    count=get16(nls+2*offset);if(count<257 || count>words-offset)return 0;++offset;--count;
++    candidate.lower=malloc(65536*sizeof(*candidate.lower));
++    candidate.entries=calloc(0x4000,sizeof(*candidate.entries));
++    if(!candidate.lower || !candidate.entries)goto fail;
++    for(unsigned ch=0;ch<65536;++ch)
++    {
++        size_t a=get16(nls+2*(offset+(ch>>8)))+((ch>>4)&15);
++        if(a>=count)goto fail;
++        size_t b=get16(nls+2*(offset+a))+(ch&15);if(b>=count)goto fail;
++        candidate.lower[ch]=(uint16_t)(ch+get16(nls+2*(offset+b)));
++    }
++    /* Wine server/atom.c initial global atom names, in the original order. */
++    static const char *const names[]={"StdExit","StdNewDocument","StdOpenDocument","StdEditDocument",
++      "StdNewfromTemplate","StdCloseDocument","StdShowItem","StdDoVerbItem","System","OLEsystem",
++      "StdDocumentName","Protocols","Topics","Formats","Status","EditEnvItems","True","False",
++      "Change","Save","Close","MSDraw","CC32SubclassInfo"};
++    for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);++i)
++    {
++        unsigned char name[128];unsigned length=(unsigned)strlen(names[i]);uint32_t atom;
++        for(unsigned j=0;j<length;++j){name[2*j]=(unsigned char)names[i][j];name[2*j+1]=0;}
++        if(lookup(&candidate,name,length*2,1,&atom))goto fail;
++    }
++    *s=candidate;return 1;
++ fail:wine_aros_atoms_destroy(&candidate);return 0;
++}
++uint32_t wine_aros_atoms_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,
++                                 unsigned char *reply,size_t capacity,size_t *written)
++{
++    struct wine_aros_atoms *s=opaque;uint32_t op,status=0,atom=0;size_t returned=64;
++    if(!s || !s->entries || !s->lower || !channel || !req || !reply || !written || size<64 || capacity<64 ||
++       get32(req+4)!=size-64 || get32(req+8)!=capacity-64)return INVALID;
++    op=get32(req);if(op<107 || op>110)return 0xc00000bbu;
++    memset(reply,0,64);
++    if(op==107 || op==109)
++    {
++        /* Wine get_req_unicode_str ignores an incomplete final WCHAR. */
++        size_t length=(size-64)&~(size_t)1;
++        if(length>510)status=INVALID;
++        else status=lookup(s,req+64,(unsigned)length,op==107,&atom);
++        put32(reply+8,atom);
++    }
++    else
++    {
++        atom=get32(req+12);
++        struct wine_aros_atom *a=atom>0xc000 && atom<=0xffff?s->entries[atom-0xc000]:NULL;
++        if(!a){status=BAD_HANDLE;if(op==110)put32(reply+8,UINT32_MAX);}
++        else if(op==108)
++        {if(!--a->count){free(a);s->entries[atom-0xc000]=NULL;--s->live;}}
++        else
++        {
++            size_t count=a->length;if(count>capacity-64)count=capacity-64;
++            put32(reply+8,a->count);put32(reply+16,a->length);put32(reply+4,(uint32_t)count);
++            if(count)memcpy(reply+64,a->name,count);returned+=count;
++        }
++    }
++    put32(reply,status);*written=returned;return 0;
++}
+diff --git a/dlls/ntdll/aros/server_atoms.h b/dlls/ntdll/aros/server_atoms.h
+new file mode 100644
+index 0000000..575c298
+--- /dev/null
++++ b/dlls/ntdll/aros/server_atoms.h
+@@ -0,0 +1,16 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SERVER_ATOMS_H
++#define WINE_AROS_SERVER_ATOMS_H
++#include <stdint.h>
++#include <stddef.h>
++struct wine_aros_atom;
++struct wine_aros_atoms {uint16_t *lower;struct wine_aros_atom **entries;unsigned live;};
++/* Initialize from pinned Wine l_intl.nls, validating every UTF16 table lookup.
++ * One table is owned by a compatibility session, not by individual channels.
++ * Caller serializes all operations and destroys only after clients drain. */
++int wine_aros_atoms_init(struct wine_aros_atoms *,const unsigned char *,size_t);
++void wine_aros_atoms_destroy(struct wine_aros_atoms *);
++uint32_t wine_aros_atoms_execute(void *,uint64_t,const unsigned char *,size_t,
++                                 unsigned char *,size_t,size_t *);
++#endif
+diff --git a/dlls/ntdll/aros/tests/server-atoms-layout.c b/dlls/ntdll/aros/tests/server-atoms-layout.c
+new file mode 100644
+index 0000000..f11ebf8
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server-atoms-layout.c
+@@ -0,0 +1,13 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#include <stddef.h>
++#include <wine/server.h>
++_Static_assert(REQ_add_atom==107 && REQ_delete_atom==108 && REQ_find_atom==109 && REQ_get_atom_information==110,"atom request IDs");
++_Static_assert(offsetof(struct delete_atom_request,atom)==12,"delete atom");
++_Static_assert(offsetof(struct get_atom_information_request,atom)==12,"query atom");
++_Static_assert(offsetof(struct add_atom_reply,atom)==8,"add reply");
++_Static_assert(offsetof(struct find_atom_reply,atom)==8,"find reply");
++_Static_assert(offsetof(struct get_atom_information_reply,count)==8,"count");
++_Static_assert(offsetof(struct get_atom_information_reply,pinned)==12,"pinned");
++_Static_assert(offsetof(struct get_atom_information_reply,total)==16,"name size");
+diff --git a/dlls/ntdll/aros/tests/server_atoms.c b/dlls/ntdll/aros/tests/server_atoms.c
+new file mode 100644
+index 0000000..7232dfb
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server_atoms.c
+@@ -0,0 +1,42 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../server_atoms.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++static void put(unsigned char *p,uint32_t n){for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(n>>(8*i));}
++static uint32_t get(const unsigned char *p){uint32_t n=0;for(unsigned i=0;i<4;++i)n|=(uint32_t)p[i]<<(8*i);return n;}
++static uint32_t call(struct wine_aros_atoms *s,unsigned op,unsigned atom,const void *name,unsigned size,unsigned cap,unsigned char reply[600])
++{
++    unsigned char req[600]={0};size_t written=999;put(req,op);put(req+4,size);put(req+8,cap);put(req+12,atom);
++    if(size)memcpy(req+64,name,size);
++    assert(!wine_aros_atoms_execute(s,1,req,64+size,reply,64+cap,&written));assert(written==64+get(reply+4));return get(reply);
++}
++int main(int argc,char **argv)
++{
++    assert(argc==2);FILE *f=fopen(argv[1],"rb");assert(f);assert(!fseek(f,0,SEEK_END));long n=ftell(f);assert(n>0);rewind(f);
++    unsigned char *nls=malloc((size_t)n);assert(nls && fread(nls,1,(size_t)n,f)==(size_t)n);fclose(f);
++    struct wine_aros_atoms s={0},bad={0};assert(!wine_aros_atoms_init(&bad,nls,1));
++    unsigned char saved[2]={nls[0],nls[1]};nls[0]=nls[1]=255;assert(!wine_aros_atoms_init(&bad,nls,(size_t)n));nls[0]=saved[0];nls[1]=saved[1];
++    assert(wine_aros_atoms_init(&s,nls,(size_t)n) && s.live==23);
++    assert(s.lower[0xc9]==0xe9 && s.lower[0x3a3]==0x3c3);
++    assert(!wine_aros_atoms_init(&s,nls,(size_t)n));free(nls);
++    puts("PASS pinned NLS validation, Unicode mapping and Wine bootstrap atoms");
++    unsigned char reply[600],upper[]={0xc9,0,0xa3,3,'X',0},lower[]={0xe9,0,0xc3,3,'x',0};
++    assert(!call(&s,107,0,upper,6,0,reply));unsigned atom=get(reply+8);assert(atom>0xc000);
++    assert(!call(&s,107,0,lower,6,0,reply) && get(reply+8)==atom);
++    assert(!call(&s,109,0,lower,6,0,reply) && get(reply+8)==atom);
++    assert(!call(&s,110,atom,NULL,0,5,reply));assert(get(reply+8)==2 && !get(reply+12) && get(reply+16)==6 && get(reply+4)==5 && !memcmp(reply+64,upper,5));
++    assert(!call(&s,108,atom,NULL,0,0,reply));assert(!call(&s,110,atom,NULL,0,6,reply) && get(reply+8)==1);
++    assert(!call(&s,108,atom,NULL,0,0,reply));assert(call(&s,109,0,upper,6,0,reply)==0xc0000034u);
++    assert(call(&s,110,atom,NULL,0,0,reply)==0xc0000008u && get(reply+8)==UINT32_MAX);
++    assert(s.live==23);puts("PASS Unicode case identity, preserved spelling, reference counts, partial names and deletion");
++    const unsigned char integer[]={'#',0,'4',0,'2',0};
++    assert(!call(&s,107,0,integer,6,0,reply) && get(reply+8)==42 && s.live==23);
++    assert(call(&s,108,42,NULL,0,0,reply)==0xc0000008u);
++    assert(call(&s,107,0,NULL,0,0,reply)==0xc0000033u);
++    unsigned char longname[512]={0};assert(call(&s,107,0,longname,512,0,reply)==0xc000000du);
++    wine_aros_atoms_destroy(&s);assert(!s.entries && !s.lower && !s.live);
++    puts("PASS integer names, refusal and complete table drain");
++}
+-- 
+2.54.0 (Apple Git-157)
+

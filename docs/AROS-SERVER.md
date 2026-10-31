@@ -39,8 +39,9 @@ payloads, empty segments, overflow, malformed sizes, truncation, overlap,
 unchanged outputs after rejection and preservation of server errors.
 
 The guest profile connects the codec to wine_server_call through the optional
-packet channel below. The AROS service loop has no server operation provider.
-Neither component is a server implementation or GUI acceptance.
+packet channel below. AROS providers are explicit: the global atom provider
+supplies four operations when enabled; other operations remain unsupported.
+The channel/codec alone is not a server implementation or GUI acceptance.
 Server object/session semantics, shared section mapping and the transport remain
 separate implementation work. Win32u startup additionally maps
 `\KernelObjects\__wine_session` and consumes SystemBasicInformation; a successful
@@ -112,3 +113,41 @@ uses SERVER_START_REQ(add_atom), two variable-data vectors and wine_server_call
 on the main thread and both console workers. Without a provider it must return
 STATUS_NOT_SUPPORTED, preserve the request and permit a subsequent call. This
 qualifies the call/transport refusal path, not successful atom operations or GUI.
+
+## Global atom provider
+
+`server_atoms.c` handles Wine add_atom, find_atom, delete_atom and
+get_atom_information requests. The maintained Windows layout fixture checks
+request IDs and all consumed/produced field offsets against pinned Wine headers.
+`--wine-server-atoms` additionally requires transport and pinned NLS staging;
+without this option the channel retains its missing-provider refusal profile.
+
+Initialization validates the little-endian l_intl.nls lowercase table across
+all65536 UTF16 code units and expands it into a native lookup table. Comparison
+uses Wine's single-code-unit lowercase mapping, not host locale or ASCII-only
+folding. It preserves the first inserted spelling. The table starts with Wine's
+23 standard global names, reserves0xc000 and reuses vacant string-atom slots.
+Adding an existing name increments its reference count; deletion frees only the
+last reference. Integer #n names follow Wine's parsing rules; direct query/delete
+of an integer atom returns the server's invalid-handle result. Queries return
+count, pinned=0, full name length and as many original name bytes as the caller
+can accept, including an odd-byte truncated buffer. Wine's incomplete final
+request WCHAR is ignored. Empty/oversized names and absent atoms return real
+server errors in a valid reply, not transport errors.
+
+The native controller owns one table shared by its admitted thread channels and
+destroys it after they drain. This establishes one-process session behavior;
+a shared multi-process session service is separate work. User atoms, class/window
+objects, shared-session mappings and desktop initialization are not implemented
+by this provider. Table initialization is bound to the same pinned NLS file
+staged for Wine; corrupt index structures fail before publishing the table.
+The reference count refuses overflow rather than invoking signed C overflow.
+
+`tools/test-server-atoms.py` tests the actual native provider with pinned NLS
+under HOST ASan/UBSan. The Windows fixture built by wincompat-aros's
+`tools/build-wgui-server-atoms.py` uses genuine Wine server request macros/client
+code and ntdll heap routines, exercising long Unicode names, native reply
+fragmentation, case identity, shared references across Windows threads, partial
+queries and removal through actual AROS services. Evidence and exact limits:
+wincompat-aros/docs/desktop/server-atoms-evidence.json. This is not a completed
+Wine server or GUI qualification.

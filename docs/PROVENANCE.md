@@ -397,3 +397,14 @@ failure injection; nine Win32u objects rebuild with direct AROS client reference
 The36-patch replay matches tree62c4fde602441d17b4d65ce67ddbe24c1ad7d480.
 Windows/native evidence and scope are maintained by wincompat-aros. No real
 server operation provider is included. Private downstream only; not submitted.
+
+## Global atom server operations
+
+Patch0037 is original LGPL-2.1-or-later provider code by John Knipper based on
+Wine11.0 server/atom.c semantics, server/unicode.c NLS format and generated
+server protocol layouts. Standard initial atom names/order originate in Wine;
+no derived implementation is copied into MIT/APL files. Pinned l_intl.nls stays
+an external source input. Three sanitized HOST suites and the PE layout gate
+pass. The37-patch replay matches tree84dcd19e4531d91898a483f2bfc26acbb1cf5893.
+Native operation evidence lives in wincompat-aros. User atoms and shared
+multi-process sessions are outside this provider. Private downstream only.
