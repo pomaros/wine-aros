@@ -3,6 +3,14 @@
 
 # Journal
 
+## MemoryBasicInformation queries execute under AROS
+
+Patch0004 tracks original allocation protection and registered loader images,
+marshals48-byte query results through protocol3 and preserves guest-only pointer
+stores. HOST sanitizer tests and exact four-patch replay pass. Real Wine queries
+identify executable ntdll and writable heap mappings under QEMU, with existing
+allocation/free tests and zero-resource teardown. [Evidence](docs/query-evidence.json).
+
 ## 2026-10-30 — Private project bootstrap
 
 Created the project documentation and pinned external inspection inputs.

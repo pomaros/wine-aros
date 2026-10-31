@@ -53,3 +53,14 @@ refusals. The three-patch replay matches its source tree; coherent AROS/QEMU
 executes the real DLL thunks with native mappings. Arbitrary invalid guest
 pointer exception conversion and full process startup are outside this result.
 See [evidence](virtual-evidence.json); no upstream submission.
+
+## Memory query and loader image metadata
+
+Patch0004 extends the original LGPL-2.1-or-later backend and dispatcher to
+MemoryBasicInformation and immutable image metadata registration. NT field
+semantics were checked against pinned winnt.h and ntdll/unix/virtual.c; the
+Windows ARM64 layout is separately compile-checked by the integration fixture.
+No Unix implementation is copied into AROS or MIT integration sources. The
+four-patch replay matches its source tree. HOST sanitizer and AROS object checks
+pass, and actual ntdll queries execute under coherent QEMU. [Evidence](query-evidence.json).
+Private PomAROS downstream work; no external upstream submission.

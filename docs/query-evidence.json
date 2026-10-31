@@ -1,0 +1,22 @@
+{
+  "result": "HOST_PASS_AND_AROS_NT_QUERY_PASS",
+  "source_commit": "fdbe5f4e975e0696ad8d16bf15a8b7ab1f72db47",
+  "host_receipt": "../wincompat-aros/artifacts/w-con-query-backend/result.json",
+  "host_receipt_sha256": "b5efe04a0e4528b5c06f07e0f7117d2731e48f77b8a7f845d5d748cb1ec371c2",
+  "host_input_hashes": {
+    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/virtual.c": "62465fa23a2be1fce0cce4967f0417155783c066c2806142ff9f600d12830eca",
+    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/virtual.h": "38278986b560b11e78635d40210e28109fdd5ced24ed4cd6896eecb90f429dd6",
+    "/Users/jkn/Source/aros-project/Build/w-con-wine-source/dlls/ntdll/aros/tests/virtual.c": "b2355ea2ecb18806784e9cee696d8921c6c7bb9989076675d2a02dc4ede39785"
+  },
+  "replay": {
+    "result": "IDENTICAL_TREE",
+    "source_commit": "fdbe5f4e975e0696ad8d16bf15a8b7ab1f72db47",
+    "replay_commit": "6c042552a767ab5e367817b21b313d834d0acb2d",
+    "tree": "03004260b4d2719cbeca3a862b195a054e245fd3",
+    "patches": 4
+  },
+  "runtime_evidence": "https://github.com/pomaros/wincompat-aros/blob/main/docs/console/query-runtime-evidence.json",
+  "runtime_receipt_sha256": "33833042d3497de0108cded1ed5226e856a946e3accd7c6e7873fbf99fbb3cca",
+  "guest_result": "[WCONBOOT] PASS wine_ntdll_pe=1 nt_yields=16 nt_memory=7 nt_query=2 image_base=1 heap_query=1 heap_create=1 heap_zero=512 heap_free=1 process_cleanup=1 invalid_service=1 retained_pages=0",
+  "limits": "MemoryBasicInformation only; not Wine process initialization; no external upstream submission"
+}

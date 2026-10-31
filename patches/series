@@ -2,3 +2,4 @@
 0001-ntdll-Add-isolated-ARM64-AROS-syscall-transport.patch
 0002-ntdll-track-aros-virtual-memory.patch
 0003-ntdll-marshal-aros-virtual-memory.patch
+0004-ntdll-query-aros-virtual-memory.patch

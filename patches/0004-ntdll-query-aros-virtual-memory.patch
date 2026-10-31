@@ -1,0 +1,310 @@
+From fdbe5f4e975e0696ad8d16bf15a8b7ab1f72db47 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 10:24:45 +0100
+Subject: [PATCH] ntdll: Query AROS private regions and registered PE image
+ mappings.
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 24 +++++++++
+ dlls/ntdll/aros/tests/virtual.c  | 61 ++++++++++++++++++++++
+ dlls/ntdll/aros/virtual.c        | 88 +++++++++++++++++++++++++++++++-
+ dlls/ntdll/aros/virtual.h        | 23 ++++++++-
+ 4 files changed, 192 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index f830986..3c20e48 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -37,6 +37,9 @@
+  * words 1/2 contain the new base/size. Loads/stores occur in the guest root.
+  * Null/aliased argument storage is refused. Unmapped/read-only pointers still
+  * fault the restricted context; conversion to NTSTATUS needs exception support.
++ * Protocol 3 implements MemoryBasicInformation for NtQueryVirtualMemory:
++ * successful reply word1=48, bytes16..63 contain the Windows structure.
++ * Output and optional length stores execute only in the guest root.
+  * Reply word 0 is NTSTATUS. Guest pointer arguments are numeric addresses,
+  * NEVER native pointers. Stack arguments and pointed-to buffers require a
+  * separate validated copy protocol before any such service is implemented.
+@@ -69,6 +72,13 @@ __wine_aros_dispatcher:
+     mov x10, #1
+     add x11, sp, #80
+     stp x10, x11, [x20, #16]
++    cmp x8, #0x23 /* NtQueryVirtualMemory: output=x3, optional length=x5 */
++    b.ne 9f
++    stp x3, x5, [sp, #48]
++    mov x10, #3
++    str x10, [x20, #16]
++    b 6f
++9:
+     cmp x8, #0x18 /* NtAllocateVirtualMemory: base=x1, size=x3 */
+     b.eq 5f
+     cmp x8, #0x1e /* NtFreeVirtualMemory: base=x1, size=x2 */
+@@ -100,6 +110,20 @@ __wine_aros_dispatcher:
+     ldr w0, [x20]
+     tbnz w0, #31, 4f
+     ldr x8, [sp, #64]
++    cmp x8, #0x23
++    b.ne 9f
++    ldp x12, x13, [sp, #48]
++    ldp x10, x11, [x20, #16]
++    stp x10, x11, [x12]
++    ldp x10, x11, [x20, #32]
++    stp x10, x11, [x12, #16]
++    ldp x10, x11, [x20, #48]
++    stp x10, x11, [x12, #32]
++    cbz x13, 4f
++    ldr x10, [x20, #8]
++    str x10, [x13]
++    b 4f
++9:
+     cmp x8, #0x18
+     b.eq 8f
+     cmp x8, #0x1e
+diff --git a/dlls/ntdll/aros/tests/virtual.c b/dlls/ntdll/aros/tests/virtual.c
+index 7e991c2..488e617 100644
+--- a/dlls/ntdll/aros/tests/virtual.c
++++ b/dlls/ntdll/aros/tests/virtual.c
+@@ -51,8 +51,69 @@ static void init(struct wine_aros_vm *vm,struct mock *m)
+     struct wine_aros_vm_ops ops={m,reserve,commit,decommit,release};
+     memset(vm,0,sizeof(*vm));memset(m,0,sizeof(*m));assert(wine_aros_vm_init(vm,&ops,START,START+COUNT*PAGE));
+ }
++static void query_tests(void)
++{
++    struct mock m;struct wine_aros_vm vm;
++    struct wine_aros_vm_basic info,sentinel;
++    uint64_t base=0,size=4*PAGE;
++    init(&vm,&m);memset(&sentinel,0xa5,sizeof(sentinel));info=sentinel;
++    assert(!wine_aros_vm_allocate(&vm,&base,&size,0x2000,4));
++    size=2*PAGE;assert(!wine_aros_vm_allocate(&vm,&base,&size,0x1000,4));
++    uint64_t third=base+2*PAGE;size=PAGE;
++    assert(!wine_aros_vm_allocate(&vm,&third,&size,0x1000,2));
++    assert(!wine_aros_vm_query(&vm,base+123,&info));
++    assert(info.base==base && info.allocation_base==base && info.allocation_protection==4 &&
++           info.size==2*PAGE && info.state==0x1000 && info.protection==4 && info.type==0x20000 &&
++           !info.reserved && !info.reserved2);
++    assert(!wine_aros_vm_query(&vm,base+PAGE+1,&info) && info.base==base+PAGE && info.size==PAGE);
++    assert(!wine_aros_vm_query(&vm,third,&info) && info.size==PAGE && info.protection==2);
++    assert(!wine_aros_vm_query(&vm,base+3*PAGE,&info) && info.state==0x2000 && !info.protection && info.size==PAGE);
++    uint64_t other=0;size=PAGE;
++    assert(!wine_aros_vm_allocate(&vm,&other,&size,0x2000,2) && other==base+65536);
++    assert(!wine_aros_vm_query(&vm,base+4*PAGE,&info) && info.state==0x10000 && info.size==12*PAGE &&
++           !info.allocation_base && !info.allocation_protection && !info.type && info.protection==1);
++    size=2*PAGE;assert(!wine_aros_vm_free(&vm,&base,&size,0x4000));
++    assert(!wine_aros_vm_query(&vm,base,&info) && info.state==0x2000 && info.size==2*PAGE && info.allocation_protection==4);
++    const uint64_t image=UINT64_C(0x200000000);
++    unsigned char protections[]={2,0x20,0x20,4};
++    assert(wine_aros_vm_register_image(&vm,image,sizeof(protections)*PAGE,protections));
++    assert(!wine_aros_vm_register_image(&vm,image,4*PAGE,protections));
++    assert(!wine_aros_vm_register_image(&vm,START,4*PAGE,protections));
++    assert(!wine_aros_vm_register_image(&vm,image+1,4*PAGE,protections));
++    assert(!wine_aros_vm_register_image(&vm,UINT64_MAX-65535,65536,protections));
++    unsigned char bad=0x40;assert(!wine_aros_vm_register_image(&vm,image+65536,PAGE,&bad));
++    protections[1]=1; /* Metadata is owned, not borrowed from caller storage. */
++    assert(!wine_aros_vm_query(&vm,image+PAGE+7,&info) && info.base==image+PAGE &&
++           info.allocation_base==image && info.size==2*PAGE && info.state==0x1000 &&
++           info.protection==0x20 && info.type==0x1000000 && info.allocation_protection==0x80);
++    info=sentinel;assert(wine_aros_vm_query(&vm,image+4*PAGE,&info)==0xc00000bb && !memcmp(&info,&sentinel,sizeof(info)));
++    vm.poisoned=1;assert(wine_aros_vm_query(&vm,base,&info)==0xc0000001 && !memcmp(&info,&sentinel,sizeof(info)));vm.poisoned=0;
++    for (unsigned test=0;test<7;++test) {
++        uint64_t packet[32]={3,0x23,3,0,UINT64_MAX,image+PAGE,0,0x1234,48,0x5678};
++        if(test==1) packet[4]=42;
++        if(test==2) packet[6]=1;
++        if(test==3) packet[8]=47;
++        if(test==4) packet[7]=0;
++        if(test==5) packet[9]=packet[7]+47; /* overlapping output ranges */
++        if(test==6) packet[9]=0;
++        wine_aros_vm_dispatch(&vm,(unsigned char *)packet);
++        if(!test || test==6) {
++            memcpy(&info,packet+2,sizeof(info));
++            assert(!packet[0] && packet[1]==48 && info.allocation_base==image && info.protection==0x20);
++        } else assert((packet[0]&0x80000000) && !packet[1] && !packet[2]);
++    }
++    assert(wine_aros_vm_destroy(&vm) && !m.live && !vm.images);
++    assert(wine_aros_vm_register_image(&vm,image,PAGE,protections));
++    struct wine_aros_vm_ops ops={&m,reserve,commit,decommit,release};
++    assert(!wine_aros_vm_init(&vm,&ops,START,START+COUNT*PAGE));
++    assert(wine_aros_vm_forget_image(&vm,image) && !wine_aros_vm_forget_image(&vm,image));
++    assert(wine_aros_vm_query(&vm,image,&info)==0xc00000bb);
++    assert(wine_aros_vm_destroy(&vm));
++    puts("PASS query coalescing, image ownership, unknown-range refusal and copied query protocol");
++}
+ int main(void)
+ {
++    query_tests();
+     struct mock m;struct wine_aros_vm vm;uint64_t base,size,other,bytes;
+     init(&vm,&m);base=0;size=2*PAGE;
+     assert(!wine_aros_vm_allocate(&vm,&base,&size,0x2000,4) && base==START && size==2*PAGE && !m.committed[0]);
+diff --git a/dlls/ntdll/aros/virtual.c b/dlls/ntdll/aros/virtual.c
+index d884617..3fcd1c8 100644
+--- a/dlls/ntdll/aros/virtual.c
++++ b/dlls/ntdll/aros/virtual.c
+@@ -29,6 +29,7 @@ struct wine_aros_vm_region
+ {
+     struct wine_aros_vm_region *next;
+     uint64_t base, size;
++    uint32_t allocation_protection;
+     unsigned char pages[]; /* zero = reserved; otherwise native permission + 1 */
+ };
+ static int round_range(uint64_t address,uint64_t bytes,uint64_t alignment,uint64_t *base,uint64_t *size)
+@@ -50,7 +51,7 @@ static int permissions(uint32_t protection,unsigned *access)
+ }
+ int wine_aros_vm_init(struct wine_aros_vm *vm,const struct wine_aros_vm_ops *ops,uint64_t begin,uint64_t end)
+ {
+-    if (!vm || vm->regions || !ops || !ops->reserve || !ops->commit || !ops->decommit || !ops->release ||
++    if (!vm || vm->regions || vm->images || !ops || !ops->reserve || !ops->commit || !ops->decommit || !ops->release ||
+         !begin || begin>=end || ((begin|end)&(GRANULE-1))) return 0;
+     *vm=(struct wine_aros_vm){.ops=*ops,.begin=begin,.end=end};return 1;
+ }
+@@ -106,7 +107,7 @@ uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64
+         }
+         if (*link && size>(*link)->base-base) return CONFLICT;
+         if (size/PAGE>SIZE_MAX-sizeof(*r) || !(r=calloc(1,sizeof(*r)+(size_t)(size/PAGE)))) return NO_MEMORY;
+-        r->base=base;r->size=size;
++        r->base=base;r->size=size;r->allocation_protection=protection;
+         if (!vm->ops.reserve(vm->ops.opaque,base,size)) { free(r);return NO_MEMORY; }
+         r->next=*link;*link=r;created=1;
+     }
+@@ -177,10 +178,79 @@ uint32_t wine_aros_vm_free(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_t *
+     }
+     *base_ptr=base;*size_ptr=size;return SUCCESS;
+ }
++int wine_aros_vm_register_image(struct wine_aros_vm *vm,uint64_t base,uint64_t size,
++                               const unsigned char *page_protections)
++{
++    struct wine_aros_vm_region *r,**link;
++    if (!vm || !vm->begin || vm->poisoned || !page_protections || !base || !size ||
++        (base&(GRANULE-1)) || (size&(PAGE-1)) || size>UINT64_MAX-base ||
++        (base<vm->end && vm->begin<base+size) || size/PAGE>SIZE_MAX-sizeof(*r)) return 0;
++    link=&vm->images;
++    while (*link && (*link)->base<base) {
++        if (base-(*link)->base<(*link)->size) return 0;
++        link=&(*link)->next;
++    }
++    if (*link && size>(*link)->base-base) return 0;
++    for (size_t i=0;i<size/PAGE;++i) {
++        unsigned access;
++        if (page_protections[i]!=0x20 && !permissions(page_protections[i],&access)) return 0;
++    }
++    if (!(r=calloc(1,sizeof(*r)+(size_t)(size/PAGE)))) return 0;
++    r->base=base;r->size=size;r->allocation_protection=0x80; /* SEC_IMAGE allocation policy */
++    for (size_t i=0;i<size/PAGE;++i) {
++        unsigned access=5;
++        if (page_protections[i]!=0x20) permissions(page_protections[i],&access);
++        r->pages[i]=(unsigned char)(access+1);
++    }
++    r->next=*link;*link=r;return 1;
++}
++int wine_aros_vm_forget_image(struct wine_aros_vm *vm,uint64_t base)
++{
++    if (!vm) return 0;
++    struct wine_aros_vm_region **link=&vm->images;
++    while (*link && (*link)->base!=base) link=&(*link)->next;
++    if (!*link) return 0;
++    struct wine_aros_vm_region *r=*link;*link=r->next;free(r);return 1;
++}
++uint32_t wine_aros_vm_query(struct wine_aros_vm *vm,uint64_t address,struct wine_aros_vm_basic *output)
++{
++    struct wine_aros_vm_region *r;
++    struct wine_aros_vm_basic info={0};
++    if (!vm || !output || !vm->begin) return INVALID_PARAMETER;
++    if (vm->poisoned) return UNSUCCESSFUL;
++    uint64_t base=address&~(PAGE-1);
++    r=containing(vm,base,1);
++    info.type=0x20000; /* MEM_PRIVATE */
++    if (!r) for (r=vm->images;r;r=r->next) {
++        if (base>=r->base && base-r->base<r->size) { info.type=0x1000000;break; }
++    }
++    info.base=base;
++    if (r) {
++        size_t page=(size_t)((base-r->base)/PAGE),end=page+1;
++        while (end<r->size/PAGE && r->pages[end]==r->pages[page]) ++end;
++        info.allocation_base=r->base;info.allocation_protection=r->allocation_protection;
++        info.size=(end-page)*PAGE;info.state=r->pages[page]?MEM_COMMIT:MEM_RESERVE;
++        switch (r->pages[page]) {
++        case 0: info.protection=0;break;
++        case 1: info.protection=1;break;
++        case 2: info.protection=2;break;
++        case 4: info.protection=4;break;
++        case 6: info.protection=0x20;break;
++        default: return UNSUCCESSFUL;
++        }
++    } else {
++        if (base<vm->begin || base>=vm->end) return NOT_SUPPORTED;
++        uint64_t end=vm->end;
++        for (r=vm->regions;r;r=r->next) if (r->base>base) {end=r->base;break;}
++        info.size=end-base;info.state=0x10000;info.protection=1;info.type=0;
++    }
++    *output=info;return SUCCESS;
++}
+ int wine_aros_vm_destroy(struct wine_aros_vm *vm)
+ {
+     if (!vm) return 0;
+     while (vm->regions) if (!release_region(vm,vm->regions)) return 0;
++    while (vm->images) wine_aros_vm_forget_image(vm,vm->images->base);
+     return 1;
+ }
+ 
+@@ -188,6 +258,20 @@ void wine_aros_vm_dispatch(struct wine_aros_vm *vm,unsigned char packet[256])
+ {
+     uint64_t words[32],base,size;uint32_t status=UINT32_C(0xc000001c);
+     memcpy(words,packet,sizeof(words));
++    if (words[0]==3 && words[1]==0x23 && words[2]==3) {
++        struct wine_aros_vm_basic info;
++        _Static_assert(sizeof(info)==48,"Windows ARM64 memory information size");
++        status=INVALID_PARAMETER;
++        if (words[4]!=UINT64_MAX || words[6]) status=NOT_SUPPORTED;
++        else if (words[8]<sizeof(info)) status=UINT32_C(0xc0000004);
++        else if (!words[7] || words[7]>UINT64_MAX-sizeof(info) ||
++                 (words[9] && words[9]>UINT64_MAX-8)) status=UINT32_C(0xc0000005);
++        else if (!words[9] || !(words[9]<words[7]+sizeof(info) && words[7]<words[9]+8))
++            status=wine_aros_vm_query(vm,words[5],&info);
++        memset(words,0,sizeof(words));words[0]=status;
++        if (!status) { words[1]=sizeof(info);memcpy(words+2,&info,sizeof(info)); }
++        memcpy(packet,words,sizeof(words));return;
++    }
+     base=words[12];size=words[13];
+     if (words[0]==3 && words[2]==2 && (words[1]==0x18 || words[1]==0x1e))
+     {
+diff --git a/dlls/ntdll/aros/virtual.h b/dlls/ntdll/aros/virtual.h
+index 0d21d2d..38733da 100644
+--- a/dlls/ntdll/aros/virtual.h
++++ b/dlls/ntdll/aros/virtual.h
+@@ -23,7 +23,7 @@ struct wine_aros_vm_region;
+ struct wine_aros_vm
+ {
+     struct wine_aros_vm_ops ops;
+-    struct wine_aros_vm_region *regions;
++    struct wine_aros_vm_region *regions, *images;
+     uint64_t begin, end;
+     unsigned poisoned;
+ };
+@@ -40,6 +40,25 @@ uint32_t wine_aros_vm_free(struct wine_aros_vm *, uint64_t *base, uint64_t *size
+ /* Retain records on failed release; caller can retry even after poison.
+  * Returns one only when every native reservation was acknowledged released. */
+ int wine_aros_vm_destroy(struct wine_aros_vm *);
+-/* Decode a copied protocol-2 NT packet in place; native controller only. */
++/* Numeric Windows ARM64 MEMORY_BASIC_INFORMATION, including zero padding. */
++struct wine_aros_vm_basic
++{
++    uint64_t base, allocation_base;
++    uint32_t allocation_protection, reserved;
++    uint64_t size;
++    uint32_t state, protection, type, reserved2;
++};
++/* Metadata for an already published, controller-owned PE image outside the
++ * allocation pool. One Windows protection byte per committed 4K page; only
++ * NOACCESS/READONLY/READWRITE/EXECUTE_READ are admitted. No mapping is created.
++ * The controller must unregister before changing/unmapping this image. */
++int wine_aros_vm_register_image(struct wine_aros_vm *, uint64_t base, uint64_t size,
++                               const unsigned char *page_protections);
++int wine_aros_vm_forget_image(struct wine_aros_vm *, uint64_t base);
++/* Queries private reservations, registered images and free gaps INSIDE the
++ * allocation pool. Unknown addresses outside it are NOT reported as free.
++ * Failure leaves output untouched; never dereferences the guest address. */
++uint32_t wine_aros_vm_query(struct wine_aros_vm *, uint64_t address, struct wine_aros_vm_basic *);
++/* Decode copied protocol-2 allocate/free or protocol-3 query packets in place. */
+ void wine_aros_vm_dispatch(struct wine_aros_vm *, unsigned char packet[256]);
+ #endif
+-- 
+2.50.1 (Apple Git-155)
+

@@ -23,8 +23,9 @@ The native controller binds callbacks to the owned AROS domain API.
 The supported subset is private reserve/commit, page-range decommit and complete
 allocation release with size0. Read/write, read-only and no-access are supported;
 execute/guard/cache policies and additional allocation flags are explicitly
-refused. Partial release, mapped sections, virtual-memory query and protection
-changes require additional implementation. This is not a complete NT VM backend.
+refused. Partial release, mapped sections and protection changes require additional
+implementation. MemoryBasicInformation queries cover the tracked pool and
+registered PE images. This is not a complete NT VM backend.
 
 Every record survives until native release acknowledges retirement. A failed
 commit rolls back newly committed pages without decommitting preexisting ones.
@@ -46,8 +47,9 @@ reservation independence, collisions, rounding, overflow, unsupported-policy
 refusals, exhaustion, rollback and retained ownership after release failure.
 ASan/UBSan run on the host; the optional AROS object compile does not execute
 inside AROS. [Evidence](virtual-evidence.json) records this distinction. The linked runtime evidence separately qualifies four actual guest NT memory
-calls, stack parameter copies and zero/recommit under coherent AROS/QEMU. Heap
-creation and complete Wine process initialization remain pending.
+calls, stack parameter copies and zero/recommit under coherent AROS/QEMU. Real Wine heap creation/allocation/free and image/heap queries also execute
+under AROS, as recorded in [query evidence](query-evidence.json). Complete Wine
+process initialization remains pending.
 
 
 Protocol2 uses the scalar packet fields plus input base/size at byte96/104.
@@ -57,3 +59,30 @@ or aliased parameter storage is rejected locally. Unmapped or read-only pointer
 storage still faults the restricted context; NTSTATUS exception conversion is
 not implemented and must not be claimed. General stack arguments, I/O buffers,
 remote process operations and recursive dispatch require additional protocols.
+
+## Memory information and image registration
+
+`wine_aros_vm_query` rounds the queried address down to a4K page and returns
+consecutive pages with equal state/protection, stopping at the allocation's
+end. The original allocation protection is distinct from current page access.
+Reserved pages report no current protection; committed no-access pages remain
+MEM_COMMIT. Free gaps are reported only inside the controller's known pool.
+Unregistered addresses outside that pool are unsupported, never guessed free.
+
+`wine_aros_vm_register_image` copies per-page protections for a PE image already
+published by the native controller outside the pool. It neither allocates nor
+changes native mappings. Registered images report MEM_IMAGE with SEC_IMAGE
+allocation policy and their current section protections. The controller must
+forget the record before unmapping or changing its permissions. Destroy releases
+private allocations through callbacks and frees image metadata; native image
+backing is owned by the enclosing domain, not by this registration. Duplicate,
+overlapping, overflowing, misaligned and unsupported-protection registrations
+fail. Live image metadata also prevents accidental reinitialization.
+
+Protocol3 admits only current-process MemoryBasicInformation and validates output
+capacity, null/overflowing ranges and overlap with the optional result length.
+Success replies carry length48 in word1 and the48-byte Windows ARM64 structure
+at byte16. The dispatcher copies it to the guest output buffer, then writes the
+optional length in the guest root. No guest pointer is dereferenced natively.
+Other classes, remote processes and invalid guest pointer exception conversion
+remain unsupported. [HOST, replay and runtime evidence](query-evidence.json).

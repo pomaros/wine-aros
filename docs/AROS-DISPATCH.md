@@ -30,7 +30,7 @@ The 256-byte request contains little-endian 64-bit words:
 |---|---|
 | 0 | Service opcode 3 |
 | 8 | Wine syscall number |
-| 16 | Protocol version 1 (scalar) or 2 (VM parameters) |
+| 16 | Protocol version1 (scalar),2 (VM parameters) or3 (VM query) |
 | 24 | Original guest stack address |
 | 32–95 | Arguments x0 through x7 |
 | 96–111 | Protocol2: dereferenced base and size; protocol1: zero |
@@ -43,9 +43,15 @@ parameter copies in the guest root; see [the VM backend](AROS-VIRTUAL.md).
 The diagnostic controller implements NtYieldExecution using AROS's scheduler;
 the optional VM backend binds private allocation/free to the domain controller.
 An unknown service number is rejected. This does not implement the
-file/thread/virtual-memory services required for Wine process initialization.
+remaining file/thread/virtual-memory services required for Wine process initialization.
 
 The integration diagnostic and runtime receipts belong to private wincompat-aros.
 Qualification must exercise the actual ntdll thunk, its return convention,
 service replies and complete domain teardown. A compiled dispatcher is not
 runtime qualification or full W-CON acceptance.
+
+Protocol3 handles NtQueryVirtualMemory MemoryBasicInformation. Reply word1 is
+48 and bytes16..63 hold the result; the dispatcher writes it and the optional
+length only on success, preserving the same thunk return and nonvolatile ABI.
+The copied native adapter validates the output shape before any guest stores.
+See [query evidence](query-evidence.json) for real image/heap calls under AROS.
