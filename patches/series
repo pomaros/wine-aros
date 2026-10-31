@@ -66,3 +66,4 @@
 0065-ntdll-aros-monitor-topology.patch
 0066-ntdll-aros-client-user-identities.patch
 0067-ntdll-aros-client-user-wire.patch
+0068-ntdll-aros-window-lifecycle.patch

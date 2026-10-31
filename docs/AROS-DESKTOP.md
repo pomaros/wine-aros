@@ -94,9 +94,8 @@ HOST tests check backing bytes, styles/DPI, repeated calls, default inheritance,
 separate desktops, class detachment and ordered invalidation. The Windows
 fixture issues actual requests and reads USER entries/window payloads through
 its read-only Wine mapping; workers see their own inherited desktop roots.
-This qualifies root object ownership only. Message queues, window creation,
-geometry changes, drawing, fonts, input and interactive GUI acceptance need
-separate integration. Explorer process creation is not supplied by this API.
+Root ownership is separate from ordinary window creation, geometry changes,
+drawing, fonts, input and interactive GUI acceptance. Explorer process creation is not supplied by this API.
 
 
 Root windows embed [property containers](AROS-PROPERTIES.md). Property requests
@@ -104,3 +103,39 @@ validate the actual USER handle, then use independent global atoms and opaque
 Windows values. Root destruction releases every remaining property atom after
 revoking USER/shared identities. A missing display-device property returns the
 ordinary absent value; the provider does not manufacture a display GUID.
+
+## Ordinary window lifecycle
+
+Requests142/143 create and destroy thread-owned windows in the same USER table
+as Desktop/Message roots. Creation resolves the real class (including instance),
+retains its window reference and returns its guest client pointer and extra-byte
+count. Each record owns zero-initialized extra bytes, a window shared payload,
+style/extended style, instance, native thread/process identity, desktop and
+parent/owner relations. The class locator and DPI context are published through
+the real shared store before USER identity publication. Desktop CREATEWINDOW
+access is required; parent and current desktop must agree. A null ordinary
+parent selects the current desktop root. Storage is bounded to4096 ordinary
+windows per process profile.
+
+The native queue manager installs a creation callback which prepares the actual
+thread queue. HOST desktop fixtures use an explicit mechanism-test callback;
+only AROS integration exercises the queue provider. Cross-thread child creation
+requires attach_thread_input and is explicitly unsupported in this profile.
+Child DPI inherits its parent; top-level DPI follows Wine's requested awareness
+and default per-monitor context. Window users pin the creator's desktop binding
+against switching until the last window is removed.
+
+Destruction revokes children in iterative postorder, bounding native stack use
+for deep trees. Owner relationships do not make owned windows children: owner
+references are cleared on owner destruction, and owned windows retain their own
+lifetime. USER revocation precedes shared payload invalidation and release of
+properties, class references and desktop users/references. Destroy handle0 and
+thread retirement remove the thread's remaining windows; stopped-process teardown
+removes all ordinary windows before roots and desktop bindings. Failures after
+irreversible publication/revocation poison the session; stopped-client cleanup
+releases native bookkeeping. Six creation and four destruction write failures
+are covered separately from ordinary lifecycle tests.
+
+These records are initially unlinked window state. Geometry, z-order, painting,
+message delivery and native presentation are separate operations; successful
+creation alone does not display a window.

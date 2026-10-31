@@ -712,3 +712,13 @@ include/ntuser.h object types and wine/server_protocol.h layouts. Client entries
 share the existing allocator and owned token lifetime; no upstream code or
 external patch copied and no upstream submission. Generic window/hook allocation
 is refused to preserve native typed owner integrity.
+
+
+## Ordinary window lifecycle
+
+Patch0068 is John Knipper's LGPL-2.1-or-later backend extension. Contracts
+inspected in pinned server/window.c create_window/destroy_window/free-window
+ownership, class lifetime and DPI handling, plus server_protocol.h wire layouts.
+Native records extend the existing root owner representation and share the
+actual USER/class/desktop/queue providers. No external patch copied and no
+upstream submission. Presentation and cross-thread input attachment are separate.
