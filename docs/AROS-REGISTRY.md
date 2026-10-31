@@ -7,11 +7,17 @@ The AROS Wine backend owns a process-local, volatile registry profile. Native
 provisioning creates keys (including parents) and DWORD values before guest
 execution. NtOpenKey and normal-option NtOpenKeyEx search that state, check the provisioned per-key rights, and
 returns a shared-table key handle. The default grant is KEY_READ. NtCreateKey
-supports opening an existing provisioned key with normal options, no class or
-title, and optional REG_OPENED_EXISTING_KEY disposition. Creating absent keys
-returns NOT_SUPPORTED. Missing keys/parents/values fail in lookup operations. NtQueryValueKey supports
+opens existing keys or creates an absent final component with normal or volatile
+options, no class/title, and an optional created/existing disposition. Missing
+intermediate keys return OBJECT_NAME_NOT_FOUND so Wine's recursive helper can
+create them individually. Creation requires a writable native parent grant and
+KEY_CREATE_SUB_KEY on a supplied root handle; children inherit the parent grant.
+A normal child of an explicitly volatile parent returns CHILD_MUST_BE_VOLATILE;
+opening an existing volatile key does not change its storage flag.
+Guest growth is bounded to4096 nodes and1MiB of key names, with a32767-character
+resolved path limit. Failed rights checks or handle allocation publish no key. Missing keys/parents/values fail in lookup operations. NtQueryValueKey supports
 KeyValuePartialInformation for DWORDs, with required length, short-buffer and
-partial-copy behavior. Other classes and NT mutation/persistence APIs are not
+partial-copy behavior. Value mutations, other information classes and persistence are not
 implemented. Key/value lookup is ASCII case-insensitive; other Unicode names
 return NOT_SUPPORTED rather than incorrect case folding.
 

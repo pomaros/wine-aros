@@ -1,0 +1,189 @@
+From 9fc4102a196eaf51f3719ad7bc0940a78630f26d Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 21:03:03 +0100
+Subject: [PATCH] ntdll: create bounded volatile registry keys with inherited
+ profile rights
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 10 ++++++++
+ dlls/ntdll/aros/registry.c       | 43 +++++++++++++++++++++++---------
+ dlls/ntdll/aros/registry.h       |  8 +++---
+ dlls/ntdll/aros/tests/registry.c | 26 +++++++++++++++++--
+ 4 files changed, 70 insertions(+), 17 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index ebfe57b..1e2cd6e 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -249,6 +249,13 @@ __wine_aros_dispatcher:
+     uxtw x10, w3
+     str x10, [x20, #56]
+ .Laros_key_options_ready:
++    cmp x8, #0x1d
++    b.ne .Laros_key_create_ready
++    uxtw x10, w3
++    str x10, [x20, #56]
++    uxtw x10, w5
++    str x10, [x20, #72]
++.Laros_key_create_ready:
+     cbz x2, 7f
+     ldr w10, [x2]
+     cmp w10, #48
+@@ -1121,8 +1128,11 @@ __wine_aros_dispatcher:
+     add x14, x14, #1
+     b .Laros_value_copy
+ .Laros_key_reply:
++    cmp x8, #0x1d
++    b.eq .Laros_key_clear_output
+     cmp x8, #0xb0
+     b.ne .Laros_key_reply_existing
++.Laros_key_clear_output:
+     ldr x12, [sp, #48]
+     cbz x12, 4f
+     str xzr, [x12] /* pinned Wine clears NtOpenKeyEx output also on failure */
+diff --git a/dlls/ntdll/aros/registry.c b/dlls/ntdll/aros/registry.c
+index 3709a00..c379560 100644
+--- a/dlls/ntdll/aros/registry.c
++++ b/dlls/ntdll/aros/registry.c
+@@ -4,7 +4,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ struct value { struct value *next;char *name;uint32_t data; };
+-struct wine_aros_registry_node { struct wine_aros_registry_node *next;char *name;struct value *values;uint32_t access; };
++struct wine_aros_registry_node { struct wine_aros_registry_node *next;char *name;struct value *values;uint32_t access;unsigned volatile_key; };
+ struct key { struct wine_aros_registry_node *node;uint32_t access; };
+ static unsigned lower(unsigned c) { return c>='A' && c<='Z'?c+32:c; }
+ static char *copy(const char *s)
+@@ -88,34 +88,53 @@ void wine_aros_registry_dispatch(struct wine_aros_registry *r,const struct wine_
+     if(h[1]==0x12 || h[1]==0x1d || h[1]==0xb0) {
+         if(!range(h[4],8)) {status=0xc0000005u;goto done;}
+         if(h[5]>UINT32_MAX)goto done;
+-        if(h[1]==0xb0) {
+-            if(h[7] || (h[13]&~UINT64_C(0x40)))goto done;
++        if(h[1]==0xb0 || h[1]==0x1d) {
++            if((h[1]==0xb0 && h[7]) || (h[13]&~UINT64_C(0x40)))goto done;
+         } else if(h[13]!=0x40)goto done;
+         if(h[1]==0x1d) {
+-            if(h[7] || h[8] || h[9])goto done; /* title0,classNULL,normal options */
++            if(h[7] || h[8] || h[9]>1)goto done; /* title0,classNULL,normal/volatile options */
+             if(h[10] && !range(h[10],4)) {status=0xc0000005u;goto done;}
+             if(h[10] && h[4]<h[10]+4 && h[10]<h[4]+8) {status=0xc000000du;goto done;}
+         }
++        struct key *root=NULL;
+         if(h[12]) {
+-            struct key *root=wine_aros_handle_get(r->handles,h[12],WINE_AROS_KEY);
++            root=wine_aros_handle_get(r->handles,h[12],WINE_AROS_KEY);
+             if(!root) {status=0xc0000008u;goto done;}
+             if(name[0]=='\\') {status=0xc000003bu;goto done;}
+             size_t n=strlen(root->node->name),m=strlen(name);
++            if(n+m+1>32767) {status=0xc0000106u;goto done;}
+             char *full=malloc(n+m+2);if(!full) {status=0xc0000017u;goto done;}
+-            memcpy(full,root->node->name,n);full[n]='\\';memcpy(full+n+1,name,m+1);free(name);name=full;
++            memcpy(full,root->node->name,n);if(m) {full[n]='\\';memcpy(full+n+1,name,m+1);} else full[n]=0;free(name);name=full;
+         } else if(name[0]!='\\') {status=0xc000003bu;goto done;}
+-        struct wine_aros_registry_node *n=find(r,name);
++        struct wine_aros_registry_node *n=find(r,name);int created=0;
+         if(!n) {
+-            if(h[1]==0x1d)goto done; /* Creating absent keys is not implemented. */
++            if(h[1]==0x1d) {
++                char *last=strrchr(name,'\\');
++                if(!last || !last[1] || strstr(name,"\\\\")) {status=0xc0000033u;goto done;}
++                *last=0;struct wine_aros_registry_node *parent=find(r,name);*last='\\';
++                /* Wine's recursive helper reacts to NAME_NOT_FOUND for missing intermediates. */
++                if(!parent) {status=0xc0000034u;goto done;}
++                if(parent->volatile_key && !h[9]) {status=0xc0000181u;goto done;}
++                if(!(parent->access&4) || (root && !(root->access&4))) {status=0xc0000022u;goto done;}
++                size_t count=0,bytes=strlen(name)+1;for(n=r->nodes;n;n=n->next) {++count;bytes+=strlen(n->name)+1;}
++                if(count>=4096 || bytes>1048576) {status=0xc0000017u;goto done;}
++                if(!(n=calloc(1,sizeof(*n)))) {status=0xc0000017u;goto done;}
++                if(!(n->name=copy(name))) {free(n);status=0xc0000017u;goto done;}
++                n->access=parent->access;n->volatile_key=(unsigned)h[9];created=1;
++            } else {
+             char *last=strrchr(name,'\\');if(last)*last=0;
+             status=last && find(r,name)?0xc0000034u:0xc000003au;goto done;
++            }
+         }
+         /* Per-key rights come from the actual provisioned profile. */
+-        if((h[5]&~UINT64_C(0x02000000))&~(uint64_t)n->access) {status=0xc0000022u;goto done;}
+-        struct key *key=malloc(sizeof(*key));if(!key) {status=0xc0000017u;goto done;}
++        if((h[5]&~UINT64_C(0x02000000))&~(uint64_t)n->access) {
++            if(created) {free(n->name);free(n);}status=0xc0000022u;goto done;
++        }
++        struct key *key=malloc(sizeof(*key));if(!key) {if(created) {free(n->name);free(n);}status=0xc0000017u;goto done;}
+         key->node=n;key->access=(h[5]&0x02000000)?n->access:(uint32_t)h[5];uint64_t id=wine_aros_handle_add(r->handles,WINE_AROS_KEY,key,free);
+-        if(!id) {free(key);status=0xc0000017u;goto done;}
+-        put(reply+8,id,8);if(h[1]==0x1d)put(reply+16,2,8);status=0;
++        if(!id) {free(key);if(created) {free(n->name);free(n);}status=0xc0000017u;goto done;}
++        if(created) {n->next=r->nodes;r->nodes=n;}
++        put(reply+8,id,8);if(h[1]==0x1d)put(reply+16,created?1:2,8);status=0;
+     } else {
+         struct key *key=wine_aros_handle_get(r->handles,h[4],WINE_AROS_KEY);
+         if(!key) {status=0xc0000008u;goto done;}
+diff --git a/dlls/ntdll/aros/registry.h b/dlls/ntdll/aros/registry.h
+index 94acde5..a39f460 100644
+--- a/dlls/ntdll/aros/registry.h
++++ b/dlls/ntdll/aros/registry.h
+@@ -10,8 +10,10 @@ struct wine_aros_registry
+     struct wine_aros_handles *handles;
+     struct wine_aros_registry_node *nodes;
+ };
+-/* Process-owned bootstrap snapshot, populated by the native profile before
+- * guest entry. Names are ASCII case-insensitive; other Unicode returns explicit
++/* Process-owned volatile profile, populated by the native profile before
++ * guest entry. Guest-created keys inherit the parent grant; creation requires
++ * a writable parent and root handle. Guest growth is bounded to4096 nodes and
++ * 1MiB of key names. Names are ASCII case-insensitive; other Unicode returns explicit
+  * NOT_SUPPORTED. No persistence or NT mutation APIs are implied. Parent keys
+  * are created by provisioning; absent keys/values remain absent, not fabricated. */
+ int wine_aros_registry_init(struct wine_aros_registry *,struct wine_aros_handles *);
+@@ -21,7 +23,7 @@ int wine_aros_registry_key(struct wine_aros_registry *,const char *absolute_name
+ int wine_aros_registry_key_access(struct wine_aros_registry *,const char *key,uint32_t access);
+ int wine_aros_registry_dword(struct wine_aros_registry *,const char *key,const char *value,uint32_t data);
+ void wine_aros_registry_destroy(struct wine_aros_registry *);
+-/* Complete protocol6 name from admitted transport. NtOpenKey, NtOpenKeyEx(normal options), NtCreateKey(open-existing only) and
++/* Complete protocol6 name from admitted transport. NtOpenKey, NtOpenKeyEx(normal options), NtCreateKey(normal/volatile creation) and
+  * NtQueryValueKey(KeyValuePartialInformation, REG_DWORD) only. */
+ void wine_aros_registry_dispatch(struct wine_aros_registry *,const struct wine_aros_name *,unsigned char reply[256]);
+ #endif
+diff --git a/dlls/ntdll/aros/tests/registry.c b/dlls/ntdll/aros/tests/registry.c
+index 5976152..291c519 100644
+--- a/dlls/ntdll/aros/tests/registry.c
++++ b/dlls/ntdll/aros/tests/registry.c
+@@ -83,10 +83,32 @@ int main(void)
+     h[10]=0;call(&r,h,user,reply);assert(!get(reply) && get(reply+16)==2);
+     assert(!wine_aros_handle_close(&handles,get(reply+8)));
+     h[10]=h[4]+4;call(&r,h,user,reply);assert(get(reply)==0xc000000du);
+-    h[10]=0;h[9]=1;call(&r,h,user,reply);assert(get(reply)==0xc00000bbu);h[9]=0;
++    h[10]=0;h[9]=2;call(&r,h,user,reply);assert(get(reply)==0xc00000bbu);h[9]=0;
+     call(&r,h,keypath,reply);assert(get(reply)==0xc0000022u);
+-    call(&r,h,"\\Registry\\User\\Missing",reply);assert(get(reply)==0xc00000bbu);
++    call(&r,h,"\\Registry\\User\\Missing\\Child",reply);assert(get(reply)==0xc0000034u);
+     h[1]=0x12;h[5]=1;call(&r,h,"\\Registry\\User\\Missing",reply);assert(get(reply)==0xc0000034u);
++    h[1]=0x1d;h[5]=0x02000000;h[13]=0;
++    call(&r,h,user,reply);assert(!get(reply));uint64_t root=get(reply+8);
++    h[12]=root;call(&r,h,"Software\\Wine\\Fonts",reply);assert(get(reply)==0xc0000034u);
++    call(&r,h,"Software",reply);assert(!get(reply) && get(reply+16)==1);uint64_t software=get(reply+8);
++    h[12]=software;call(&r,h,"Wine",reply);assert(!get(reply) && get(reply+16)==1);uint64_t wine=get(reply+8);
++    h[12]=wine;h[9]=1;call(&r,h,"Fonts",reply);assert(!get(reply) && get(reply+16)==1);uint64_t fonts=get(reply+8);
++    h[12]=fonts;h[9]=0;call(&r,h,"Child",reply);assert(get(reply)==0xc0000181u);
++    h[9]=1;call(&r,h,"Child",reply);assert(!get(reply) && get(reply+16)==1);
++    assert(!wine_aros_handle_close(&handles,get(reply+8)));
++    assert(!wine_aros_handle_close(&handles,fonts));
++    h[12]=root;h[9]=0;call(&r,h,"Software\\Wine\\Fonts",reply);assert(!get(reply) && get(reply+16)==2);
++    assert(!wine_aros_handle_close(&handles,get(reply+8)));
++    h[12]=key;call(&r,h,"Forbidden",reply);assert(get(reply)==0xc0000022u);
++    h[12]=root;h[9]=2;call(&r,h,"DeniedOption",reply);assert(get(reply)==0xc00000bbu);h[9]=0;
++    h[5]=0x40000000;call(&r,h,"DeniedRights",reply);assert(get(reply)==0xc0000022u);
++    h[1]=0xb0;h[5]=1;call(&r,h,"DeniedRights",reply);assert(get(reply)==0xc0000034u);
++    assert(!wine_aros_handle_close(&handles,root));assert(!wine_aros_handle_close(&handles,software));assert(!wine_aros_handle_close(&handles,wine));h[12]=0;
++    h[1]=0x1d;h[12]=0;h[5]=0x02000000;
++    uint64_t saved_next=handles.next;handles.next=UINT64_MAX;
++    call(&r,h,"\\Registry\\User\\S-1-5-21-0-0-0-1000\\Unpublished",reply);assert(get(reply)==0xc0000017u);
++    handles.next=saved_next;h[1]=0xb0;
++    call(&r,h,"\\Registry\\User\\S-1-5-21-0-0-0-1000\\Unpublished",reply);assert(get(reply)==0xc0000034u);
+     h[1]=0xb0;h[5]=0x02000000;h[13]=0;
+     call(&r,h,keypath,reply);assert(!get(reply));
+     uint64_t maximum_key=get(reply+8);assert(maximum_key);
+-- 
+2.54.0 (Apple Git-157)
+

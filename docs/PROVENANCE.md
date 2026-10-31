@@ -506,3 +506,12 @@ reference locked Wine11.0 dlls/ntdll/unix/registry.c (NtOpenKeyEx) and the
 existing provisioned AROS registry profile. No Windows registry database or
 security descriptor implementation is imported. Private PomAROS change, not
 submitted upstream. Evidence: wincompat-aros/docs/desktop/open-key-ex-evidence.json.
+
+## Native key creation
+
+Patch0047 is original John Knipper LGPL-2.1-or-later backend code against the
+locked Wine11.0 base. Semantic references are win32u/font.c reg_create_key,
+ntdll/unix/registry.c NtCreateKey and server/registry.c create_key_object.
+It extends the existing process-owned native profile; no registry hive or
+Windows security database is imported. Private PomAROS change, not submitted
+upstream. Evidence: wincompat-aros/docs/desktop/create-key-evidence.json.
