@@ -38,5 +38,9 @@ NtSetContextThread are separate unsupported surfaces.
 providers, pending-APC refusal without consumption, error propagation, flags
 and message clearing under HOST sanitizers; it also verifies pinned Windows
 layout and optionally compiles an AROS object. These checks do not execute
-exception return. QEMU must separately prove the generic restore operation
-and the actual Wine transition before runtime support is claimed.
+exception return. The [QEMU evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/console/context-evidence.json)
+records the separate generic register test, actual Wine FULL restoration with
+distinct GP/SIMD/FP/NZCV values and x18 preservation, and the unmodified console
+path to NtCreateFile. Explicit X18 replacement is admitted by HOST checks;
+the Wine runtime capture covers FULL with X18 unselected. Neither observation
+qualifies APC delivery, file I/O, Windows threads or complete shutdown.

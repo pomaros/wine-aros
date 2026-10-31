@@ -3,6 +3,19 @@
 
 # Journal
 
+## 2026-10-31 — Wine reaches the actual Windows console program
+
+Coherent API30 QEMU memory regression passes with37 required markers and no
+retained backing. The actual NtContinue call then restores distinct GP/SIMD/FP/
+NZCV values and preserves x18 for FULL; the independent debugger verifies all
+registers at RtlUserThreadStart. A separate unmodified run reaches mainCRTStartup
+through kernel32 BaseThreadInitThunk. A further capture sees its real NtCreateFile
+for \??\C:\w-con-roundtrip.txt: access0xc0100080, disposition5, options0x60.
+The two ULONG stack slots contain nonzero upper padding; marshal their low32
+bits. No successful create/write/read, stdout, Windows threads or final shutdown
+is claimed. See wincompat-aros docs/console/context-evidence.json. All debugger
+sessions ended; disposable disks were removed under locks/no-consumer checks.
+
 ## 2026-10-31 — Context continuation candidate
 
 Patch0018 adds protocol14 admission, explicit alert-provider checking and

@@ -207,5 +207,7 @@ Generic kernel context restoration has its own OS-owned record, independent
 of Windows CONTEXT. Eighteen-patch replay matches source
 8fe6a9b9947f4a7e1bcfeb728fc9cb95bd332619 and tree
 1ff6f0ea95a63b5199e6ff8fec26f11c2ad09196. HOST admission/layout checks and AROS
-object compilation pass; runtime qualification is pending.
+object compilation pass. Coherent QEMU checks the generic restore boundary,
+actual Wine FULL restore and the unmodified console path through NtCreateFile.
+Full Windows file/thread/stdout/shutdown acceptance remains incomplete.
 [Contract](AROS-CONTEXT.md).
