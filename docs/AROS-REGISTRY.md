@@ -5,9 +5,11 @@
 
 The AROS Wine backend owns a process-local, volatile registry profile. Native
 provisioning creates keys (including parents) and DWORD values before guest
-execution. NtOpenKey searches that state, grants read rights, and returns a
-shared-table key handle. Missing keys/parents/values fail; write/create/delete
-rights are denied for existing keys. NtQueryValueKey supports
+execution. NtOpenKey searches that state, checks the provisioned per-key rights, and
+returns a shared-table key handle. The default grant is KEY_READ. NtCreateKey
+supports opening an existing provisioned key with normal options, no class or
+title, and optional REG_OPENED_EXISTING_KEY disposition. Creating absent keys
+returns NOT_SUPPORTED. Missing keys/parents/values fail in lookup operations. NtQueryValueKey supports
 KeyValuePartialInformation for DWORDs, with required length, short-buffer and
 partial-copy behavior. Other classes and NT mutation/persistence APIs are not
 implemented. Key/value lookup is ASCII case-insensitive; other Unicode names
@@ -16,7 +18,10 @@ return NOT_SUPPORTED rather than incorrect case folding.
 The console bootstrap profile provisions Session Manager SafeProcessSearchMode
 and SafeDllSearchMode as DWORD1. These are actual entries in the profile, not
 responses selected solely by syscall number. The real Wine loader reads them
-and closes its key. This profile is not a complete Wine prefix or Windows registry.
+and closes its key. The current user key is provisioned with KEY_ALL_ACCESS
+for RtlOpenCurrentUser; parent and machine-key grants remain KEY_READ.
+Granting rights does not implement mutation operations. [User identity](AROS-TOKEN.md).
+This profile is not a complete Wine prefix or Windows registry.
 
 `object.[ch]` owns a shared process handle namespace. Directory and key IDs are
 distinct, monotonically allocated and never native pointers. Typed lookup

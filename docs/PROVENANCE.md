@@ -105,3 +105,12 @@ Native OS metadata uses the existing AROS POSIX uname provider in the canonical
 SDK. No OS implementation is copied into Wine/MIT integration. Eight-patch replay
 matches the source tree. Private downstream work, no upstream submission.
 [Contract](AROS-SYSTEM.md), [evidence](system-evidence.json).
+
+## Current user token and user key
+
+Patch0009 is original LGPL-2.1-or-later backend/transport work by John Knipper.
+The current-user SID mapping follows pinned server/token.c; TOKEN_USER/SID ABI
+is checked against pinned Wine headers. Native UID comes from canonical AROS
+POSIX getuid. No Wine implementation is copied into MIT/APL integration.
+Nine-patch replay matches the editing tree. Private downstream work, no upstream
+submission. [Contract](AROS-TOKEN.md).

@@ -1,0 +1,345 @@
+From 4e4476c200350f18edff4946078d872ce071936f Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 11:05:22 +0100
+Subject: [PATCH] ntdll: Expose AROS current user token and open provisioned
+ user keys.
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S     | 32 +++++++++++++++++++++++++++-
+ dlls/ntdll/aros/registry.c           | 27 +++++++++++++++++------
+ dlls/ntdll/aros/registry.h           |  5 ++++-
+ dlls/ntdll/aros/tests/registry.c     | 13 +++++++++++
+ dlls/ntdll/aros/tests/token-layout.c | 17 +++++++++++++++
+ dlls/ntdll/aros/tests/token.c        | 32 ++++++++++++++++++++++++++++
+ dlls/ntdll/aros/token.c              | 31 +++++++++++++++++++++++++++
+ dlls/ntdll/aros/token.h              | 16 ++++++++++++++
+ 8 files changed, 164 insertions(+), 9 deletions(-)
+ create mode 100644 dlls/ntdll/aros/tests/token-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/token.c
+ create mode 100644 dlls/ntdll/aros/token.c
+ create mode 100644 dlls/ntdll/aros/token.h
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index a303277..e790d21 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -50,6 +50,8 @@
+  * NtQueryValueKey partial-info replies include required length and copied bytes.
+  * Protocol7 returns bounded system-information output plus optional ULONG
+  * required length. Supported Wine metadata comes from the actual native provider.
++ * Protocol8 returns TokenUser plus ULONG length. Protocol6 additionally
++ * marshals NtCreateKey and optional disposition when opening a provisioned key.
+  * Reply word 0 is NTSTATUS. Guest pointer arguments are numeric addresses,
+  * NEVER native pointers. Stack arguments and pointed-to buffers require a
+  * separate validated copy protocol before any such service is implemented.
+@@ -82,6 +84,13 @@ __wine_aros_dispatcher:
+     mov x10, #1
+     add x11, sp, #224
+     stp x10, x11, [x20, #16]
++    cmp x8, #0x21 /* NtQueryInformationToken: buffer=x2, ULONG length=x4 */
++    b.ne .Laros_not_token
++    stp x2, x4, [sp, #48]
++    mov x10, #8
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_token:
+     cmp x8, #0x36 /* NtQuerySystemInformation: buffer=x1, optional ULONG length=x3 */
+     b.ne .Laros_not_system
+     stp x1, x3, [sp, #48]
+@@ -89,6 +98,8 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_system:
++    cmp x8, #0x1d /* NtCreateKey uses the same copied object name. */
++    b.eq .Laros_key_open
+     cmp x8, #0x12 /* NtOpenKey: copied object name, handle output */
+     b.eq .Laros_key_open
+     cmp x8, #0x17 /* NtQueryValueKey: copied value name, partial-info output */
+@@ -105,7 +116,9 @@ __wine_aros_dispatcher:
+     ldr x11, [x2, #40]
+     orr x10, x10, x11
+     cbnz x10, 10f
+-    stp x0, xzr, [sp, #48]
++    cmp x8, #0x1d
++    csel x10, x6, xzr, eq
++    stp x0, x10, [sp, #48]
+     ldr x10, [x2, #8]
+     ldr w11, [x2, #24]
+     stp x10, x11, [x20, #96]
+@@ -252,6 +265,15 @@ __wine_aros_dispatcher:
+     cbz x0, 2b
+     ldr w0, [x20]
+     ldr x8, [sp, #64]
++    cmp x8, #0x21
++    b.ne .Laros_not_token_reply
++    cbz w0, .Laros_system_reply
++    mov w10, #0xc0000000
++    movk w10, #0x23
++    cmp w0, w10
++    b.eq .Laros_system_reply
++    b 4f
++.Laros_not_token_reply:
+     cmp x8, #0x36
+     b.ne .Laros_not_system_reply
+     cbz w0, .Laros_system_reply
+@@ -277,6 +299,8 @@ __wine_aros_dispatcher:
+     add x14, x14, #1
+     b .Laros_system_copy
+ .Laros_not_system_reply:
++    cmp x8, #0x1d
++    b.eq .Laros_name_reply
+     cmp x8, #0x12
+     b.eq .Laros_name_reply
+     cmp x8, #0x17
+@@ -323,6 +347,12 @@ __wine_aros_dispatcher:
+     ldr x12, [sp, #48]
+     ldr x10, [x20, #8]
+     str x10, [x12]
++    cmp x8, #0x1d
++    b.ne 4f
++    ldr x13, [sp, #56]
++    cbz x13, 4f
++    ldr w10, [x20, #16]
++    str w10, [x13]
+     b 4f
+ .Laros_other_reply:
+     tbnz w0, #31, 4f
+diff --git a/dlls/ntdll/aros/registry.c b/dlls/ntdll/aros/registry.c
+index 3e6b829..967558c 100644
+--- a/dlls/ntdll/aros/registry.c
++++ b/dlls/ntdll/aros/registry.c
+@@ -4,7 +4,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ struct value { struct value *next;char *name;uint32_t data; };
+-struct wine_aros_registry_node { struct wine_aros_registry_node *next;char *name;struct value *values; };
++struct wine_aros_registry_node { struct wine_aros_registry_node *next;char *name;struct value *values;uint32_t access; };
+ struct key { struct wine_aros_registry_node *node;uint32_t access; };
+ static unsigned lower(unsigned c) { return c>='A' && c<='Z'?c+32:c; }
+ static char *copy(const char *s)
+@@ -33,12 +33,19 @@ int wine_aros_registry_key(struct wine_aros_registry *r,const char *path)
+         if(!find(r,s)) {
+             struct wine_aros_registry_node *n=calloc(1,sizeof(*n));
+             if(!n || !(n->name=copy(s))) {free(n);free(s);return 0;}
+-            n->next=r->nodes;r->nodes=n;
++            n->access=0x20019;n->next=r->nodes;r->nodes=n;
+         }
+         s[i]=(char)c;if(!c)break;
+     }
+     free(s);return 1;
+ }
++int wine_aros_registry_key_access(struct wine_aros_registry *r,const char *path,uint32_t access)
++{
++    if(access&~0xf003fu)return 0;
++    char *s=copy(path);if(!s)return 0;
++    struct wine_aros_registry_node *n=find(r,s);free(s);if(!n)return 0;
++    n->access=access;return 1;
++}
+ int wine_aros_registry_dword(struct wine_aros_registry *r,const char *path,const char *name,uint32_t data)
+ {
+     char *s=copy(path),*v=copy(name);if(!s || !v) {free(s);free(v);return 0;}
+@@ -75,12 +82,17 @@ void wine_aros_registry_dispatch(struct wine_aros_registry *r,const struct wine_
+ {
+     uint32_t status=0xc00000bbu;char *name=NULL;const uint64_t *h=in->header;
+     memset(reply,0,256);
+-    if(!r->handles || h[0]!=3 || h[2]!=6 || (h[1]!=0x12 && h[1]!=0x17))goto done;
++    if(!r->handles || h[0]!=3 || h[2]!=6 || (h[1]!=0x12 && h[1]!=0x17 && h[1]!=0x1d))goto done;
+     if((status=name_ascii(in,&name)))goto done;
+     status=0xc00000bbu;
+-    if(h[1]==0x12) {
++    if(h[1]==0x12 || h[1]==0x1d) {
+         if(!range(h[4],8)) {status=0xc0000005u;goto done;}
+         if(h[13]!=0x40 || h[5]>UINT32_MAX)goto done;
++        if(h[1]==0x1d) {
++            if(h[7] || h[8] || h[9])goto done; /* title0,classNULL,normal options */
++            if(h[10] && !range(h[10],4)) {status=0xc0000005u;goto done;}
++            if(h[10] && h[4]<h[10]+4 && h[10]<h[4]+8) {status=0xc000000du;goto done;}
++        }
+         if(h[12]) {
+             struct key *root=wine_aros_handle_get(r->handles,h[12],WINE_AROS_KEY);
+             if(!root) {status=0xc0000008u;goto done;}
+@@ -91,15 +103,16 @@ void wine_aros_registry_dispatch(struct wine_aros_registry *r,const struct wine_
+         } else if(name[0]!='\\') {status=0xc000003bu;goto done;}
+         struct wine_aros_registry_node *n=find(r,name);
+         if(!n) {
++            if(h[1]==0x1d)goto done; /* Creating absent keys is not implemented. */
+             char *last=strrchr(name,'\\');if(last)*last=0;
+             status=last && find(r,name)?0xc0000034u:0xc000003au;goto done;
+         }
+-        /* A read-only profile cannot grant write/create/delete rights. */
+-        if(h[5]&~UINT64_C(0x20019)) {status=0xc0000022u;goto done;}
++        /* Per-key rights come from the actual provisioned profile. */
++        if(h[5]&~(uint64_t)n->access) {status=0xc0000022u;goto done;}
+         struct key *key=malloc(sizeof(*key));if(!key) {status=0xc0000017u;goto done;}
+         key->node=n;key->access=(uint32_t)h[5];uint64_t id=wine_aros_handle_add(r->handles,WINE_AROS_KEY,key,free);
+         if(!id) {free(key);status=0xc0000017u;goto done;}
+-        put(reply+8,id,8);status=0;
++        put(reply+8,id,8);if(h[1]==0x1d)put(reply+16,2,8);status=0;
+     } else {
+         struct key *key=wine_aros_handle_get(r->handles,h[4],WINE_AROS_KEY);
+         if(!key) {status=0xc0000008u;goto done;}
+diff --git a/dlls/ntdll/aros/registry.h b/dlls/ntdll/aros/registry.h
+index bba8c26..d2b9c85 100644
+--- a/dlls/ntdll/aros/registry.h
++++ b/dlls/ntdll/aros/registry.h
+@@ -16,9 +16,12 @@ struct wine_aros_registry
+  * are created by provisioning; absent keys/values remain absent, not fabricated. */
+ int wine_aros_registry_init(struct wine_aros_registry *,struct wine_aros_handles *);
+ int wine_aros_registry_key(struct wine_aros_registry *,const char *absolute_name);
++/* Trusted profile provisioning may grant rights on one existing key. No
++ * ancestor rights change. This is not an NT ACL mutation API. */
++int wine_aros_registry_key_access(struct wine_aros_registry *,const char *key,uint32_t access);
+ int wine_aros_registry_dword(struct wine_aros_registry *,const char *key,const char *value,uint32_t data);
+ void wine_aros_registry_destroy(struct wine_aros_registry *);
+-/* Complete protocol6 name from admitted transport. NtOpenKey and
++/* Complete protocol6 name from admitted transport. NtOpenKey, NtCreateKey(open-existing only) and
+  * NtQueryValueKey(KeyValuePartialInformation, REG_DWORD) only. */
+ void wine_aros_registry_dispatch(struct wine_aros_registry *,const struct wine_aros_name *,unsigned char reply[256]);
+ #endif
+diff --git a/dlls/ntdll/aros/tests/registry.c b/dlls/ntdll/aros/tests/registry.c
+index e59dc7f..ceb5cf4 100644
+--- a/dlls/ntdll/aros/tests/registry.c
++++ b/dlls/ntdll/aros/tests/registry.c
+@@ -74,6 +74,19 @@ int main(void)
+     call(&r,h,"Missing\\Child",reply);assert(get(reply)==0xc000003au);
+     h[12]=fake_file;call(&r,h,"Missing",reply);assert(get(reply)==0xc0000008u);
+     h[12]=0;h[13]=0;call(&r,h,keypath,reply);assert(get(reply)==0xc00000bbu);
++    const char *user="\\Registry\\User\\S-1-5-21-0-0-0-1000";
++    assert(wine_aros_registry_key(&r,user));assert(wine_aros_registry_key_access(&r,user,0xf003f));
++    h[1]=0x1d;h[5]=0xf003f;h[13]=0x40;h[10]=0x4000;
++    call(&r,h,user,reply);assert(!get(reply) && get(reply+16)==2);
++    uint64_t user_handle=get(reply+8);assert(user_handle!=key && user_handle!=fake_file);
++    assert(!wine_aros_handle_close(&handles,user_handle));
++    h[10]=0;call(&r,h,user,reply);assert(!get(reply) && get(reply+16)==2);
++    assert(!wine_aros_handle_close(&handles,get(reply+8)));
++    h[10]=h[4]+4;call(&r,h,user,reply);assert(get(reply)==0xc000000du);
++    h[10]=0;h[9]=1;call(&r,h,user,reply);assert(get(reply)==0xc00000bbu);h[9]=0;
++    call(&r,h,keypath,reply);assert(get(reply)==0xc0000022u);
++    call(&r,h,"\\Registry\\User\\Missing",reply);assert(get(reply)==0xc00000bbu);
++    h[1]=0x12;h[5]=1;call(&r,h,"\\Registry\\User\\Missing",reply);assert(get(reply)==0xc0000034u);
+     memset(h,0,sizeof(h));h[0]=3;h[1]=0x17;h[2]=6;h[4]=key;h[6]=2;h[7]=0x2000;h[8]=16;h[9]=0x3000;
+     call(&r,h,"safedllsearchMODE",reply);assert(!get(reply) && get(reply+8)==16 && get(reply+16)==16 && reply[36]==1);
+     call(&r,h,"OtherValue",reply);assert(!get(reply) && reply[36]==42);
+diff --git a/dlls/ntdll/aros/tests/token-layout.c b/dlls/ntdll/aros/tests/token-layout.c
+new file mode 100644
+index 0000000..f50f1cf
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/token-layout.c
+@@ -0,0 +1,17 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include <stdarg.h>
++#include <stddef.h>
++#include "windef.h"
++#include "winternl.h"
++_Static_assert(TokenUser==1,"user class");
++_Static_assert(sizeof(TOKEN_USER)==16,"TOKEN_USER size");
++_Static_assert(offsetof(TOKEN_USER,User.Sid)==0,"SID pointer");
++_Static_assert(offsetof(TOKEN_USER,User.Attributes)==8,"attributes");
++_Static_assert(offsetof(SID,Revision)==0,"revision");
++_Static_assert(offsetof(SID,SubAuthorityCount)==1,"count");
++_Static_assert(offsetof(SID,IdentifierAuthority)==2,"authority");
++_Static_assert(offsetof(SID,SubAuthority)==8,"subauthorities");
++_Static_assert(SID_REVISION==1,"revision value");
++_Static_assert(REG_OPENED_EXISTING_KEY==2,"open disposition");
++_Static_assert(sizeof(ULONG)==4,"return length");
+diff --git a/dlls/ntdll/aros/tests/token.c b/dlls/ntdll/aros/tests/token.c
+new file mode 100644
+index 0000000..c699192
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/token.c
+@@ -0,0 +1,32 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../token.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++int main(void)
++{
++    struct wine_aros_token token={0};uint64_t p[32];
++    wine_aros_token_init(&token,1234);assert(token.native_uid==1234 && token.initialized);
++    for(unsigned size=0;size<=88;++size) {
++        memset(p,0,256);p[0]=3;p[1]=0x21;p[2]=8;p[4]=UINT64_MAX-5;p[5]=1;p[6]=size?0x3000:0;p[7]=size;p[8]=0x4000;
++        wine_aros_token_dispatch(&token,(void *)p);
++        assert(p[0]==(size<44?0xc0000023u:0) && p[1]==44 && p[2]==(size<44?0:44));
++        if(size>=44) {
++            unsigned char *b=(void *)p;
++            assert(p[3]==0x3010 && !p[4]);
++            assert(b[40]==1 && b[41]==5 && b[47]==5);
++            uint32_t sub[5];memcpy(sub,b+48,20);assert(sub[0]==21 && !sub[1] && !sub[2] && !sub[3] && sub[4]==1000);
++        }
++    }
++    puts("PASS token user: current native identity, guest-relative SID, exact local user and all short lengths");
++    for(unsigned test=0;test<10;++test) {
++        memset(p,0,256);p[0]=3;p[1]=0x21;p[2]=8;p[4]=UINT64_MAX-5;p[5]=1;p[6]=0x3000;p[7]=88;p[8]=0x4000;
++        switch(test) {case 0:p[4]=UINT64_MAX-4;break;case 1:p[4]=7;break;case 2:p[5]=2;break;case 3:p[6]=0;break;case 4:p[6]=UINT64_MAX-4;break;case 5:p[8]=0;break;case 6:p[8]=p[6]+43;break;case 7:p[7]=UINT64_MAX;break;case 8:p[2]=1;break;case 9:p[4]=UINT64_MAX-3;break;}
++        wine_aros_token_dispatch(&token,(void *)p);
++        if(test==9)assert(!p[0]);
++        else {assert(p[0] && !p[1] && !p[2]);if(!test)assert(p[0]==0xc000007cu);}
++    }
++    puts("PASS token refusals: absent impersonation, stale handle, unsupported class/protocol, pointer/size/alias");
++    return 0;
++}
+diff --git a/dlls/ntdll/aros/token.c b/dlls/ntdll/aros/token.c
+new file mode 100644
+index 0000000..b935ae4
+--- /dev/null
++++ b/dlls/ntdll/aros/token.c
+@@ -0,0 +1,31 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "token.h"
++#include <string.h>
++void wine_aros_token_init(struct wine_aros_token *token,uint32_t uid)
++{ token->native_uid=uid;token->initialized=1; }
++static uint64_t get(const unsigned char *p)
++{ uint64_t v=0;for(unsigned i=0;i<8;++i)v|=(uint64_t)p[i]<<(8*i);return v; }
++static void put(unsigned char *p,uint64_t v,unsigned n)
++{ for(unsigned i=0;i<n;++i)p[i]=(unsigned char)(v>>(8*i)); }
++static int range(uint64_t p,uint64_t n) {return p && p<=UINT64_MAX-n;}
++void wine_aros_token_dispatch(const struct wine_aros_token *token,unsigned char packet[256])
++{
++    uint64_t h[9];for(unsigned i=0;i<9;++i)h[i]=get(packet+i*8);
++    uint32_t status=0xc00000bbu;memset(packet,0,256);
++    if(!token || !token->initialized || h[0]!=3 || h[1]!=0x21 || h[2]!=8)goto done;
++    if(h[4]==UINT64_MAX-4) {status=0xc000007cu;goto done;} /* -5, no impersonation */
++    if(h[4]!=UINT64_MAX-3 && h[4]!=UINT64_MAX-5) {status=0xc0000008u;goto done;}
++    if(h[5]!=1)goto done;
++    if(h[7]>UINT32_MAX) {status=0xc000000du;goto done;}
++    if(!range(h[8],4)) {status=0xc0000005u;goto done;}
++    if(h[7]<44) {put(packet+8,44,8);status=0xc0000023u;goto done;}
++    if(!range(h[6],44)) {status=0xc0000005u;goto done;}
++    if(h[6]<h[8]+4 && h[8]<h[6]+44) {status=0xc000000du;goto done;}
++    put(packet+8,44,8);put(packet+16,44,8);
++    put(packet+24,h[6]+16,8); /* TOKEN_USER.User.Sid, not native storage */
++    packet[40]=1;packet[41]=5;packet[47]=5; /* revision, count, NT authority */
++    put(packet+48,21,4);put(packet+64,1000,4); /* S-1-5-21-0-0-0-1000 */
++    status=0;
++done:put(packet,status,8);
++}
+diff --git a/dlls/ntdll/aros/token.h b/dlls/ntdll/aros/token.h
+new file mode 100644
+index 0000000..bb32cb8
+--- /dev/null
++++ b/dlls/ntdll/aros/token.h
+@@ -0,0 +1,16 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_TOKEN_H
++#define WINE_AROS_TOKEN_H
++#include <stdint.h>
++/* Matches the pinned Wine local_user_sid mapping of the current native user.
++ * Identity only: no administrator group, privileges or ACL enforcement implied. */
++#define WINE_AROS_USER_KEY "\\Registry\\User\\S-1-5-21-0-0-0-1000"
++struct wine_aros_token { uint32_t native_uid; unsigned initialized; };
++void wine_aros_token_init(struct wine_aros_token *,uint32_t native_uid);
++/* Protocol8 NtQueryInformationToken, TokenUser for current-process/effective
++ * token pseudo-handles. No impersonation token exists; current-thread token
++ * returns NO_TOKEN. Reply status/required/copied and bytes24.. contain a
++ * TOKEN_USER with numeric guest-relative SID address. */
++void wine_aros_token_dispatch(const struct wine_aros_token *,unsigned char packet[256]);
++#endif
+-- 
+2.50.1 (Apple Git-155)
+

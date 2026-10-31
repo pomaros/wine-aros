@@ -25,7 +25,8 @@ See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [initial process parameters](docs/AROS-PROCESS.md),
 [directory handles](docs/AROS-FILES.md),
 [registry and shared handles](docs/AROS-REGISTRY.md),
-[Wine system metadata](docs/AROS-SYSTEM.md), and [journal](NOTES.md).
+[Wine system metadata](docs/AROS-SYSTEM.md),
+[current user identity](docs/AROS-TOKEN.md), and [journal](NOTES.md).
 
 ## License
 
