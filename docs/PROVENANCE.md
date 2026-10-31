@@ -662,3 +662,13 @@ uuid_create, plus the pinned Windows24-byte structure. Entropy is supplied by
 the existing AROS POSIX provider; no external random implementation imported,
 no kernel/Apple code changed, no upstream submission. HOST injection is distinct
 from native provider execution and from entropy-quality assessment.
+
+
+## Native LUID provider bridge
+
+Patch0062 is John Knipper's LGPL-2.1-or-later Wine backend and ARM64 bridge.
+Pinned source contracts are ntdll/unix/security.c NtAllocateLocallyUniqueId,
+server/token.c allocate_locally_unique_id and the Windows8-byte LUID layout.
+Native allocation delegates to the common core's utility API; no external
+implementation imported and no upstream submission. Bridge HOST tests and
+native/Windows qualification are separate evidence classes.

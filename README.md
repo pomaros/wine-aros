@@ -9,6 +9,8 @@ in [upstream.lock.json](upstream.lock.json). The qualified profile executes one
 unchanged Windows ARM64 console on AROS/QEMU, including file/thread/output checks
 and clean shutdown. See the [acceptance audit](https://github.com/pomaros/wincompat-aros/blob/main/docs/console/ACCEPTANCE-AUDIT.md).
 Broader application, GUI and x86/x64 compatibility are not qualified.
+The GUI integration backend requires utility.library51/GetUniqueID64; its
+qualified core/SDK cohort is recorded in the [LUID evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/luid-evidence.json).
 
 The program-level [plan](https://github.com/pomaros/wincompat-aros/blob/main/docs/PLAN.md)
 and [roadmap](https://github.com/pomaros/wincompat-aros/blob/main/docs/ROADMAP.md)
@@ -50,6 +52,7 @@ See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [window properties](docs/AROS-PROPERTIES.md),
 [NT atom information](docs/AROS-ATOM-QUERY.md),
 [native mutants and typed wait capabilities](docs/AROS-MUTANTS.md),
+[native local identifiers](docs/AROS-LUID.md),
 [current user identity](docs/AROS-TOKEN.md),
 [NT object namespace](docs/AROS-NAMESPACE.md),
 [process image information](docs/AROS-IMAGE-INFO.md), and [journal](NOTES.md).
