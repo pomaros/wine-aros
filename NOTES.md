@@ -3,6 +3,16 @@
 
 # Journal
 
+## 2026-10-31 — Context continuation candidate
+
+Patch0018 adds protocol14 admission, explicit alert-provider checking and
+Windows-to-generic ARM64 context conversion. CONTEXT_FULL preserves x18;
+X18 selection is explicit. Generic API30 performs the actual exception return.
+HOST sanitizer admission tests, pinned layout and AROS object compilation pass;
+18-patch replay matches tree1ff6f0ea95a63b5199e6ff8fec26f11c2ad09196. Native
+QEMU context and actual Wine execution checks are pending the coherent SDK.
+No completed NtContinue or console execution is claimed.
+
 ## 2026-10-31 — Wine consumes pinned NLS tables
 
 Patch0017 adds NLS/profile transport, readonly MEM_MAPPED metadata and section

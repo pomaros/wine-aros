@@ -1,0 +1,241 @@
+From 8fe6a9b9947f4a7e1bcfeb728fc9cb95bd332619 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 11:59:40 +0100
+Subject: [PATCH] ntdll: Restore full ARM64 contexts through the AROS kernel
+ boundary.
+
+---
+ dlls/ntdll/aros/context.c              | 23 ++++++++++
+ dlls/ntdll/aros/context.h              | 20 +++++++++
+ dlls/ntdll/aros/dispatch_arm64.S       | 59 +++++++++++++++++++++++++-
+ dlls/ntdll/aros/tests/context-layout.c | 18 ++++++++
+ dlls/ntdll/aros/tests/context.c        | 51 ++++++++++++++++++++++
+ 5 files changed, 170 insertions(+), 1 deletion(-)
+ create mode 100644 dlls/ntdll/aros/context.c
+ create mode 100644 dlls/ntdll/aros/context.h
+ create mode 100644 dlls/ntdll/aros/tests/context-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/context.c
+
+diff --git a/dlls/ntdll/aros/context.c b/dlls/ntdll/aros/context.c
+new file mode 100644
+index 0000000..5dfcc12
+--- /dev/null
++++ b/dlls/ntdll/aros/context.c
+@@ -0,0 +1,23 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "context.h"
++#include <string.h>
++static uint64_t get(const unsigned char *p)
++{ uint64_t v=0;for(unsigned i=0;i<8;++i)v|=(uint64_t)p[i]<<(i*8);return v; }
++void wine_aros_context_dispatch(const struct wine_aros_context_ops *ops,uint64_t channel,
++                               unsigned char message[256])
++{
++    uint32_t status=0xc00000bbu; /* STATUS_NOT_SUPPORTED */
++    uint64_t flags=get(message+96),address=get(message+32);
++    if(get(message)==3 && get(message+8)==0x43 && get(message+16)==14) {
++        if(!channel || !address || (address&15) || address>UINT64_MAX-0x390)
++            status=0xc000000du; /* STATUS_INVALID_PARAMETER */
++        else if(flags==0x400007 || flags==0x400017) {
++            status=0;
++            if(get(message+40)&0xff)
++                status=ops && ops->test_alert?ops->test_alert(ops->opaque,channel):0xc00000bbu;
++        }
++    }
++    memset(message,0,256);
++    for(unsigned i=0;i<4;++i)message[i]=(unsigned char)(status>>(i*8));
++}
+diff --git a/dlls/ntdll/aros/context.h b/dlls/ntdll/aros/context.h
+new file mode 100644
+index 0000000..847877d
+--- /dev/null
++++ b/dlls/ntdll/aros/context.h
+@@ -0,0 +1,20 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_CONTEXT_H
++#define WINE_AROS_CONTEXT_H
++#include <stdint.h>
++/* Protocol14 checks NtContinue before the guest converts its Windows context
++ * and invokes the generic kernel restore operation. The controller never
++ * dereferences the Windows context address. An alertable continuation requires
++ * an explicit provider check of this thread's user-APC state. A pending APC is
++ * not consumed here: providers return NOT_SUPPORTED until delivery exists.
++ * A zero result authorizes restoration; it is not completion of NtContinue.
++ * Caller serializes queue admission with this check and eventual restoration.
++ */
++struct wine_aros_context_ops {
++    void *opaque;
++    uint32_t (*test_alert)(void *,uint64_t channel);
++};
++void wine_aros_context_dispatch(const struct wine_aros_context_ops *,uint64_t channel,
++                               unsigned char message[256]);
++#endif
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 085ccd1..62ea85e 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -55,7 +55,11 @@
+  * Reply word 0 is NTSTATUS. Guest pointer arguments are numeric addresses,
+  * NEVER native pointers. Stack arguments and pointed-to buffers require a
+  * separate validated copy protocol before any such service is implemented.
+- * No APC/context restore or recursive dispatch is supported by this entry.
++ * Protocol14 admits full ARM64 NtContinue through an explicit user-APC check.
++ * After collection the guest converts Windows CONTEXT to the generic API30
++ * record and SVC0xa550 restores it. CONTEXT_FULL preserves x18 unless X18 is
++ * explicitly selected. Partial/debug contexts, APC delivery and recursive
++ * dispatch are unsupported; missing APC provider refuses alertable continue.
+  */
+ .balign 16
+ .global __wine_aros_dispatcher
+@@ -84,6 +88,18 @@ __wine_aros_dispatcher:
+     mov x10, #1
+     add x11, sp, #224
+     stp x10, x11, [x20, #16]
++    cmp x8, #0x43 /* NtContinue: guest context and BOOLEAN test-alert */
++    b.ne .Laros_not_continue
++    cbz x0, 7f
++    tst x0, #15
++    b.ne 7f
++    ldr w10, [x0] /* ContextFlags */
++    stp x0, x10, [sp, #48]
++    str x10, [x20, #96]
++    mov x10, #14
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_continue:
+     cmp x8, #0x15 /* NtQueryDefaultLocale: ULONG output=x1 */
+     b.ne .Laros_not_locale
+     str x1, [sp, #48]
+@@ -360,6 +376,47 @@ __wine_aros_dispatcher:
+     cbz x0, 2b
+     ldr w0, [x20]
+     ldr x8, [sp, #64]
++    cmp x8, #0x43
++    b.ne .Laros_not_continue_reply
++    cbnz w0, 4f
++    sub sp, sp, #800
++    ldr x12, [sp, #848] /* original CONTEXT pointer */
++    add x10, x12, #8
++    mov x11, sp
++    mov x13, #31
++.Laros_continue_gp:
++    ldr x14, [x10], #8
++    str x14, [x11], #8
++    subs x13, x13, #1
++    b.ne .Laros_continue_gp
++    ldr x10, [sp, #856] /* admitted Windows flags */
++    tbnz x10, #4, .Laros_continue_x18
++    str x18, [sp, #144] /* CONTEXT_INTEGER excludes x18 */
++.Laros_continue_x18:
++    ldp x10, x11, [x12, #0x100]
++    stp x10, x11, [sp, #248] /* SP, PC */
++    ldr w10, [x12, #4]
++    str x10, [sp, #264] /* NZCV; kernel refuses privileged PSTATE bits */
++    add x10, x12, #0x110
++    add x11, sp, #272
++    mov x13, #64
++.Laros_continue_simd:
++    ldr x14, [x10], #8
++    str x14, [x11], #8
++    subs x13, x13, #1
++    b.ne .Laros_continue_simd
++    ldr w10, [x12, #0x310]
++    ldr w11, [x12, #0x314]
++    str x10, [sp, #784]
++    str x11, [sp, #792]
++    mov x0, sp
++    mov x1, #800
++    svc #0xa550 /* success resumes requested PC, with every selected register */
++    add sp, sp, #800
++    mov w0, #0xc0000000
++    movk w0, #0xd /* STATUS_INVALID_PARAMETER: restore refused */
++    b 4f
++.Laros_not_continue_reply:
+     cmp x8, #0x15
+     b.ne .Laros_not_locale_reply
+     cbnz w0, 4f
+diff --git a/dlls/ntdll/aros/tests/context-layout.c b/dlls/ntdll/aros/tests/context-layout.c
+new file mode 100644
+index 0000000..c88c79a
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/context-layout.c
+@@ -0,0 +1,18 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include <stdarg.h>
++#include <stddef.h>
++#include "windef.h"
++#include "winternl.h"
++_Static_assert(CONTEXT_FULL==0x400007,"FULL excludes x18");
++_Static_assert(CONTEXT_ARM64_X18==0x400010,"x18 selector");
++_Static_assert(sizeof(CONTEXT)==0x390,"context size");
++_Static_assert(offsetof(CONTEXT,ContextFlags)==0,"flags");
++_Static_assert(offsetof(CONTEXT,Cpsr)==4,"flags register");
++_Static_assert(offsetof(CONTEXT,X)==8,"GP");
++_Static_assert(offsetof(CONTEXT,X18)==0x98,"TEB register");
++_Static_assert(offsetof(CONTEXT,Sp)==0x100,"SP");
++_Static_assert(offsetof(CONTEXT,Pc)==0x108,"PC");
++_Static_assert(offsetof(CONTEXT,V)==0x110,"SIMD");
++_Static_assert(offsetof(CONTEXT,Fpcr)==0x310,"FPCR");
++_Static_assert(offsetof(CONTEXT,Fpsr)==0x314,"FPSR");
+diff --git a/dlls/ntdll/aros/tests/context.c b/dlls/ntdll/aros/tests/context.c
+new file mode 100644
+index 0000000..e8667d3
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/context.c
+@@ -0,0 +1,51 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../context.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static unsigned calls,pending;
++static uint32_t alert_status;
++static uint32_t test_alert(void *opaque,uint64_t channel)
++{
++ assert(opaque==&calls && channel==7);++calls;
++ return pending?0xc00000bbu:alert_status;
++}
++static unsigned char message[256];
++static void put(unsigned offset,uint64_t value)
++{ for(unsigned i=0;i<8;++i)message[offset+i]=(unsigned char)(value>>(8*i)); }
++static uint32_t status(void)
++{ uint32_t n=0;for(unsigned i=0;i<4;++i)n|=(uint32_t)message[i]<<(8*i);return n; }
++static void reset(void)
++{
++ memset(message,0,sizeof(message));put(0,3);put(8,0x43);put(16,14);
++ put(32,0x200000000);put(40,1);put(96,0x400007);calls=pending=alert_status=0;
++}
++static void run(const struct wine_aros_context_ops *ops,uint64_t channel,uint32_t expected,unsigned expected_calls)
++{
++ wine_aros_context_dispatch(ops,channel,message);assert(status()==expected && calls==expected_calls);
++ for(unsigned i=4;i<256;++i)assert(!message[i]);
++}
++int main(void)
++{
++ const struct wine_aros_context_ops ops={&calls,test_alert};
++ reset();run(&ops,7,0,1);
++ reset();put(96,0x400017);run(&ops,7,0,1);
++ reset();put(40,0);run(NULL,7,0,0);
++ reset();put(40,0x100);run(NULL,7,0,0); /* BOOLEAN is eight bits */
++ reset();put(40,0xff);run(&ops,7,0,1);
++ reset();run(NULL,7,0xc00000bbu,0);
++ reset();pending=1;run(&ops,7,0xc00000bbu,1);assert(pending); /* no dropped APC */
++ reset();alert_status=0xc000004bu;run(&ops,7,alert_status,1);
++ reset();run(&ops,0,0xc000000du,0);
++ reset();put(32,0);run(&ops,7,0xc000000du,0);
++ reset();put(32,0x200000008);run(&ops,7,0xc000000du,0);
++ reset();put(32,UINT64_MAX-15);run(&ops,7,0xc000000du,0);
++ reset();put(96,0x400001);run(&ops,7,0xc00000bbu,0);
++ reset();put(96,0x40001f);run(&ops,7,0xc00000bbu,0);
++ reset();put(96,0x100400007ULL);run(&ops,7,0xc00000bbu,0);
++ reset();put(8,0x44);run(&ops,7,0xc00000bbu,0);
++ reset();put(16,1);run(&ops,7,0xc00000bbu,0);
++ reset();put(0,0);run(&ops,7,0xc00000bbu,0);
++ puts("PASS context admission and explicit alert provider; no guest restore executed");return 0;
++}
+-- 
+2.50.1 (Apple Git-155)
+

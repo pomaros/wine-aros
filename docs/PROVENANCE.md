@@ -196,3 +196,16 @@ COPYING.LIB remain authoritative; tools/make_unicode records Unicode/CLDR data
 sources. Data is not relicensed or committed as MIT blobs. Seventeen-patch replay
 matches sourcef04ad34e91f94edbd54d8eaa2ca646c48461ffe1 and tree
 ad035c3ffed1b5f1758ba29364bf8c940b6f6b52. [Contract](AROS-NLS.md).
+
+## ARM64 context restoration
+
+Patch0018 is original LGPL-2.1-or-later transport/admission/test work by John
+Knipper. Register selection and alert semantics are inspected in pinned
+ntdll/unix/signal_arm64.c NtSetContextThread/signal_set_full_context and
+ntdll/unix/server.c NtContinueEx. No Wine implementation enters MIT/APL files.
+Generic kernel context restoration has its own OS-owned record, independent
+of Windows CONTEXT. Eighteen-patch replay matches source
+8fe6a9b9947f4a7e1bcfeb728fc9cb95bd332619 and tree
+1ff6f0ea95a63b5199e6ff8fec26f11c2ad09196. HOST admission/layout checks and AROS
+object compilation pass; runtime qualification is pending.
+[Contract](AROS-CONTEXT.md).

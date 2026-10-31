@@ -16,3 +16,4 @@
 0015-ntdll-aros-image-views.patch
 0016-ntdll-aros-mapped-file-identity.patch
 0017-ntdll-aros-nls-readonly-views.patch
+0018-ntdll-aros-context-restore.patch

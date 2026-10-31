@@ -90,3 +90,11 @@ ULONG old protection for NtProtectVirtualMemory. All outputs are written only
 on success. The [native ledger](AROS-VIRTUAL.md#protection-and-loader-relocation)
 checks ownership, committed pages, output aliasing and supported protections,
 and delegates real permission/publication changes to the domain controller.
+
+## Context continuation
+
+Protocol14 checks full NtContinue requests and requires an explicit alert
+provider when requested. After collection, the guest converts the Windows
+context and uses generic API30 restoration. Success transfers execution;
+partial/debug contexts and APC delivery remain unsupported.
+[Register selection, provider contract and tests](AROS-CONTEXT.md).
