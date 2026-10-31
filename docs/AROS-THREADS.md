@@ -78,8 +78,8 @@ The four-byte size is exact; null data permits a length-only query. Output
 ranges are checked for overflow before reply; actual mapped-memory stores occur
 in the guest. Successful replies alone copy data and optional ULONG ReturnLength.
 The transport zero-extends class and size from their Windows32-bit arguments.
-Other information classes are explicitly unsupported, including basic thread
-information pending the remaining termination/exit-code integration.
+Class0 basic information is supported as described below; other information
+classes are explicitly unsupported.
 
 ## Native self termination
 
@@ -92,3 +92,19 @@ The controller joins the returning native pthread before finishing the object,
 which publishes exit status/readiness for retained handle and wait references.
 Other-thread termination is explicitly unsupported. Real Wine thread cleanup
 runs before its self-termination syscall; it is not bypassed by this transport.
+
+## Basic thread information
+
+Class0 returns the retained native exit status, TEB and process/thread IDs,
+plus the native provider's established Windows scheduling profile. The profile
+must be recorded after bind and before publication; a missing profile refuses
+rather than fabricating affinity or priority. It cannot be overwritten through
+this initial API and survives native join. The profile maps Windows normal
+priority8 to native priority0, has no dynamic boost and exposes no Windows
+priority/affinity mutation APIs. Native allowed CPUs are queried before entry.
+
+The response encodes all48 bytes of THREAD_BASIC_INFORMATION, zeroes padding,
+and copies min(requested length,48), matching pinned Wine. A null data pointer
+permits a length-only query; success alone updates optional ULONG ReturnLength.
+Query-limited access or stronger query-information access is required for public
+handles, including retained handles after exit. Self uses the trusted caller.

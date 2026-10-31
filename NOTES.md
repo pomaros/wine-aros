@@ -3,6 +3,17 @@
 
 # Journal
 
+## Retained basic thread information
+
+Add ThreadBasicInformation with retained exit status/TEB/IDs and provider-supplied
+scheduling fields. Preserve pinned Wine's partial and null output behavior.
+Eight sanitized HOST suites, Windows layout, AROS objects/assembly and 28-patch
+replay pass (tree7cc35a192f2e6bdfc69d28d4b7c82bb0d1bde573). Integration runtime
+checks in wincompat-aros verify both Windows exit codes0 and arrival at the
+exact PASS stdout request. Native integration fixed an incorrect EXIT-result
+field and a null task passed to SetTaskPri. Full stdout/process acceptance is
+incomplete.
+
 ## Self termination and native worker exit
 
 Add trusted self-termination admission and ARM64 native EXIT. Preserve live

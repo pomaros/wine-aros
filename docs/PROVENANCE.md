@@ -308,3 +308,12 @@ tree8d36f8a9012807536a33a021f5f34c809462ec99. Independent QEMU debugger evidence
 observes successful Windows WaitAll and worker values100/101 after both self
 termination requests. Windows exit-code queries/stdout/process cleanup remain
 unqualified; this is not full console acceptance.
+
+## Basic thread query
+
+Patch0028 is original LGPL-2.1-or-later response encoding, scheduling metadata
+and tests by John Knipper. Pinned Wine headers check the48-byte layout and its
+fields; pinned ntdll defines partial/null-buffer behavior. Eight sanitized HOST
+suites and Windows/AROS compilation pass. Twenty-eight-patch replay matches
+7cc35a192f2e6bdfc69d28d4b7c82bb0d1bde573. Runtime evidence is recorded in
+wincompat-aros; compilation and replay do not establish full console acceptance.
