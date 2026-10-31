@@ -55,3 +55,12 @@ Protocol3 handles NtQueryVirtualMemory MemoryBasicInformation. Reply word1 is
 length only on success, preserving the same thunk return and nonvolatile ABI.
 The copied native adapter validates the output shape before any guest stores.
 See [query evidence](query-evidence.json) for real image/heap calls under AROS.
+
+## Directory-service packets
+
+Patch0006 adds protocol4 for counted UTF-16 NtOpenFile inputs and successful
+handle/IO_STATUS_BLOCK outputs, protocol5 for FileFsDeviceInformation output,
+and scalar NtClose dispatch. [The directory contract](AROS-FILES.md) defines
+bounds, pointer handling and deliberately unsupported shapes. The assembly
+preserves the existing stack/register return convention and uses the same
+per-thread admitted mailbox. No native code dereferences a Windows pointer.

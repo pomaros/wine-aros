@@ -74,3 +74,13 @@ MIT/APL sources. Five-patch replay matches the editing tree. HOST sanitizers,
 Windows ARM64 layout assertions and AROS object compilation pass; guest startup
 integration is pending. [Contract](AROS-PROCESS.md), [evidence](process-evidence.json).
 Private downstream preparation, not submitted upstream.
+
+## Directory handle transport
+
+Patch0006 adds original LGPL-2.1-or-later directory backend, marshalling and
+HOST fixtures by John Knipper. Layout and NT constants are checked against
+pinned winternl.h/winioctl.h; loader behavior is observed in Wine path.c.
+No Unix implementation is copied into MIT/APL sources. The MIT integration
+provider calls the existing AROS DOS Lock/Examine/UnLock APIs. Six-patch replay
+matches the source tree. [Contract](AROS-FILES.md), [evidence](file-evidence.json).
+Private downstream work, not submitted upstream.
