@@ -3,6 +3,14 @@
 
 # Journal
 
+## 2026-10-31 — Thread identity and retained-exit foundation
+
+Patch0023 adds controller-serialized thread metadata with pending admission,
+channel/TEB binding, live membership independent of handles, rollback and
+retained exit/wait references. HOST sanitizer tests and Windows layout/AROS
+object compilation pass. This does not implement native creation or NT thread
+transport. [Contract](docs/AROS-THREADS.md).
+
 ## 2026-10-31 — Unnamed event creation and signaling transport
 
 Patch0022 admits the kernelbase unnamed OPENIF event shape and SetEvent previous

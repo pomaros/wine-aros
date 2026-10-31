@@ -253,3 +253,13 @@ replay matches source a13bf1491dcdbcdc74f8bf509cbbd6938ec6c7dd and tree
 cb54d2a68920887b918258669f4429711c616c69. HOST event object/transport tests, ARM64/AROS compilation and
 native controller linkage pass. Native event/thread execution remains unqualified.
 [Contract](AROS-EVENTS.md#unnamed-event-transport).
+
+## Retained thread identities
+
+Patch0023 is original LGPL-2.1-or-later metadata/lifetime and test work by John
+Knipper. Native execution ownership is separate from public handles and retained
+wait references. Pinned Wine headers provide ABI constants/layout facts only.
+Twenty-three-patch replay matches source c75f41b2f88d579fc869e25a67a5be9990206e03
+and tree c5ecb5cc588698c967edf08fe2b7302a17d11ae2. HOST sanitizer, Windows
+layout and AROS object compilation checks pass. No NT thread transport or
+native Windows thread execution is claimed. [Contract](AROS-THREADS.md).

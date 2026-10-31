@@ -1,0 +1,350 @@
+From c75f41b2f88d579fc869e25a67a5be9990206e03 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 13:24:59 +0100
+Subject: [PATCH] ntdll: retain AROS thread identities across handle close and
+ native exit
+
+---
+ dlls/ntdll/aros/object.h              |   1 +
+ dlls/ntdll/aros/tests/thread-layout.c |  29 +++++++
+ dlls/ntdll/aros/tests/thread.c        | 106 +++++++++++++++++++++++++
+ dlls/ntdll/aros/thread.c              | 109 ++++++++++++++++++++++++++
+ dlls/ntdll/aros/thread.h              |  49 ++++++++++++
+ 5 files changed, 294 insertions(+)
+ create mode 100644 dlls/ntdll/aros/tests/thread-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/thread.c
+ create mode 100644 dlls/ntdll/aros/thread.c
+ create mode 100644 dlls/ntdll/aros/thread.h
+
+diff --git a/dlls/ntdll/aros/object.h b/dlls/ntdll/aros/object.h
+index ed1204f..4e3a16c 100644
+--- a/dlls/ntdll/aros/object.h
++++ b/dlls/ntdll/aros/object.h
+@@ -9,6 +9,7 @@
+ #define WINE_AROS_FILE 4
+ #define WINE_AROS_SECTION 5
+ #define WINE_AROS_EVENT 6
++#define WINE_AROS_THREAD 7
+ struct wine_aros_object;
+ struct wine_aros_handles { struct wine_aros_object *objects; uint64_t next; };
+ /* Zero-initialized, process-owned table; controller serializes access. Insert
+diff --git a/dlls/ntdll/aros/tests/thread-layout.c b/dlls/ntdll/aros/tests/thread-layout.c
+new file mode 100644
+index 0000000..e7b6288
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/thread-layout.c
+@@ -0,0 +1,29 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include <stdarg.h>
++#include <stddef.h>
++#include "windef.h"
++#include "winternl.h"
++/* Thread startup outputs used by pinned kernelbase CreateRemoteThreadEx. */
++_Static_assert(sizeof(CLIENT_ID)==16,"client id pair");
++_Static_assert(offsetof(CLIENT_ID,UniqueThread)==8,"thread id output");
++_Static_assert(sizeof(PS_ATTRIBUTE)==32,"thread attribute stride");
++_Static_assert(offsetof(PS_ATTRIBUTE,Size)==8,"attribute size");
++_Static_assert(offsetof(PS_ATTRIBUTE,ValuePtr)==16,"attribute output pointer");
++_Static_assert(offsetof(PS_ATTRIBUTE,ReturnLength)==24,"attribute return length");
++_Static_assert(offsetof(PS_ATTRIBUTE_LIST,Attributes[2])==72,"two thread attributes");
++_Static_assert(PS_ATTRIBUTE_CLIENT_ID==0x10003,"client id attribute");
++_Static_assert(PS_ATTRIBUTE_TEB_ADDRESS==0x10004,"TEB attribute");
++_Static_assert(THREAD_CREATE_FLAGS_CREATE_SUSPENDED==1,"initial suspension");
++_Static_assert(THREAD_ALL_ACCESS==0x1fffff,"thread access mask");
++_Static_assert(sizeof(THREAD_BASIC_INFORMATION)==48,"thread query size");
++_Static_assert(offsetof(THREAD_BASIC_INFORMATION,ExitStatus)==0,"thread exit status");
++_Static_assert(offsetof(THREAD_BASIC_INFORMATION,TebBaseAddress)==8,"thread query TEB");
++_Static_assert(offsetof(THREAD_BASIC_INFORMATION,ClientId)==16,"thread query IDs");
++_Static_assert(offsetof(THREAD_BASIC_INFORMATION,AffinityMask)==32,"thread affinity");
++_Static_assert(offsetof(THREAD_BASIC_INFORMATION,Priority)==40,"thread priority");
++_Static_assert(offsetof(THREAD_BASIC_INFORMATION,BasePriority)==44,"thread base priority");
++
++_Static_assert(THREAD_QUERY_INFORMATION==0x40,"thread query access");
++_Static_assert(SYNCHRONIZE==0x100000,"wait access");
++_Static_assert(ThreadAmILastThread==12,"last-thread query class");
+diff --git a/dlls/ntdll/aros/tests/thread.c b/dlls/ntdll/aros/tests/thread.c
+new file mode 100644
+index 0000000..01029b9
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/thread.c
+@@ -0,0 +1,106 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../thread.h"
++#include "../event.h"
++#include <assert.h>
++#include <stdio.h>
++#define ALL 0x1fffffu
++#define SYNC 0x100000u
++#define QUERY 0x40u
++int main(void)
++{
++    struct wine_aros_handles handles={0},foreign_handles={0};
++    struct wine_aros_threads threads={0},foreign={0};
++    struct wine_aros_events events={0};
++    assert(wine_aros_threads_init(&threads,&handles,1));
++    assert(wine_aros_threads_init(&foreign,&foreign_handles,2));
++    assert(!wine_aros_threads_init(&threads,&handles,1));
++    assert(wine_aros_events_init(&events,&handles));
++    struct wine_aros_thread *main_thread=NULL,*first=NULL,*second=NULL,*held=NULL;
++    uint64_t main_handle=99,h1=0,h2=0;
++    assert(!wine_aros_thread_prepare(&threads,ALL,0,&main_thread,&main_handle));
++    assert(!main_handle && wine_aros_thread_id(main_thread)==1 && threads.live_count==1);
++    assert(!wine_aros_thread_is_last(&threads,main_thread));
++    assert(wine_aros_thread_bind(&threads,main_thread,10,0x201000000));
++    assert(wine_aros_thread_is_last(&threads,main_thread));
++    assert(!wine_aros_thread_prepare(&threads,ALL,1,&first,&h1) && h1);
++    assert(!wine_aros_thread_is_last(&threads,main_thread));
++    struct wine_aros_thread *sentinel=main_thread;
++    assert(wine_aros_thread_acquire(&threads,h1,SYNC,&sentinel)==0xc0000008u && sentinel==main_thread);
++    assert(!wine_aros_thread_by_id(&threads,wine_aros_thread_id(first)));
++    assert(!wine_aros_thread_bind(&foreign,first,11,0x201020000));
++    assert(!wine_aros_thread_bind(&threads,first,10,0x201020000));
++    assert(!wine_aros_thread_bind(&threads,first,11,0x201000000));
++    assert(!wine_aros_thread_bind(&threads,first,0,0x201020000));
++    assert(!wine_aros_thread_bind(&threads,first,11,0x201020001));
++    assert(wine_aros_thread_bind(&threads,first,11,0x201020000));
++    assert(!wine_aros_thread_bind(&threads,first,12,0x201030000));
++    assert(!wine_aros_thread_abort(&threads,first));
++    assert(wine_aros_thread_by_channel(&threads,11)==first);
++    assert(wine_aros_thread_by_id(&threads,2)==first);
++    assert(!wine_aros_thread_acquire(&threads,h1,SYNC,&held) && held==first);
++    assert(!wine_aros_thread_ready(held));
++    assert(!wine_aros_handle_close(&handles,h1));
++    assert(threads.live_count==2 && !wine_aros_thread_is_last(&threads,main_thread));
++    assert(wine_aros_thread_acquire(&threads,h1,SYNC,&sentinel)==0xc0000008u);
++    assert(!wine_aros_threads_destroy(&threads));
++    assert(!wine_aros_thread_finish(&foreign,first,42));
++    assert(wine_aros_thread_finish(&threads,first,42));
++    assert(!wine_aros_thread_by_channel(&threads,11) && !wine_aros_thread_by_id(&threads,2));
++    assert(threads.live_count==1 && wine_aros_thread_is_last(&threads,main_thread));
++    assert(wine_aros_thread_ready(held));
++    struct wine_aros_thread_info info={0};
++    assert(wine_aros_thread_snapshot(held,&info));
++    assert(info.process_id==1 && info.thread_id==2 && info.teb==0x201020000 && info.channel==11 && info.exit_status==42 && info.exited);
++    assert(!wine_aros_thread_finish(&threads,held,9));
++    assert(!wine_aros_thread_is_last(&threads,held));
++    wine_aros_thread_release(held);
++    puts("PASS thread lifecycle: pending isolation, unique channel/TEB, close preserves execution, live membership and retained exit");
++
++    assert(!wine_aros_thread_prepare(&threads,QUERY,1,&second,&h2) && h2!=h1);
++    assert(wine_aros_thread_bind(&threads,second,12,0x201030000));
++    assert(wine_aros_thread_acquire(&threads,h2,SYNC,&sentinel)==0xc0000022u && sentinel==main_thread);
++    assert(!wine_aros_thread_acquire(&threads,h2,QUERY,&held));
++    assert(wine_aros_thread_snapshot(held,&info) && info.exit_status==259 && !info.exited);
++    /* Exit code259 is legal; readiness must not be inferred from the code. */
++    assert(wine_aros_thread_finish(&threads,second,259));
++    assert(wine_aros_thread_ready(held));
++    assert(wine_aros_thread_snapshot(held,&info) && info.exit_status==259 && info.exited);
++    struct wine_aros_thread *query=NULL;
++    assert(!wine_aros_thread_acquire(&threads,h2,QUERY,&query) && query==held);
++    assert(wine_aros_thread_acquire(&foreign,h2,QUERY,&sentinel)==0xc0000008u);
++    uint64_t event;assert(!wine_aros_event_create(&events,0x1f0003,0,0,&event));
++    assert(wine_aros_thread_acquire(&threads,event,0,&sentinel)==0xc0000008u);
++    assert(wine_aros_thread_finish(&threads,main_thread,0));
++    assert(!threads.live_count && !threads.live && wine_aros_threads_destroy(&threads));
++    assert(wine_aros_handle_get(&handles,event,WINE_AROS_EVENT));
++    assert(wine_aros_thread_ready(held) && wine_aros_thread_snapshot(query,&info));
++    assert(wine_aros_thread_acquire(&threads,h2,QUERY,&sentinel)==0xc0000008u);
++    wine_aros_thread_release(held);wine_aros_thread_release(query);
++    puts("PASS thread retention: access/type checks, exit259 readiness, post-exit query and references after table teardown");
++
++    uint64_t next=handles.next,id=threads.next_id,output=77;
++    sentinel=NULL;handles.next=UINT64_MAX;
++    assert(wine_aros_thread_prepare(&threads,ALL,1,&sentinel,&output)==0xc0000017u);
++    assert(!sentinel && output==77 && !threads.live_count && threads.next_id==id);
++    handles.next=next;
++    assert(wine_aros_thread_prepare(&threads,0xffffffff,1,&sentinel,&output)==0xc0000022u);
++    assert(wine_aros_thread_prepare(&threads,ALL,2,&sentinel,&output)==0xc000000du);
++    threads.next_id=(uint64_t)UINT32_MAX+1;
++    assert(wine_aros_thread_prepare(&threads,ALL,1,&sentinel,&output)==0xc0000017u);
++    threads.next_id=id;
++    assert(!wine_aros_thread_prepare(&threads,ALL,1,&first,&h1));
++    assert(h1!=h2 && wine_aros_thread_id(first)==id);
++    assert(!wine_aros_thread_finish(&threads,first,0));
++    assert(!wine_aros_thread_abort(&foreign,first));
++    assert(wine_aros_thread_abort(&threads,first) && !threads.live_count);
++    assert(!wine_aros_handle_get(&handles,h1,WINE_AROS_THREAD));
++    assert(!wine_aros_thread_prepare(&threads,ALL,1,&first,&h2) && h2!=h1);
++    /* A prematurely closed pending handle does not invalidate rollback. */
++    assert(!wine_aros_handle_close(&handles,h2));
++    assert(wine_aros_thread_abort(&threads,first));
++    assert(wine_aros_threads_destroy(&threads) && wine_aros_threads_destroy(&foreign));
++    wine_aros_handles_destroy(&handles);assert(!handles.objects && !foreign_handles.objects);
++    puts("PASS thread rollback: handle/ID exhaustion, failed admission unchanged, abort-only-before-bind and monotonic identities");
++    return 0;
++}
+diff --git a/dlls/ntdll/aros/thread.c b/dlls/ntdll/aros/thread.c
+new file mode 100644
+index 0000000..0a2f4e2
+--- /dev/null
++++ b/dlls/ntdll/aros/thread.c
+@@ -0,0 +1,109 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "thread.h"
++#include <stdlib.h>
++#define INVALID_HANDLE 0xc0000008u
++#define INVALID_PARAMETER 0xc000000du
++#define NO_MEMORY 0xc0000017u
++#define ACCESS_DENIED 0xc0000022u
++#define THREAD_ALL_ACCESS 0x1fffffu
++#define STILL_ACTIVE 259u
++struct wine_aros_thread {
++    struct wine_aros_thread *next;
++    struct wine_aros_threads *owner;
++    struct wine_aros_thread_info info;
++    uint64_t handle;
++    uint32_t access;
++    unsigned references,bound;
++};
++int wine_aros_threads_init(struct wine_aros_threads *threads,struct wine_aros_handles *handles,uint64_t pid)
++{
++    if(!threads || threads->handles || !handles || !pid || pid>UINT32_MAX)return 0;
++    threads->handles=handles;threads->process_id=pid;threads->next_id=1;return 1;
++}
++void wine_aros_thread_release(struct wine_aros_thread *thread)
++{if(thread && !--thread->references)free(thread);}
++static void release_handle(void *p) {wine_aros_thread_release(p);}
++uint32_t wine_aros_thread_prepare(struct wine_aros_threads *threads,uint32_t access,int public_handle,
++    struct wine_aros_thread **out,uint64_t *handle)
++{
++    if(!threads || !threads->handles || !out || !handle || (public_handle!=0 && public_handle!=1))return INVALID_PARAMETER;
++    if(access&~THREAD_ALL_ACCESS)return ACCESS_DENIED;
++    if(!threads->next_id || threads->next_id>UINT32_MAX || threads->live_count==SIZE_MAX)return NO_MEMORY;
++    struct wine_aros_thread *thread=calloc(1,sizeof(*thread));if(!thread)return NO_MEMORY;
++    thread->references=1;thread->owner=threads;thread->access=access;
++    thread->info.process_id=threads->process_id;thread->info.thread_id=threads->next_id;
++    thread->info.exit_status=STILL_ACTIVE;
++    if(public_handle) {
++        thread->handle=wine_aros_handle_add(threads->handles,WINE_AROS_THREAD,thread,release_handle);
++        if(!thread->handle) {free(thread);return NO_MEMORY;}
++        ++thread->references;
++    }
++    ++threads->next_id;++threads->live_count;
++    thread->next=threads->live;threads->live=thread;
++    *handle=thread->handle;*out=thread;return 0;
++}
++uint64_t wine_aros_thread_id(const struct wine_aros_thread *thread)
++{return thread?thread->info.thread_id:0;}
++int wine_aros_thread_bind(struct wine_aros_threads *threads,struct wine_aros_thread *thread,uint64_t channel,uint64_t teb)
++{
++    if(!threads || !thread || thread->owner!=threads || thread->bound || !channel || !teb || (teb&4095))return 0;
++    for(struct wine_aros_thread *p=threads->live;p;p=p->next)
++        if(p->bound && (p->info.channel==channel || p->info.teb==teb))return 0;
++    thread->info.channel=channel;thread->info.teb=teb;thread->bound=1;return 1;
++}
++static void unlink_thread(struct wine_aros_threads *threads,struct wine_aros_thread *thread)
++{
++    struct wine_aros_thread **p=&threads->live;
++    while(*p!=thread)p=&(*p)->next;
++    *p=thread->next;--threads->live_count;thread->next=NULL;thread->owner=NULL;
++    wine_aros_thread_release(thread);
++}
++int wine_aros_thread_abort(struct wine_aros_threads *threads,struct wine_aros_thread *thread)
++{
++    if(!threads || !thread || thread->owner!=threads || thread->bound)return 0;
++    if(thread->handle && wine_aros_handle_get(threads->handles,thread->handle,WINE_AROS_THREAD)==thread)
++        wine_aros_handle_close(threads->handles,thread->handle);
++    unlink_thread(threads,thread);return 1;
++}
++int wine_aros_thread_finish(struct wine_aros_threads *threads,struct wine_aros_thread *thread,uint32_t status)
++{
++    if(!threads || !thread || thread->owner!=threads || !thread->bound)return 0;
++    thread->info.exit_status=status;thread->info.exited=1;
++    unlink_thread(threads,thread);return 1;
++}
++struct wine_aros_thread *wine_aros_thread_by_channel(struct wine_aros_threads *threads,uint64_t channel)
++{
++    if(threads && channel)for(struct wine_aros_thread *p=threads->live;p;p=p->next)
++        if(p->bound && p->info.channel==channel)return p;
++    return NULL;
++}
++struct wine_aros_thread *wine_aros_thread_by_id(struct wine_aros_threads *threads,uint64_t id)
++{
++    if(threads && id)for(struct wine_aros_thread *p=threads->live;p;p=p->next)
++        if(p->bound && p->info.thread_id==id)return p;
++    return NULL;
++}
++uint32_t wine_aros_thread_acquire(struct wine_aros_threads *threads,uint64_t handle,uint32_t required,struct wine_aros_thread **out)
++{
++    if(!out)return INVALID_PARAMETER;
++    if(!threads || !threads->handles)return INVALID_HANDLE;
++    struct wine_aros_thread *thread=wine_aros_handle_get(threads->handles,handle,WINE_AROS_THREAD);
++    if(!thread || !thread->bound)return INVALID_HANDLE;
++    if(required&~thread->access)return ACCESS_DENIED;
++    if(thread->references==UINT32_MAX)return NO_MEMORY;
++    ++thread->references;*out=thread;return 0;
++}
++int wine_aros_thread_snapshot(const struct wine_aros_thread *thread,struct wine_aros_thread_info *out)
++{
++    if(!thread || !thread->bound || !out)return 0;
++    *out=thread->info;return 1;
++}
++int wine_aros_thread_ready(const struct wine_aros_thread *thread) {return thread && thread->info.exited;}
++int wine_aros_thread_is_last(const struct wine_aros_threads *threads,const struct wine_aros_thread *thread)
++{return threads && thread && thread->owner==threads && thread->bound && threads->live_count==1;}
++int wine_aros_threads_destroy(struct wine_aros_threads *threads)
++{
++    if(!threads || !threads->handles || threads->live_count || threads->live)return 0;
++    wine_aros_handles_close_type(threads->handles,WINE_AROS_THREAD);return 1;
++}
+diff --git a/dlls/ntdll/aros/thread.h b/dlls/ntdll/aros/thread.h
+new file mode 100644
+index 0000000..e2dd8bd
+--- /dev/null
++++ b/dlls/ntdll/aros/thread.h
+@@ -0,0 +1,49 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_THREAD_H
++#define WINE_AROS_THREAD_H
++#include "object.h"
++#include <stddef.h>
++struct wine_aros_thread;
++struct wine_aros_threads {
++    struct wine_aros_handles *handles;
++    struct wine_aros_thread *live;
++    uint64_t process_id,next_id;
++    size_t live_count;
++};
++struct wine_aros_thread_info {
++    uint64_t process_id,thread_id,teb,channel;
++    uint32_t exit_status;
++    unsigned exited;
++};
++/* Controller-serialized metadata, not a native scheduler. One registry
++ * reference owns each pending/live execution independently of public handles.
++ * The caller must keep the registry/table storage alive until drained. */
++int wine_aros_threads_init(struct wine_aros_threads *,struct wine_aros_handles *,uint64_t process_id);
++/* Reserve metadata and optionally a handle before native creation. Output
++ * thread is borrowed from the registry. Pending handles cannot be acquired.
++ * First thread may omit a public handle. IDs are never reused. */
++uint32_t wine_aros_thread_prepare(struct wine_aros_threads *,uint32_t access,int public_handle,
++    struct wine_aros_thread **,uint64_t *handle);
++uint64_t wine_aros_thread_id(const struct wine_aros_thread *);
++/* Bind only after the native controller has established actual channel/TEB
++ * and requested initial suspension. Unique within this process. */
++int wine_aros_thread_bind(struct wine_aros_threads *,struct wine_aros_thread *,uint64_t channel,uint64_t teb);
++/* Abort is valid only before bind, after native startup resources are retired.
++ * Finish is valid only after actual native exit/join. Both drop the registry
++ * reference and may free the borrowed pointer. Never use it afterwards. */
++int wine_aros_thread_abort(struct wine_aros_threads *,struct wine_aros_thread *);
++int wine_aros_thread_finish(struct wine_aros_threads *,struct wine_aros_thread *,uint32_t exit_status);
++/* Borrowed live lookup; for self queries/alerts, not after exit. */
++struct wine_aros_thread *wine_aros_thread_by_channel(struct wine_aros_threads *,uint64_t);
++struct wine_aros_thread *wine_aros_thread_by_id(struct wine_aros_threads *,uint64_t);
++/* Required access is concrete (e.g. SYNCHRONIZE or THREAD_QUERY_INFORMATION).
++ * Acquired references survive public close and registry drain. */
++uint32_t wine_aros_thread_acquire(struct wine_aros_threads *,uint64_t handle,uint32_t required,struct wine_aros_thread **);
++void wine_aros_thread_release(struct wine_aros_thread *);
++int wine_aros_thread_snapshot(const struct wine_aros_thread *,struct wine_aros_thread_info *);
++int wine_aros_thread_ready(const struct wine_aros_thread *);
++int wine_aros_thread_is_last(const struct wine_aros_threads *,const struct wine_aros_thread *);
++/* Refuse while any execution is pending/live; never silently kill threads. */
++int wine_aros_threads_destroy(struct wine_aros_threads *);
++#endif
+-- 
+2.50.1 (Apple Git-155)
+

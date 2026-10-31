@@ -21,3 +21,4 @@
 0020-ntdll-aros-file-io.patch
 0021-ntdll-aros-event-objects.patch
 0022-ntdll-aros-event-transport.patch
+0023-ntdll-aros-thread-objects.patch
