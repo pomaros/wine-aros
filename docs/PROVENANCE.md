@@ -185,3 +185,14 @@ into MIT/APL code. Sixteen-patch replay matches source
 5ecbf3db4acce8b8bdc37a8513ed1dd24de3c95a and tree
 9e2de75d15b80ca643087fc32b21310b429fdc0f. Private downstream only.
 [Contract](AROS-VIEWS.md#mapped-file-identity).
+
+## Pinned NLS data mapping
+
+Patch0017 is original LGPL-2.1-or-later transport/view/ledger/test work by John
+Knipper. NLS call behavior and filenames are inspected in pinned ntdll/unix/env.c
+and the consumer in ntdll/locale.c. Integration reads original files from the
+pinned nls directory, without copying Wine code into MIT/APL. Wine LICENSE and
+COPYING.LIB remain authoritative; tools/make_unicode records Unicode/CLDR data
+sources. Data is not relicensed or committed as MIT blobs. Seventeen-patch replay
+matches sourcef04ad34e91f94edbd54d8eaa2ca646c48461ffe1 and tree
+ad035c3ffed1b5f1758ba29364bf8c940b6f6b52. [Contract](AROS-NLS.md).

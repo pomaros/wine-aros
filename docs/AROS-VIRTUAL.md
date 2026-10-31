@@ -117,3 +117,12 @@ checked before and after Wine runs; service-success logs alone do not prove it.
 permissions, memory-query consistency, refusal cases, rollback and poisoning
 under HOST sanitizers; `test-virtual.py` retains the allocation regression.
 [Protection and relocation evidence](protect-evidence.json).
+
+## Read-only mapped data
+
+`wine_aros_vm_register_readonly` registers controller-owned data as MEM_MAPPED
+with PAGE_READONLY allocation protection. The existing view metadata list and
+retirement function own these records alongside PE image records. Queries
+preserve the distinction; attempted writable/executable upgrades fail with
+SECTION_PROTECTION before any native change. NOACCESS/READONLY transitions
+remain supported. [NLS consumer](AROS-NLS.md).

@@ -3,6 +3,16 @@
 
 # Journal
 
+## 2026-10-31 — Wine consumes pinned NLS tables
+
+Patch0017 adds NLS/profile transport, readonly MEM_MAPPED metadata and section
+protection refusal. Actual source NLS data is transferred through the existing
+staged view protocol. HOST sanitizer NLS/view/protect/virtual tests and AROS
+compilation pass;17-patch replay matches. QEMU debugger exit0 verifies four data
+mappings, samples/zero padding, LCID0x409, actual locale_init return, PEB pointers
+and NlsAnsiCodePage1252. Complete process initialization remains unqualified.
+Evidence: wincompat-aros docs/console/nls-evidence.json.
+
 ## 2026-10-31 — Mapped identity lets Wine relocate kernel32
 
 Patch0016 keeps native file identity alive through section/view references.
