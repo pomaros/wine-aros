@@ -3,6 +3,13 @@
 
 # Journal
 
+## 2026-10-31 — Synchronous file data candidate
+
+Patch0020 adds bounded NtReadFile/NtWriteFile and FilePositionInformation.
+Six HOST suites pass with sanitizers, as do pinned layout and ARM64 compilation
+checks. The20-patch replay matches. Native transfer execution is not claimed;
+the new DOS50.88 cohort is building with the required SMP configuration.
+
 ## 2026-10-31 — File creation contract
 
 Patch0019 marshals the observed NtCreateFile shape, reading ULONG stack slots

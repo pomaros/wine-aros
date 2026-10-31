@@ -222,3 +222,14 @@ matches source c6092c0022d2422a9e148af3679ada1b9f4d39a3 and tree
 622dc32b381d25a7ce55c9299396f0cb0bfc1dcc. HOST contract/regression tests pass; AROS object and transport
 compilation are distinct from execution. No native creation provider is supplied.
 [Contract](AROS-FILES.md#synchronous-create-contract).
+
+## Synchronous file data
+
+Patch0020 is original LGPL-2.1-or-later transport, file state and tests by John
+Knipper. Scalar ABI and information classes are taken from pinned Wine headers;
+consumer call shapes are inspected in kernelbase/file.c. No Wine code enters
+MIT/APL implementations. Twenty-patch replay matches source
+ec232976c273405443515361100fa2c8143c97db and tree
+6c07bbccfb112709fabc2bb7ca310178cb59cb80. Six HOST suites and AROS backend/ARM64 transport compilation pass.
+Native creation and full roundtrip qualification are pending the coherent SDK.
+[Contract](AROS-FILES.md#synchronous-file-data-and-position).

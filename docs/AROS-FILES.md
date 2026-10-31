@@ -91,9 +91,10 @@ the upper halves of the eight-byte ARM64 slots are unspecified.
 
 The optional overwrite_file provider must implement exclusive, atomic
 create/truncate and supply FILE_CREATED or FILE_OVERWRITTEN with zero length.
-A separate existence check followed by Open is insufficient. The native AROS
-provider is absent, so this call returns NOT_SUPPORTED until that contract can
-be supplied. No Windows file creation or file I/O is qualified by these changes.
+A separate existence check followed by Open is insufficient. The native provider requires DOS50.88 OpenWithInfo and a handler supporting
+its atomic outcome packet; the integration candidate uses FAT. Missing
+capability returns NOT_SUPPORTED. Native qualification is separate from the
+HOST contract evidence. No Windows file creation or I/O is qualified by HOST tests.
 
 The controller reserves all object/handle storage before invoking the provider.
 Failure removes the unpublished handle without closing an unacquired resource;
@@ -102,3 +103,34 @@ references survive guest handle closure. `tools/test-create-file.py` exercises
 this contract with a mock provider, sanitizers, pinned Windows layouts, ARM64
 assembly compilation and optional AROS objects. Native read-only file tests are
 separate. See wincompat-aros docs/console/create-contract-evidence.json.
+
+## Synchronous file data and position
+
+Protocol15 implements NtReadFile and NtWriteFile using copied native staging
+buffers, with a deliberate128-byte per-call limit. Larger requests are refused,
+never truncated. Event/APC/context/Key inputs are unsupported. Null ByteOffset
+or -2 selects the file object's current position; nonnegative explicit offsets
+also update that position after a successful operation. Negative append offsets
+are unsupported. Native offsets may have a tighter limit (the DOS provider uses
+32-bit Seek/Read/Write); unrepresentable operations fail explicitly.
+
+Reads copy only the actual returned bytes. A nonzero-length read returning zero
+bytes reports STATUS_END_OF_FILE with zero Information; zero-length reads succeed.
+Short successful writes advance by the actual count, and grow the tracked size
+only for bytes written. Read-only handles reject writes before the provider.
+Failed or malformed provider replies leave the logical position unchanged.
+Native providers must not claim more bytes than requested.
+
+Protocol16 supports NtQueryInformationFile/NtSetInformationFile for the eight-byte
+FilePositionInformation class only. The position belongs to the retained file
+object, independent of the native descriptor's incidental Seek position during
+section reads. Seeking past EOF is allowed; native I/O limits still apply.
+The guest stores IOSB status/information after service completion, and copies
+read/query output only on success. Access to unmapped guest buffers still faults
+the restricted context; general Windows pointer-exception delivery is separate.
+
+`tools/test-file-io.py` runs the actual backend against a mocked byte provider,
+including transfer contents, short reads/writes, EOF, zero length, explicit and
+current offsets, read-only denial, provider failures, stale handles and cleanup.
+It also compile-checks pinned layouts and ARM64 transport; this is not native
+Windows execution. Integration evidence belongs to wincompat-aros.
