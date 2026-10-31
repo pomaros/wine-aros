@@ -1,0 +1,171 @@
+From 24891f9fca11ba862b6f10be48ea3aff3ec91c91 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 13:53:11 +0100
+Subject: [PATCH] ntdll: Preserve Wine process detach before final native exit
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 13 +++++++++
+ dlls/ntdll/aros/exit.c           | 31 +++++++++++++++++++++
+ dlls/ntdll/aros/exit.h           | 21 ++++++++++++++
+ dlls/ntdll/aros/tests/exit.c     | 47 ++++++++++++++++++++++++++++++++
+ 4 files changed, 112 insertions(+)
+ create mode 100644 dlls/ntdll/aros/exit.c
+ create mode 100644 dlls/ntdll/aros/exit.h
+ create mode 100644 dlls/ntdll/aros/tests/exit.c
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index a114bf4..c85f2e8 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -326,8 +326,11 @@ __wine_aros_dispatcher:
+     stp x1, x0, [sp, #128]
+     b 6f
+ .Laros_not_wait:
++    cmp x8, #0x2c /* NtTerminateProcess, same ULONG exit-status width. */
++    b.eq .Laros_terminate_status
+     cmp x8, #0x53 /* NtTerminateThread, exit status is ULONG. */
+     b.ne .Laros_not_terminate_thread
++.Laros_terminate_status:
+     mov w10, w1
+     str x10, [x20, #40]
+     b 6f
+@@ -617,9 +620,19 @@ __wine_aros_dispatcher:
+     cbz x0, 2b
+     ldr w0, [x20]
+     ldr x8, [sp, #64]
++    cmp x8, #0x2c
++    b.ne .Laros_thread_terminate_reply
++    cbnz w0, 4f
++    ldr x10, [x20, #16]
++    cbz x10, 4f /* first process phase: real Wine DLL detach follows */
++    cmp x10, #1
++    b.ne 3f
++    b .Laros_native_exit
++.Laros_thread_terminate_reply:
+     cmp x8, #0x53
+     b.ne .Laros_not_terminate_reply
+     cbnz w0, 4f
++.Laros_native_exit:
+     ldr w0, [x20, #8]
+     svc #0xa541 /* Actual native return; normal NT success never returns here. */
+     b 3f
+diff --git a/dlls/ntdll/aros/exit.c b/dlls/ntdll/aros/exit.c
+new file mode 100644
+index 0000000..303f8bb
+--- /dev/null
++++ b/dlls/ntdll/aros/exit.c
+@@ -0,0 +1,31 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "exit.h"
++#include <string.h>
++static uint64_t get(const unsigned char *p)
++{uint64_t v=0;for(unsigned i=0;i<8;++i)v|=(uint64_t)p[i]<<(8*i);return v;}
++static void put(unsigned char *p,uint64_t v)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(v>>(8*i));}
++int wine_aros_exit_init(struct wine_aros_exit *exit,struct wine_aros_threads *threads)
++{
++    if(!exit || exit->threads || !threads || !threads->handles)return 0;
++    exit->threads=threads;return 1;
++}
++void wine_aros_exit_dispatch(struct wine_aros_exit *exit,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t op=get(packet),id=get(packet+8),protocol=get(packet+16);
++    uint64_t handle=get(packet+32),code=get(packet+40);
++    uint32_t status=0xc00000bbu;
++    memset(packet,0,256);
++    if(!exit || !exit->threads || op!=3 || id!=0x2c || protocol!=1 || (handle && handle!=UINT64_MAX))goto done;
++    if(code>UINT32_MAX) {status=0xc000000du;goto done;}
++    if(!wine_aros_thread_by_channel(exit->threads,channel)) {status=0xc0000008u;goto done;}
++    if(exit->threads->live_count!=1)goto done;
++    if(exit->started && (exit->channel!=channel || exit->exit_status!=(uint32_t)code)) {status=0xc000000du;goto done;}
++    if(exit->final_phase) {status=0xc000010au;goto done;}
++    exit->started=1;exit->channel=channel;exit->exit_status=(uint32_t)code;
++    if(!handle)exit->first_phase=1;
++    else exit->final_phase=1;
++    status=0;put(packet+8,code);put(packet+16,!!handle);
++done:put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/exit.h b/dlls/ntdll/aros/exit.h
+new file mode 100644
+index 0000000..6300bfc
+--- /dev/null
++++ b/dlls/ntdll/aros/exit.h
+@@ -0,0 +1,21 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_EXIT_H
++#define WINE_AROS_EXIT_H
++#include "thread.h"
++struct wine_aros_exit {
++    struct wine_aros_threads *threads;
++    uint64_t channel;
++    uint32_t exit_status;
++    unsigned started,first_phase,final_phase;
++};
++int wine_aros_exit_init(struct wine_aros_exit *,struct wine_aros_threads *);
++/* Protocol1 NtTerminateProcess0x2c: word4=NULL (retain caller for DLL detach)
++ * or -1 (final current-process exit), word5=zero-extended ULONG status.
++ * This initial profile admits only a sole live caller. Other live/pending
++ * threads refuse without changing state; no pretend peer cancellation.
++ * Reply word0=NT status,word1=exit value,word2=0 return /1 native EXIT.
++ * Service completion does not retire the thread; native join must follow.
++ * Native creation must refuse once started. Caller channel is trusted metadata. */
++void wine_aros_exit_dispatch(struct wine_aros_exit *,uint64_t channel,unsigned char packet[256]);
++#endif
+diff --git a/dlls/ntdll/aros/tests/exit.c b/dlls/ntdll/aros/tests/exit.c
+new file mode 100644
+index 0000000..b579235
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/exit.c
+@@ -0,0 +1,47 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../exit.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static void call(struct wine_aros_exit *e,uint64_t channel,uint64_t handle,uint64_t code,uint64_t p[32])
++{memset(p,0,256);p[0]=3;p[1]=0x2c;p[2]=1;p[4]=handle;p[5]=code;wine_aros_exit_dispatch(e,channel,(void *)p);}
++int main(void)
++{
++    struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};struct wine_aros_exit e={0};
++    struct wine_aros_thread *main_thread,*child;uint64_t h,c,p[32];
++    assert(wine_aros_threads_init(&threads,&handles,1) && wine_aros_exit_init(&e,&threads));
++    assert(!wine_aros_exit_init(&e,&threads));
++    assert(!wine_aros_thread_prepare(&threads,0x1fffff,1,&main_thread,&h));
++    assert(wine_aros_thread_bind(&threads,main_thread,10,0x201000000));
++    call(&e,99,0,0,p);assert(p[0]==0xc0000008u && !e.started);
++    call(&e,10,12,0,p);assert(p[0]==0xc00000bbu && !e.started);
++    call(&e,10,0,UINT64_MAX,p);assert(p[0]==0xc000000du && !e.started);
++    assert(!wine_aros_thread_prepare(&threads,0x1fffff,1,&child,&c));
++    call(&e,10,0,0,p);assert(p[0]==0xc00000bbu && !e.started);
++    assert(wine_aros_thread_bind(&threads,child,11,0x201020000));
++    assert(!wine_aros_handle_close(&handles,c));
++    call(&e,10,UINT64_MAX,0,p);assert(p[0]==0xc00000bbu && !e.started && threads.live_count==2);
++    assert(wine_aros_thread_finish(&threads,child,0));
++    puts("PASS process exit refusals: trusted caller, foreign handle, oversized status and pending/live peer ownership");
++    call(&e,10,0,0xffffffffu,p);assert(!p[0] && p[1]==0xffffffffu && !p[2] && !p[31]);
++    assert(e.started && e.first_phase && !e.final_phase && e.channel==10 && e.exit_status==0xffffffffu);
++    assert(threads.live_count==1 && !wine_aros_thread_ready(main_thread));
++    call(&e,10,0,0xffffffffu,p);assert(!p[0] && !p[2]);
++    call(&e,10,UINT64_MAX,7,p);assert(p[0]==0xc000000du && !e.final_phase && !p[1]);
++    assert(!wine_aros_handle_close(&handles,h));
++    call(&e,10,UINT64_MAX,0xffffffffu,p);assert(!p[0] && p[1]==0xffffffffu && p[2]==1 && e.final_phase);
++    assert(threads.live_count==1 && !wine_aros_thread_ready(main_thread));
++    call(&e,10,UINT64_MAX,0xffffffffu,p);assert(p[0]==0xc000010au && !p[1]);
++    assert(wine_aros_thread_finish(&threads,main_thread,0xffffffffu));
++    assert(wine_aros_threads_destroy(&threads) && !handles.objects);
++    puts("PASS process exit phases: caller retained for DLL detach, idempotent first phase, fixed status and no retirement before native join");
++    struct wine_aros_exit direct={0};assert(wine_aros_exit_init(&direct,&threads));
++    assert(!wine_aros_thread_prepare(&threads,0,0,&main_thread,&h));
++    assert(wine_aros_thread_bind(&threads,main_thread,12,0x201030000));
++    call(&direct,12,UINT64_MAX,42,p);assert(!p[0] && p[1]==42 && p[2]==1 && !direct.first_phase && direct.final_phase);
++    assert(wine_aros_thread_finish(&threads,main_thread,42) && wine_aros_threads_destroy(&threads));
++    call(&direct,12,0,42,p);assert(p[0]==0xc0000008u);
++    puts("PASS direct sole-process termination: exact nonzero status, explicit final action and stale-caller refusal");
++    return 0;
++}
+-- 
+2.50.1 (Apple Git-155)
+

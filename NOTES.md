@@ -3,6 +3,15 @@
 
 # Journal
 
+## Sole-thread process shutdown
+
+Add NULL-handle detach and current-process final-exit phases without bypassing
+real Wine DLL process detach. Reject live peers, foreign handles and inconsistent
+exit status; native creation refuses once shutdown begins. Three HOST suites,
+Windows/AROS compilation and30-patch replay pass. Native debugger evidence
+observes actual process detach, exit0, independent stdout reread and zero domain
+resources. Full no-debugger qualification remains separate.
+
 ## Inherited synchronous output
 
 Add typed output-stream registration with explicit provider-lease ownership,

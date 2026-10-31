@@ -38,3 +38,27 @@ HOST sanitizers check relocation, Unicode preservation, bounds and refusals.
 Compilation and HOST tests do not establish process startup under AROS.
 
 [Evidence](process-evidence.json). Private downstream work, no upstream submission.
+
+## Process shutdown
+
+The process-exit ledger uses the trusted service channel and live thread registry.
+Protocol1 NtTerminateProcess0x2c accepts a sole live caller: NULL process handle
+starts shutdown and returns to real Wine DLL process detach; current-process(-1)
+requests the final native EXIT. A direct current-process call can also end a sole
+caller. Exit status is a zero-extended32-bit value, fixed once shutdown starts.
+Repeated first-phase calls are idempotent; conflicting status and stale callers
+refuse. Final admission does not retire thread metadata before native return/join.
+The native provider refuses new thread creation after shutdown has started.
+
+This initial profile explicitly refuses process termination while other pending
+or live threads exist. Remote process handles and forced peer termination are
+unsupported; no successful reply pretends to terminate those peers. The console
+workload joins both workers before process exit. Windows library detach is real
+Wine code, not replaced by native cleanup. Kernel EXIT reports its argument in
+AROSRestrictedResult.status; value is a shared-domain snapshot.
+
+The native controller joins all executions, checks no pending waits/name transfers
+or service work, releases Wine objects and memory ledgers, closes the domain and
+requires zero live/pending contexts, backing, metadata/tables, shared objects,
+waits, deadlines and suspended threads. The native caller independently closes
+and rereads its redirected stdout after the process returns.

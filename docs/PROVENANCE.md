@@ -326,3 +326,12 @@ Windows/AROS compilation and29-patch replay pass, tree
 38918df061ce5038b900bcb5563078a05a48894f. Native evidence observes a real output
 binding and successful68-byte NT write, then process-shutdown entry. Independent
 reread and full process cleanup remain unqualified.
+
+## Sole-process shutdown
+
+Patch0030 is original LGPL-2.1-or-later shutdown state/ARM64 transport and tests
+by John Knipper. Pinned Wine RtlExitUserProcess supplies the two-phase call order;
+real LdrShutdownProcess remains in the PE DLL. Three sanitized HOST suites,
+Windows/AROS compilation and30-patch replay pass, tree
+3d6cff3427168cc61621e394bb0f6040b4ae74bc. Forced termination with live peers is
+explicitly unsupported; native process completion requires separate evidence.

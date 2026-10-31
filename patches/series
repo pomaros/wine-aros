@@ -28,3 +28,4 @@
 0027-ntdll-aros-self-thread-exit.patch
 0028-ntdll-aros-basic-thread-query.patch
 0029-ntdll-aros-inherited-output-stream.patch
+0030-ntdll-aros-process-exit.patch
