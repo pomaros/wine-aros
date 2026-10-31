@@ -367,3 +367,13 @@ with a direct helper reference. The33-patch replay matches tree
  af5da2717402499d43c2e23c62e63d80292bbdb4. Native qualification belongs to
 wincompat-aros/docs/desktop/callback-evidence.json. Private downstream only,
 not submitted upstream. [Contract](AROS-CALLBACKS.md).
+
+## Wine server wire codec
+
+Patch0034 is original LGPL-2.1-or-later code by John Knipper against the pinned
+Wine server request/reply layout. It serializes copied protocol bytes without
+copying a Unix transport implementation. Four ASan/UBSan HOST suites pass;
+real Wine layout wrappers and codec compile as ARM64 COFF. The34-patch replay
+matches tree4d01b2bebaa2db259c1079a8ee6dda4badc3c609. It is not wired to the
+native transport and has no runtime GUI claim. Private downstream only;
+not submitted upstream. [Contract and test tool](AROS-SERVER.md).

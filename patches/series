@@ -32,3 +32,4 @@
 0031-ntdll-aros-realtime.patch
 0032-win32u-aros-guest-profile.patch
 0033-ntdll-aros-guest-callback.patch
+0034-ntdll-aros-server-wire.patch

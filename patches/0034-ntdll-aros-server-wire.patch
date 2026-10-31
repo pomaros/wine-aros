@@ -1,0 +1,207 @@
+From 7cdce0f360e1ab26e4574a70241b0fea25407772 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 17:45:53 +0100
+Subject: [PATCH] ntdll: Add checked Wine server request and reply wire codec
+
+---
+ dlls/ntdll/aros/server_guest.h        | 31 +++++++++++++++
+ dlls/ntdll/aros/server_wire.c         | 56 +++++++++++++++++++++++++++
+ dlls/ntdll/aros/server_wire.h         | 18 +++++++++
+ dlls/ntdll/aros/tests/server_layout.c |  8 ++++
+ dlls/ntdll/aros/tests/server_wire.c   | 43 ++++++++++++++++++++
+ 5 files changed, 156 insertions(+)
+ create mode 100644 dlls/ntdll/aros/server_guest.h
+ create mode 100644 dlls/ntdll/aros/server_wire.c
+ create mode 100644 dlls/ntdll/aros/server_wire.h
+ create mode 100644 dlls/ntdll/aros/tests/server_layout.c
+ create mode 100644 dlls/ntdll/aros/tests/server_wire.c
+
+diff --git a/dlls/ntdll/aros/server_guest.h b/dlls/ntdll/aros/server_guest.h
+new file mode 100644
+index 0000000..03f6fd7
+--- /dev/null
++++ b/dlls/ntdll/aros/server_guest.h
+@@ -0,0 +1,31 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SERVER_GUEST_H
++#define WINE_AROS_SERVER_GUEST_H
++#include <wine/server.h>
++#include "server_wire.h"
++C_ASSERT(sizeof(union generic_request)==WINE_AROS_SERVER_FIXED);
++C_ASSERT(sizeof(union generic_reply)==WINE_AROS_SERVER_FIXED);
++C_ASSERT(__SERVER_MAX_DATA==WINE_AROS_SERVER_IOV);
++C_ASSERT(offsetof(struct request_header,request_size)==4);
++C_ASSERT(offsetof(struct reply_header,reply_size)==4);
++/* Runs inside the guest. Only the resulting wire buffer crosses transport. */
++static inline uint32_t wine_aros_server_guest_pack(struct __server_request_info *req,
++    unsigned char *wire,size_t capacity,size_t *written)
++{
++    struct wine_aros_server_iov iov[WINE_AROS_SERVER_IOV];
++    if(!req || req->data_count>WINE_AROS_SERVER_IOV)return 0xc000000du;
++    for(unsigned i=0;i<req->data_count;++i)
++    {iov[i].data=req->data[i].ptr;iov[i].size=req->data[i].size;}
++    return wine_aros_server_pack((const unsigned char *)&req->u.req,
++        iov,req->data_count,wire,capacity,written);
++}
++static inline uint32_t wine_aros_server_guest_unpack(struct __server_request_info *req,
++    const unsigned char *wire,size_t length)
++{
++    if(!req)return 0xc000000du;
++    uint32_t capacity=req->u.req.request_header.reply_size;
++    return wine_aros_server_unpack(wire,length,(unsigned char *)&req->u.reply,
++        capacity?req->reply_data:NULL,capacity);
++}
++#endif
+diff --git a/dlls/ntdll/aros/server_wire.c b/dlls/ntdll/aros/server_wire.c
+new file mode 100644
+index 0000000..02db93f
+--- /dev/null
++++ b/dlls/ntdll/aros/server_wire.c
+@@ -0,0 +1,56 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "server_wire.h"
++#include <string.h>
++#define INVALID 0xc000000du
++#define SMALL 0xc0000023u
++static uint32_t get32(const unsigned char *p)
++{return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
++static int span(const void *p,size_t n)
++{return !n || (p && (uintptr_t)p<=UINTPTR_MAX-n);}
++static int overlap(const void *a,size_t an,const void *b,size_t bn)
++{return an && bn && (uintptr_t)a<(uintptr_t)b+bn && (uintptr_t)b<(uintptr_t)a+an;}
++uint32_t wine_aros_server_pack(const unsigned char header[64],
++    const struct wine_aros_server_iov *iov,unsigned count,
++    unsigned char *wire,size_t capacity,size_t *written)
++{
++    size_t total=0,need;
++    if(!span(header,64) || !span(written,sizeof(*written)) || count>5 ||
++       !span(iov,count*sizeof(*iov)))return INVALID;
++    for(unsigned i=0;i<count;++i)
++    {
++        if(!span(iov[i].data,iov[i].size) || iov[i].size>UINT32_MAX-total)return INVALID;
++        total+=iov[i].size;
++    }
++    if(total!=get32(header+4) || total>SIZE_MAX-64)return INVALID;
++    need=64+total;
++    if(capacity<need)return SMALL;
++    if(!span(wire,need) || overlap(wire,need,header,64) ||
++       overlap(wire,need,iov,count*sizeof(*iov)) ||
++       overlap(wire,need,written,sizeof(*written)) ||
++       overlap(written,sizeof(*written),header,64) ||
++       overlap(written,sizeof(*written),iov,count*sizeof(*iov)))return INVALID;
++    for(unsigned i=0;i<count;++i)
++        if(overlap(wire,need,iov[i].data,iov[i].size) ||
++           overlap(written,sizeof(*written),iov[i].data,iov[i].size))return INVALID;
++    memcpy(wire,header,64);total=64;
++    for(unsigned i=0;i<count;++i)
++    {
++        if(iov[i].size)memcpy(wire+total,iov[i].data,iov[i].size);
++        total+=iov[i].size;
++    }
++    *written=total;return 0;
++}
++uint32_t wine_aros_server_unpack(const unsigned char *wire,size_t length,
++    unsigned char header[64],void *data,uint32_t capacity)
++{
++    uint32_t size;
++    if(length<64 || !span(wire,length) || !span(header,64))return INVALID;
++    size=get32(wire+4);
++    if((size_t)size!=length-64)return INVALID;
++    if(size>capacity)return SMALL;
++    if(!span(data,size) || overlap(header,64,data,size) ||
++       overlap(wire,length,header,64) || overlap(wire,length,data,size))return INVALID;
++    if(size)memcpy(data,wire+64,size);
++    memcpy(header,wire,64);return 0;
++}
+diff --git a/dlls/ntdll/aros/server_wire.h b/dlls/ntdll/aros/server_wire.h
+new file mode 100644
+index 0000000..bdc5a27
+--- /dev/null
++++ b/dlls/ntdll/aros/server_wire.h
+@@ -0,0 +1,18 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SERVER_WIRE_H
++#define WINE_AROS_SERVER_WIRE_H
++#include <stddef.h>
++#include <stdint.h>
++#define WINE_AROS_SERVER_FIXED 64
++#define WINE_AROS_SERVER_IOV 5
++struct wine_aros_server_iov { const void *data; uint32_t size; };
++/* Buffers must be disjoint. Failure leaves destinations/length untouched.
++ * A wire reply can carry a failing server NTSTATUS; codec success only means
++ * the packet is structurally valid, never that a server operation succeeded. */
++uint32_t wine_aros_server_pack(const unsigned char header[64],
++    const struct wine_aros_server_iov *,unsigned count,
++    unsigned char *wire,size_t capacity,size_t *written);
++uint32_t wine_aros_server_unpack(const unsigned char *wire,size_t length,
++    unsigned char header[64],void *data,uint32_t capacity);
++#endif
+diff --git a/dlls/ntdll/aros/tests/server_layout.c b/dlls/ntdll/aros/tests/server_layout.c
+new file mode 100644
+index 0000000..d4fb2b7
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server_layout.c
+@@ -0,0 +1,8 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#include "../server_guest.h"
++uint32_t pack_fixture(struct __server_request_info *req,unsigned char *wire,size_t cap,size_t *size)
++{return wine_aros_server_guest_pack(req,wire,cap,size);}
++uint32_t unpack_fixture(struct __server_request_info *req,const unsigned char *wire,size_t size)
++{return wine_aros_server_guest_unpack(req,wire,size);}
+diff --git a/dlls/ntdll/aros/tests/server_wire.c b/dlls/ntdll/aros/tests/server_wire.c
+new file mode 100644
+index 0000000..6ab4d5c
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server_wire.c
+@@ -0,0 +1,43 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../server_wire.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static void put32(unsigned char *p,uint32_t n)
++{for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(n>>(8*i));}
++int main(void)
++{
++    unsigned char h[64]={0},wire[80],reply[64],data[8];size_t n=999;
++    struct wine_aros_server_iov v[5]={{"ab",2},{NULL,0},{"c",1},{"de",2},{"f",1}};
++    put32(h,17);put32(h+4,6);put32(h+8,8);memset(wire,0xa5,sizeof(wire));
++    assert(!wine_aros_server_pack(h,v,5,wire,sizeof(wire),&n));
++    assert(n==70 && !memcmp(h,wire,64) && !memcmp(wire+64,"abcdef",6) && wire[70]==0xa5);
++    puts("PASS request vectors and exact bytes");
++    memset(wire,0xa5,sizeof(wire));n=999;
++    assert(wine_aros_server_pack(h,v,6,wire,sizeof(wire),&n));
++    assert(wine_aros_server_pack(h,v,5,wire,69,&n));
++    v[0].size=3;assert(wine_aros_server_pack(h,v,5,wire,sizeof(wire),&n));v[0].size=2;
++    v[1].size=UINT32_MAX;assert(wine_aros_server_pack(h,v,5,wire,sizeof(wire),&n));v[1].size=0;
++    v[0].data=NULL;assert(wine_aros_server_pack(h,v,5,wire,sizeof(wire),&n));v[0].data="ab";
++    v[0].data=wire;assert(wine_aros_server_pack(h,v,5,wire,sizeof(wire),&n));v[0].data="ab";
++    assert(wine_aros_server_pack(h,v,5,h,70,&n));
++    for(unsigned i=0;i<sizeof(wire);++i)assert(wire[i]==0xa5);
++    assert(n==999);puts("PASS rejected request leaves output unchanged");
++    memset(wire,0,sizeof(wire));put32(wire,0xc0000022u);put32(wire+4,3);memcpy(wire+64,"xyz",3);
++    memset(reply,0xa5,64);memset(data,0xa5,sizeof(data));
++    assert(wine_aros_server_unpack(wire,66,reply,data,8));
++    assert(wine_aros_server_unpack(wire,68,reply,data,8));
++    assert(wine_aros_server_unpack(wire,67,reply,data,2));
++    assert(wine_aros_server_unpack(wire,67,reply,NULL,8));
++    assert(wine_aros_server_unpack(wire,67,wire,data,8));
++    assert(wine_aros_server_unpack(wire,67,reply,reply,8));
++    for(unsigned i=0;i<64;++i)assert(reply[i]==0xa5);
++    for(unsigned i=0;i<8;++i)assert(data[i]==0xa5);
++    assert(!wine_aros_server_unpack(wire,67,reply,data,8));
++    assert(!memcmp(reply,wire,64) && !memcmp(data,"xyz",3) && data[3]==0xa5);
++    puts("PASS reply validation preserves server failure and bounds");
++    memset(h,0,64);assert(!wine_aros_server_pack(h,NULL,0,wire,64,&n) && n==64);
++    assert(!wine_aros_server_unpack(wire,64,reply,NULL,0));
++    puts("PASS empty variable payload");
++}
+-- 
+2.54.0 (Apple Git-157)
+
