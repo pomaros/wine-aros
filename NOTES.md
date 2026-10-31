@@ -3,6 +3,14 @@
 
 # Journal
 
+## Inherited synchronous output
+
+Add typed output-stream registration with explicit provider-lease ownership,
+actual write counts/errors and no seek/section semantics. Three output HOST
+suites, two file-I/O regression suites, Windows/AROS compilation and29-patch
+replay pass. The native capture verifies stdout handle4 and68-byte write success,
+then reaches NtTerminateProcess(NULL,0). Full shutdown/reread remains incomplete.
+
 ## Retained basic thread information
 
 Add ThreadBasicInformation with retained exit status/TEB/IDs and provider-supplied

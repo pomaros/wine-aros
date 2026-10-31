@@ -317,3 +317,12 @@ fields; pinned ntdll defines partial/null-buffer behavior. Eight sanitized HOST
 suites and Windows/AROS compilation pass. Twenty-eight-patch replay matches
 7cc35a192f2e6bdfc69d28d4b7c82bb0d1bde573. Runtime evidence is recorded in
 wincompat-aros; compilation and replay do not establish full console acceptance.
+
+## Inherited output stream
+
+Patch0029 is original LGPL-2.1-or-later stream ownership/dispatch and tests by
+John Knipper. Three sanitized output suites and two file-I/O regression suites,
+Windows/AROS compilation and29-patch replay pass, tree
+38918df061ce5038b900bcb5563078a05a48894f. Native evidence observes a real output
+binding and successful68-byte NT write, then process-shutdown entry. Independent
+reread and full process cleanup remain unqualified.

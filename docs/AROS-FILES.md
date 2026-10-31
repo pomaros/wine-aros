@@ -134,3 +134,19 @@ including transfer contents, short reads/writes, EOF, zero length, explicit and
 current offsets, read-only denial, provider failures, stale handles and cleanup.
 It also compile-checks pinned layouts and ARM64 transport; this is not native
 Windows execution. Integration evidence belongs to wincompat-aros.
+
+## Inherited output streams
+
+file_bind_output registers a distinct typed output handle with provider write
+and release callbacks. The provider lease transfers only on successful insertion;
+allocation/handle exhaustion leaves it with the caller. Windows close or file
+teardown releases exactly once. A borrowed native Output() lease need not own
+the underlying handle; the native caller closes it after the compatibility
+process returns.
+
+The existing copied protocol15 transports synchronous write bytes and returns
+actual provider counts/errors. Output streams refuse reads, explicit offsets,
+async/event/APC requests, and oversized/invalid buffers. They cannot be acquired
+as section backing or seekable files. Short successful writes are preserved;
+counts larger than the request are rejected. Test with tools/test-output.py and
+retain the existing tools/test-file-io.py regression for ordinary files.
