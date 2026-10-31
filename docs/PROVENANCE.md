@@ -462,3 +462,16 @@ existing guest GDI/OpenGL profile; no Apple graphics sources are included.
 The WIDL-generated D3D headers stay in ignored build output with source/tool
 identities. All42 patches replay; compilation/link inventory is explicitly
 partial, with no DLL/runtime claim. Private downstream, not submitted upstream.
+
+## PE-side Win32u providers
+
+Patch0043 is original John Knipper Wine backend adaptation under LGPL-2.1-or-later
+in the existing Wine sources. Font paths reuse Wine's Windows font directory;
+UTF-8 behavior follows pinned ntdll/unix/env.c and calls actual RtlUnicodeToUTF8N.
+The private pthread-shaped reader/writer adapter calls genuine NT SRW routines.
+Optional-library guards preserve explicit absence; unsupported Unix descriptor
+transfer refuses before any server request. No host loader success or native
+handle transfer is fabricated. No generic POSIX or Apple sources are imported.
+All43 patches replay. The full PE link and separate real Wine service tests are
+recorded in wincompat-aros; clean DLL unload is pending real TLS clearing.
+Private downstream, not submitted upstream.

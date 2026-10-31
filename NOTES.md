@@ -3,6 +3,19 @@
 
 # Journal
 
+## Complete Win32u DLL link and native PE-service proofs
+
+Patch0043 resolves PE font/UTF-8 paths, gates optional host-library code and adds
+real SRW-backed guest reader/writer locks. All46 files compile and the DLL links
+with1540 original spec names/ordinals and four known implementation helpers.
+The link tool checks imports against the actual NT/CRT/kernel32 DLL binaries and
+refuses writable executable sections. UTF-8 edge cases and two simultaneous
+shared owners/exclusive exclusion pass on AROS/QEMU with class/W-CON regression.
+Independent GDB inspection identifies the remaining clean-unload gap:
+NtSetInformationThread(ThreadZeroTlsCell), TLS index1. No successful unload or
+GUI startup is claimed. See wincompat-aros/docs/desktop/module-evidence.json
+and pe-services-evidence.json. Full43-patch replay matches the candidate tree.
+
 ## Direct PE module entry and complete input inventory
 
 Patch0042 defines Win32u's guest implementation entry and exposes its Vulkan

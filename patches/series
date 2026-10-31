@@ -41,3 +41,4 @@
 0040-ntdll-aros-shared-views.patch
 0041-ntdll-aros-shared-classes.patch
 0042-win32u-aros-guest-module.patch
+0043-win32u-aros-pe-providers.patch

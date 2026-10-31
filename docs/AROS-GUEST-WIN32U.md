@@ -74,6 +74,38 @@ python3 tools/build-guest-win32u-module.py --wine ../Build/w-gui-win32u-source \
 ```
 
 The profile has46 source files because one guest module replaces two Unix/PE
-entry files. The remaining host-library and private-ntdll dependencies require
-actual PE/native providers before linking and execution. Evidence and the
-unresolved-provider inventory live in wincompat-aros/docs/desktop/module-evidence.json.
+entry files. The bound profile has no optional host FreeType/EGL/Vulkan library. Host-only
+headers and initialization follow those feature guards; no dynamic-loader stub
+pretends to load a host library. Font resources use the same Windows font
+directory as Wine's Windows font search. UTF-16 diagnostic conversion uses
+the genuine ntdll UTF-8 converter, with strict replacement refusal and bounded
+output. D3DKMT descriptor transfer returns NOT_SUPPORTED before submitting a
+server request because Unix fd integers are not owned native handles.
+
+`tools/link-guest-win32u.py` consumes a matching complete object receipt, adds
+the actual server/callback adapters and Wine spec export table, and links
+against the existing NT/CRT/kernel32 import libraries. It verifies every spec
+name/ordinal, the four explicitly exported implementation helpers, actual
+provider DLL export names and the absence of writable executable sections.
+Export count is not implementation coverage: Wine's unsupported-call stubs
+retain their exception path. The link tool does not execute the DLL.
+Evidence lives in wincompat-aros/docs/desktop/module-evidence.json.
+
+## Guest reader/writer locks
+
+The private pthread-shaped adapter uses actual NT SRW locks. Shared acquisition
+permits simultaneous readers; exclusive acquisition records the writer's Windows
+thread ID to select the corresponding release operation. Try operations return
+EBUSY on contention, and destruction checks for live SRW state. Non-default
+attributes are refused. This remains a private Wine adapter, not another POSIX
+runtime or a public AROS pthread ABI. Blocking operations preserve genuine NT
+behavior; queued wake paths require the native keyed-event services and are a
+separate qualification gate.
+
+The class fixture tests two shared owners with actual event rendezvous, refused
+writer acquisition, exclusive ownership after both workers join, refused readers
+while exclusive, and live/idle destruction. Its UTF-8 cases cover accents,
+surrogate pairs, embedded NUL, strict/non-strict malformed input, short output
+and overflow refusal. The DLL load/unload probe is explicit and separate; an
+unimplemented ThreadZeroTlsCell service is retained as failure evidence until
+real process-wide clearing and lifetime synchronization exist.

@@ -1,0 +1,235 @@
+From 84db2e0dd5f162cbe6381d186a7cbe22caf42644 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 20:04:03 +0100
+Subject: [PATCH] win32u: provide PE data paths, UTF-8 conversion and
+ SRW-backed guest locks
+
+---
+ dlls/win32u/aros/guest/pthread.h | 34 ++++++++++++++++++++++++++++++++
+ dlls/win32u/d3dkmt.c             |  7 +++++++
+ dlls/win32u/font.c               |  7 +++++++
+ dlls/win32u/freetype.c           |  2 ++
+ dlls/win32u/opengl.c             |  4 ++++
+ dlls/win32u/vulkan.c             | 14 +++++++++----
+ include/wine/unixlib.h           | 17 ++++++++++++++++
+ 7 files changed, 81 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/win32u/aros/guest/pthread.h b/dlls/win32u/aros/guest/pthread.h
+index 7b2d8b2..cbdcc2e 100644
+--- a/dlls/win32u/aros/guest/pthread.h
++++ b/dlls/win32u/aros/guest/pthread.h
+@@ -93,4 +93,38 @@ static inline int pthread_mutex_destroy(pthread_mutex_t *mutex)
+     if(status)RtlRaiseStatus(status);
+     *mutex=(pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;return 0;
+ }
++/* SRW locks preserve simultaneous readers and exclusive writers. The writer
++ * identity selects the release operation required by the NT SRW API. Unlock
++ * by a non-owner and live-lock destruction remain outside the caller contract. */
++typedef struct { RTL_SRWLOCK lock; ULONG_PTR writer; } pthread_rwlock_t;
++typedef unsigned pthread_rwlockattr_t;
++#define PTHREAD_RWLOCK_INITIALIZER { {0}, 0 }
++static inline int pthread_rwlock_init(pthread_rwlock_t *lock,const pthread_rwlockattr_t *attr)
++{
++    if(attr)return 22;
++    RtlInitializeSRWLock(&lock->lock);lock->writer=0;return 0;
++}
++static inline int pthread_rwlock_rdlock(pthread_rwlock_t *lock)
++{RtlAcquireSRWLockShared(&lock->lock);return 0;}
++static inline int pthread_rwlock_tryrdlock(pthread_rwlock_t *lock)
++{return RtlTryAcquireSRWLockShared(&lock->lock)?0:16;}
++static inline void wine_guest_rwlock_writer(pthread_rwlock_t *lock)
++{__atomic_store_n(&lock->writer,(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,__ATOMIC_RELEASE);}
++static inline int pthread_rwlock_wrlock(pthread_rwlock_t *lock)
++{RtlAcquireSRWLockExclusive(&lock->lock);wine_guest_rwlock_writer(lock);return 0;}
++static inline int pthread_rwlock_trywrlock(pthread_rwlock_t *lock)
++{
++    if(!RtlTryAcquireSRWLockExclusive(&lock->lock))return 16;
++    wine_guest_rwlock_writer(lock);return 0;
++}
++static inline int pthread_rwlock_unlock(pthread_rwlock_t *lock)
++{
++    if(__atomic_load_n(&lock->writer,__ATOMIC_ACQUIRE)==(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread) {
++        __atomic_store_n(&lock->writer,0,__ATOMIC_RELEASE);
++        RtlReleaseSRWLockExclusive(&lock->lock);
++    } else RtlReleaseSRWLockShared(&lock->lock);
++    return 0;
++}
++static inline int pthread_rwlock_destroy(pthread_rwlock_t *lock)
++{return __atomic_load_n(&lock->lock.Ptr,__ATOMIC_ACQUIRE)?16:0;}
+ #endif
+diff --git a/dlls/win32u/d3dkmt.c b/dlls/win32u/d3dkmt.c
+index baf99f6..a787aa8 100644
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -299,7 +299,14 @@ static NTSTATUS d3dkmt_object_create( struct d3dkmt_object *object, int fd, UINT
+ {
+     NTSTATUS status;
+ 
++#ifdef WINE_AROS_GUEST
++    /* Unix descriptors cannot cross the copied guest/native object boundary.
++     * Refuse before submitting a request; native shared handles need a separate
++     * owned-resource protocol, not a successful no-op send_fd adapter. */
++    if (fd >= 0) return STATUS_NOT_SUPPORTED;
++#else
+     if (fd >= 0) wine_server_send_fd( fd );
++#endif
+ 
+     SERVER_START_REQ( d3dkmt_object_create )
+     {
+diff --git a/dlls/win32u/font.c b/dlls/win32u/font.c
+index ed2ef52..73f5b73 100644
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -471,14 +471,21 @@ static pthread_mutex_t font_lock = PTHREAD_MUTEX_INITIALIZER;
+ #define GET_BE_DWORD(x) RtlUlongByteSwap(x)
+ #endif
+ 
++static void get_fonts_win_dir_path( const WCHAR *file, WCHAR *path );
++
+ static void get_fonts_data_dir_path( const WCHAR *file, WCHAR *path )
+ {
++#ifdef WINE_AROS_GUEST
++    /* The self-contained PE profile installs its font data in Windows fonts. */
++    get_fonts_win_dir_path( file, path );
++#else
+     const WCHAR *dir = ntdll_get_build_dir();
+ 
+     if (!dir) dir = ntdll_get_data_dir();
+     wcscpy( path, dir );
+     asciiz_to_unicode( path + wcslen(path), "\\fonts\\" );
+     if (file) lstrcatW( path, file );
++#endif
+ }
+ 
+ static void get_fonts_win_dir_path( const WCHAR *file, WCHAR *path )
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+index aeae190..978766a 100644
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -29,6 +29,7 @@
+ 
+ #include <stdarg.h>
+ #include <stdlib.h>
++#ifdef SONAME_LIBFREETYPE
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <fcntl.h>
+@@ -39,6 +40,7 @@
+ #include <stdio.h>
+ #include <assert.h>
+ #include <unistd.h>
++#endif /* SONAME_LIBFREETYPE host I/O */
+ 
+ #ifdef __APPLE__
+ #include <CoreText/CoreText.h>
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index 8420baa..3176043 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -25,7 +25,9 @@
+ 
+ #include <assert.h>
+ #include <pthread.h>
++#ifdef SONAME_LIBEGL
+ #include <dlfcn.h>
++#endif
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -1045,6 +1047,7 @@ static void init_egl_platforms( struct opengl_funcs *funcs, const struct opengl_
+ static UINT read_drm_device_prop( const char *name, const char *prop )
+ {
+     UINT value = -1;
++#ifdef __linux__
+     char *path;
+     FILE *file;
+ 
+@@ -1056,6 +1059,7 @@ static UINT read_drm_device_prop( const char *name, const char *prop )
+     }
+ 
+     free( path );
++#endif /* Linux DRM sysfs; other hosts have no such device path. */
+     return value;
+ }
+ 
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 3c9bc02..49e5c1a 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -24,9 +24,15 @@
+ 
+ #include "config.h"
+ 
++#ifdef SONAME_LIBVULKAN
+ #include <dlfcn.h>
++#endif
+ #include <pthread.h>
++#ifdef WINE_AROS_GUEST
++#include <io.h>
++#else
+ #include <unistd.h>
++#endif
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -2996,17 +3002,14 @@ static const struct vulkan_driver_funcs lazydrv_funcs =
+ 
+ static void vulkan_init_once(void)
+ {
++#ifdef SONAME_LIBVULKAN
+     struct vulkan_instance_extensions extensions = {0};
+     VkExtensionProperties *properties = NULL;
+     uint32_t count = 0;
+     VkResult res;
+ 
+-#ifdef SONAME_LIBVULKAN
+     vulkan_handle = dlopen( SONAME_LIBVULKAN, RTLD_NOW );
+     if (!vulkan_handle) ERR( "Failed to load %s\n", SONAME_LIBVULKAN );
+-#else
+-    ERR( "Wine was built without Vulkan support.\n" );
+-#endif
+     if (!vulkan_handle) return;
+ 
+ #define LOAD_FUNCPTR( f )                                                                          \
+@@ -3067,6 +3070,9 @@ static void vulkan_init_once(void)
+ failed:
+     if (res) ERR( "Failed to initialize instance extensions, res %d\n", res );
+     free( properties );
++#else
++    ERR( "Wine was built without Vulkan support.\n" );
++#endif
+ }
+ 
+ /***********************************************************************
+diff --git a/include/wine/unixlib.h b/include/wine/unixlib.h
+index 84d3f98..1a097df 100644
+--- a/include/wine/unixlib.h
++++ b/include/wine/unixlib.h
+@@ -258,7 +258,24 @@ static inline ULONG ntdll_wcstoul( const WCHAR *s, WCHAR **end, int base )
+ }
+ 
+ NTSYSAPI DWORD ntdll_umbstowcs( const char *src, DWORD srclen, WCHAR *dst, DWORD dstlen );
++#ifdef WINE_AROS_GUEST
++/* The PE profile uses UTF-8 rather than a host Unix codepage. Preserve bounded
++ * output and strict rejection using the actual ntdll UTF-16 converter. */
++static inline int ntdll_wcstoumbs( const WCHAR *src, DWORD srclen, char *dst, DWORD dstlen, BOOL strict )
++{
++    DWORD length = 0;
++    NTSTATUS status;
++    if (!srclen) return 0;
++    if (!src || srclen > ~(DWORD)0 / sizeof(WCHAR)) return -1;
++    if (!dst) return dstlen ? -1 : 0;
++    status = RtlUnicodeToUTF8N( dst, dstlen, &length, src, srclen * sizeof(WCHAR) );
++    if (strict && status == (NTSTATUS)0x00000107) return -1; /* SOME_NOT_MAPPED */
++    if (status && status != (NTSTATUS)0x00000107 && status != (NTSTATUS)0xc0000023) return -1;
++    return length > 0x7fffffff ? -1 : length;
++}
++#else
+ NTSYSAPI int ntdll_wcstoumbs( const WCHAR *src, DWORD srclen, char *dst, DWORD dstlen, BOOL strict );
++#endif
+ NTSYSAPI int ntdll_wcsicmp( const WCHAR *str1, const WCHAR *str2 );
+ NTSYSAPI int ntdll_wcsnicmp( const WCHAR *str1, const WCHAR *str2, int n );
+ 
+-- 
+2.54.0 (Apple Git-157)
+
