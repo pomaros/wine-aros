@@ -1,0 +1,150 @@
+From 88121b53380ef0f03dd1cc9ca35c6974301b2c6e Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 20:54:27 +0100
+Subject: [PATCH] ntdll: report native-managed memory and admitted process
+ geometry as system basic information
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S      |  4 ++++
+ dlls/ntdll/aros/system.c              | 26 +++++++++++++++++++++++++-
+ dlls/ntdll/aros/system.h              |  9 +++++++--
+ dlls/ntdll/aros/tests/system-layout.c | 12 ++++++++++++
+ dlls/ntdll/aros/tests/system.c        | 19 +++++++++++++++++++
+ 5 files changed, 67 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 2872d24..c963f55 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -218,6 +218,10 @@ __wine_aros_dispatcher:
+     cmp x8, #0x36 /* NtQuerySystemInformation: buffer=x1, optional ULONG length=x3 */
+     b.ne .Laros_not_system
+     stp x1, x3, [sp, #48]
++    uxtw x10, w0
++    str x10, [x20, #32]
++    uxtw x10, w2
++    str x10, [x20, #48]
+     mov x10, #7
+     str x10, [x20, #16]
+     b 6f
+diff --git a/dlls/ntdll/aros/system.c b/dlls/ntdll/aros/system.c
+index 31af0d0..c4b4a53 100644
+--- a/dlls/ntdll/aros/system.c
++++ b/dlls/ntdll/aros/system.c
+@@ -19,13 +19,37 @@ static uint64_t get(const unsigned char *p)
+ { uint64_t value=0;for(unsigned i=0;i<8;++i)value|=(uint64_t)p[i]<<(i*8);return value; }
+ static void put(unsigned char *p,uint64_t v)
+ { for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(v>>(8*i)); }
++static void put32(unsigned char *p,uint32_t value)
++{for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(value>>(8*i));}
++int wine_aros_system_basic(struct wine_aros_system *s,uint64_t memory,uint64_t affinity,
++                           uint64_t minimum,uint64_t maximum,uint32_t page,uint64_t granularity)
++{
++    if(!s || !s->length || !page || (page&(page-1)) || granularity<page ||
++       (granularity&(granularity-1)) || !minimum || (minimum&(granularity-1)) ||
++       maximum==UINT64_MAX || maximum<minimum || ((maximum+1)&(page-1)) ||
++       !affinity || memory/page<2 || memory/page>UINT32_MAX)return 0;
++    unsigned char b[64]={0};uint32_t pages=(uint32_t)(memory/page);unsigned cpus=0;
++    for(uint64_t mask=affinity;mask;mask>>=1)cpus+=(unsigned)(mask&1);
++    put32(b+8,page);put32(b+12,pages-1);put32(b+16,1);put32(b+20,pages);
++    put(b+24,granularity);put(b+32,minimum);put(b+40,maximum);put(b+48,affinity);b[56]=(unsigned char)cpus;
++    memcpy(s->basic,b,64);s->basic_valid=1;return 1;
++}
+ static int range(uint64_t p,uint64_t n) {return p && p<=UINT64_MAX-n;}
+ void wine_aros_system_dispatch(const struct wine_aros_system *system,unsigned char packet[256])
+ {
+     uint64_t h[8];for(unsigned i=0;i<8;++i)h[i]=get(packet+8*i);
+     uint32_t status=0xc00000bbu;memset(packet,0,256);
+-    if(!system || !system->length || system->length>232 || h[0]!=3 || h[1]!=0x36 || h[2]!=7 || h[4]!=1000)goto done;
++    if(!system || !system->length || system->length>232 || h[0]!=3 || h[1]!=0x36 || h[2]!=7)goto done;
+     if(h[6]>UINT32_MAX) {status=0xc000000du;goto done;}
++    if(h[4]==0) {
++        if(!system->basic_valid)goto done;
++        if(h[7] && !range(h[7],4)){status=0xc0000005u;goto done;}
++        if(h[6]!=64){put(packet+8,64);status=0xc0000004u;goto done;}
++        if(!range(h[5],64)){status=0xc0000005u;goto done;}
++        if(h[7] && h[5]<h[7]+4 && h[7]<h[5]+64){status=0xc000000du;goto done;}
++        put(packet+8,64);put(packet+16,64);memcpy(packet+24,system->basic,64);status=0;goto done;
++    }
++    if(h[4]!=1000)goto done;
+     size_t copied=h[6]<system->length?(size_t)h[6]:system->length;
+     if((copied && !range(h[5],copied)) || (h[7] && !range(h[7],4))) {status=0xc0000005u;goto done;}
+     if(copied && h[7] && h[5]<h[7]+4 && h[7]<h[5]+copied) {status=0xc000000du;goto done;}
+diff --git a/dlls/ntdll/aros/system.h b/dlls/ntdll/aros/system.h
+index cc7ee95..8022925 100644
+--- a/dlls/ntdll/aros/system.h
++++ b/dlls/ntdll/aros/system.h
+@@ -4,14 +4,19 @@
+ #define WINE_AROS_SYSTEM_H
+ #include <stddef.h>
+ #include <stdint.h>
+-struct wine_aros_system { size_t length; unsigned char version[232]; };
++struct wine_aros_system { size_t length; unsigned char version[232],basic[64]; unsigned basic_valid; };
+ /* Actual Wine version/build and native uname sysname/release. Four counted
+  * NUL-terminated strings, no truncation on initialization. Failure leaves the
+  * previous snapshot untouched. Provider strings must be stable native buffers. */
+ int wine_aros_system_init(struct wine_aros_system *,const char *version,const char *build,
+                          const char *sysname,const char *release);
++/* Snapshot actual managed physical memory, allowed CPUs and admitted VA/page
++ * profile. Logical page numbering follows pinned Wine, not host physical PAs.
++ * A zero timer increment matches Wine's explicitly unmodelled field. */
++int wine_aros_system_basic(struct wine_aros_system *,uint64_t memory_bytes,uint64_t affinity,
++                           uint64_t minimum,uint64_t maximum,uint32_t page,uint64_t granularity);
+ /* Protocol7 NtQuerySystemInformation: original x0..x3 in words4..7.
+- * Only Wine class1000 is implemented. Reply words0..2=status,required,copied;
++ * Classes0 (exact64-byte basic info) and Wine1000 are implemented. Reply words0..2=status,required,copied;
+  * bytes24..255=output. Optional ULONG return length is copied in the guest.
+  * Short buffers receive a NUL-terminated prefix and INFO_LENGTH_MISMATCH,
+  * matching the pinned Wine metadata extension. No native guest dereference. */
+diff --git a/dlls/ntdll/aros/tests/system-layout.c b/dlls/ntdll/aros/tests/system-layout.c
+index e7dc47e..ad211ad 100644
+--- a/dlls/ntdll/aros/tests/system-layout.c
++++ b/dlls/ntdll/aros/tests/system-layout.c
+@@ -6,3 +6,15 @@
+ #include "winternl.h"
+ _Static_assert(SystemWineVersionInformation==1000,"Wine version class");
+ _Static_assert(sizeof(ULONG)==4,"returned length");
++
++#include <stddef.h>
++_Static_assert(SystemBasicInformation==0,"basic class");
++_Static_assert(sizeof(SYSTEM_BASIC_INFORMATION)==64,"basic size");
++_Static_assert(offsetof(SYSTEM_BASIC_INFORMATION,PageSize)==8,"page");
++_Static_assert(offsetof(SYSTEM_BASIC_INFORMATION,MmNumberOfPhysicalPages)==12,"page count");
++_Static_assert(offsetof(SYSTEM_BASIC_INFORMATION,AllocationGranularity)==24,"granularity");
++_Static_assert(sizeof(((SYSTEM_BASIC_INFORMATION *)0)->AllocationGranularity)==8,"granularity width");
++_Static_assert(offsetof(SYSTEM_BASIC_INFORMATION,LowestUserAddress)==32,"lowest");
++_Static_assert(offsetof(SYSTEM_BASIC_INFORMATION,HighestUserAddress)==40,"highest");
++_Static_assert(offsetof(SYSTEM_BASIC_INFORMATION,ActiveProcessorsAffinityMask)==48,"affinity");
++_Static_assert(offsetof(SYSTEM_BASIC_INFORMATION,NumberOfProcessors)==56,"cpus");
+diff --git a/dlls/ntdll/aros/tests/system.c b/dlls/ntdll/aros/tests/system.c
+index bdc54af..aefda6b 100644
+--- a/dlls/ntdll/aros/tests/system.c
++++ b/dlls/ntdll/aros/tests/system.c
+@@ -34,5 +34,24 @@ int main(void)
+         else assert(packet[0] && !packet[1] && !packet[2]);
+     }
+     puts("PASS metadata admission: unsupported class/protocol, numeric overflow/alias, optional return length");
++    assert(wine_aros_system_basic(&system,UINT64_C(1024)*1024*1024,5,0x10000,UINT64_C(0x500000000)-1,4096,65536));
++    before=system;
++    assert(!wine_aros_system_basic(&system,4096,5,0x10000,UINT64_C(0x500000000)-1,4096,65536));
++    assert(!memcmp(&system,&before,sizeof(system)));
++    assert(!wine_aros_system_basic(&system,UINT64_MAX,5,0x10000,UINT64_C(0x500000000)-1,4096,65536));
++    assert(!wine_aros_system_basic(&system,1<<20,0,0x10000,0xfffff,4096,65536));
++    assert(!wine_aros_system_basic(&system,1<<20,3,1,0xfffff,4096,65536));
++    for(unsigned length=0;length<67;++length) {
++        memset(packet,0,sizeof(packet));packet[0]=3;packet[1]=0x36;packet[2]=7;packet[5]=0x1000;packet[6]=length;packet[7]=0x2000;
++        wine_aros_system_dispatch(&system,(void *)packet);assert(packet[1]==64);
++        if(length!=64)assert(packet[0]==0xc0000004u && !packet[2]);
++        else {
++            assert(!packet[0] && packet[2]==64 && !memcmp((char *)packet+24,system.basic,64));
++            const unsigned char *b=(const void *)packet;
++            assert(b[24+8]==0 && b[24+9]==16 && b[24+48]==5 && b[24+56]==2);
++            assert(!b[24+57] && !b[24+63]);
++        }
++    }
++    puts("PASS basic info: native/profile snapshot, sparse CPU affinity, exact size and failure-atomic range/count validation");
+     return 0;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

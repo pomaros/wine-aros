@@ -43,3 +43,4 @@
 0042-win32u-aros-guest-module.patch
 0043-win32u-aros-pe-providers.patch
 0044-ntdll-aros-process-tls.patch
+0045-ntdll-aros-system-basic.patch

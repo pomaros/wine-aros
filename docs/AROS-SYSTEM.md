@@ -28,7 +28,7 @@ For a short buffer, the metadata extension returns INFO_LENGTH_MISMATCH and a
 NUL-terminated prefix, matching the pinned Wine behavior. Zero capacity writes
 no data. Optional return length may be null. Numeric overflow and overlapping
 output/result-length ranges are refused before successful-output fields are set.
-Other system-information classes return NOT_SUPPORTED. Bad guest mappings still
+Classes other than0 and1000 return NOT_SUPPORTED. Bad guest mappings still
 need future exception-to-NTSTATUS conversion, as with the other pointer protocols.
 
 `tools/test-system.py` covers provider snapshot integrity, every short length,
@@ -37,3 +37,21 @@ HOST sanitizers, plus pinned Windows layout and AROS object checks. A separate
 independent debugger capture reads Wine's output buffer after the actual syscall
 and stops at its subsequent token query. This is loader progress, not complete
 process startup. [Evidence](system-evidence.json).
+
+## Basic system profile
+
+Class0 uses the pinned Wine ARM64 SYSTEM_BASIC_INFORMATION layout (64 bytes).
+Only an exact length succeeds; other lengths return INFO_LENGTH_MISMATCH with
+required length64 and no partial output. A null full-size output returns
+ACCESS_VIOLATION. The dispatcher normalizes the32-bit class and length arguments.
+
+The native integration supplies AvailMem(MEMF_TOTAL), the admitted process CPU
+mask, page size4096, allocation granularity65536 and restricted user aperture
+[0x10000,0x500000000). PEB.NumberOfProcessors is initialized from the same mask.
+Memory means OS-managed memory at process startup, not nominal QEMU RAM.
+The page-number fields follow Wine's logical numbering: lowest1, highest total
+pages and count highest-minus-lowest. They disclose no native physical address.
+KeMaximumIncrement is zero, matching the pinned Wine implementation's unmodelled
+timer field. Sparse affinity and rejected profile updates are tested on HOST.
+The integration verifies exact lengths, page geometry, processor/PEB coherence
+and the original TLS/class/console workload on AROS/QEMU.

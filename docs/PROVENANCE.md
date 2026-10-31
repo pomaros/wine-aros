@@ -488,3 +488,13 @@ explicit. No Unix signal/memory implementation is copied into the core or MIT
 integration. Native integration owns mapping/retirement deferral. All44 patches
 replay, and HOST/AROS/Wine evidence is recorded by wincompat-aros. Private
 downstream, not submitted upstream. [Contract](AROS-TLS.md).
+
+## Basic system information
+
+Patch0045 is original John Knipper LGPL-2.1-or-later backend code against the
+locked Wine11.0 base. Layout and logical page conventions reference
+include/winternl.h and dlls/ntdll/unix/virtual.c. The native provider uses existing
+AROS Exec memory and task-affinity services; no host OS provider is copied.
+Private PomAROS change, not submitted upstream. HOST, PE-layout, native object,
+full patch replay and AROS/QEMU evidence live in wincompat-aros
+ docs/desktop/system-basic-evidence.json.
