@@ -37,6 +37,11 @@ The integration injects locale.nls, l_intl.nls, c_1252.nls and c_437.nls from
 the clean pinned Wine nls directory and records their hashes. These third-party
 files retain Wine and applicable Unicode/CLDR notices; the integration's MIT
 license does not relicense them. No generated NLS blobs belong in the patch repo.
+Application profiles may request additional pinned codepages through the
+integration driver's --wine-nls-codepage option. The GUI CRT C locale requires
+20127 (ASCII); the backend already resolves its c_20127.nls name. This is a
+profile data dependency, not a reason to replace Wine's locale implementation.
+See [the debugger diagnosis](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/ascii-evidence.json).
 
 ## Transport layout
 
