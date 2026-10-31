@@ -38,6 +38,7 @@ See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [Wine system metadata](docs/AROS-SYSTEM.md),
 [Windows realtime clock](docs/AROS-REALTIME.md),
 [isolated Win32u guest profile and builder](docs/AROS-GUEST-WIN32U.md),
+[guest ARM64 callbacks](docs/AROS-CALLBACKS.md),
 [current user identity](docs/AROS-TOKEN.md),
 [NT object namespace](docs/AROS-NAMESPACE.md),
 [process image information](docs/AROS-IMAGE-INFO.md), and [journal](NOTES.md).

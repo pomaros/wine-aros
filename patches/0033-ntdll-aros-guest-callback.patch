@@ -1,0 +1,157 @@
+From 70c64b45a1736806186c9eb642c590d71d399426 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 31 Oct 2026 17:41:19 +0100
+Subject: [PATCH] ntdll: Add guest-local nested ARM64 callback return frames
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S       | 32 ++++++++++++
+ dlls/ntdll/aros/guest_callback_arm64.S | 70 ++++++++++++++++++++++++++
+ include/ntuser.h                       |  7 +++
+ 3 files changed, 109 insertions(+)
+ create mode 100644 dlls/ntdll/aros/guest_callback_arm64.S
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 30a6fe7..46b7bb9 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -64,6 +64,8 @@
+ .balign 16
+ .global __wine_aros_dispatcher
+ __wine_aros_dispatcher:
++    sub x16, x8, #5 /* NtCallbackReturn, without changing NZCV. */
++    cbz x16, .Laros_callback_return
+     sub sp, sp, #224
+     stp x9, x30, [sp]
+     stp x19, x20, [sp, #16]
+@@ -1085,3 +1087,33 @@ __wine_aros_dispatcher:
+     msr NZCV, x10
+     add sp, sp, #224
+     ret x16
++
++/* Layout paired with guest_callback_arm64.S. No native pointer access. */
++.Laros_callback_return:
++    ldr x10, [x18, #0x368]
++    cbz x10, .Laros_no_callback
++    ldp x11, x12, [x10, #160]
++    ldr x13, [x10, #176]
++    str x0, [x12]
++    str w1, [x13]
++    str x11, [x18, #0x368]
++    mov w0, w2
++    mov sp, x10
++    ldp x19, x20, [sp, #0]
++    ldp x21, x22, [sp, #16]
++    ldp x23, x24, [sp, #32]
++    ldp x25, x26, [sp, #48]
++    ldp x27, x28, [sp, #64]
++    ldp x29, x30, [sp, #80]
++    ldp d8, d9, [sp, #96]
++    ldp d10, d11, [sp, #112]
++    ldp d12, d13, [sp, #128]
++    ldp d14, d15, [sp, #144]
++    add sp, sp, #224
++    ret
++.Laros_no_callback:
++    mov w0, #0xc0000000
++    movk w0, #0x258 /* STATUS_NO_CALLBACK_ACTIVE */
++    mov x16, x30
++    mov x30, x9
++    ret x16
+diff --git a/dlls/ntdll/aros/guest_callback_arm64.S b/dlls/ntdll/aros/guest_callback_arm64.S
+new file mode 100644
+index 0000000..4d14895
+--- /dev/null
++++ b/dlls/ntdll/aros/guest_callback_arm64.S
+@@ -0,0 +1,70 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * AROS guest callback chain uses private TEB cpu_data[15] at 0x368.
++ * Exception unwinding through this frame is not supported yet.
++ */
++.text
++.balign 16
++.global __wine_aros_user_callback
++__wine_aros_user_callback:
++    /* id, args, len, ret_ptr, ret_len; NtUserCallCount = 256. */
++    cmp w0, #256
++    b.hs 9f
++    cbz x3, 9f
++    cbz x4, 9f
++    cbz w2, 1f
++    cbz x1, 9f
++1:
++    ldr x9, [x18, #0x60]
++    ldr x9, [x9, #0x58]
++    cbz x9, 9f
++    ldr x9, [x9, w0, uxtw #3]
++    cbz x9, 9f
++    /* 224-byte saved state + 32-byte Wine callback header + copied args. */
++    uxtw x10, w2
++    add x10, x10, #271
++    and x10, x10, #-16
++    sub x11, sp, x10
++    ldr x12, [x18, #0x10]
++    cmp x11, x12
++    b.lo 8f
++    sub sp, sp, #224
++    stp x19, x20, [sp, #0]
++    stp x21, x22, [sp, #16]
++    stp x23, x24, [sp, #32]
++    stp x25, x26, [sp, #48]
++    stp x27, x28, [sp, #64]
++    stp x29, x30, [sp, #80]
++    stp d8, d9, [sp, #96]
++    stp d10, d11, [sp, #112]
++    stp d12, d13, [sp, #128]
++    stp d14, d15, [sp, #144]
++    ldr x12, [x18, #0x368]
++    stp x12, x3, [sp, #160]
++    str x4, [sp, #176]
++    mov x12, sp
++    str x12, [x18, #0x368]
++    mov sp, x11
++    add x12, sp, #32
++    str x12, [sp]
++    stp w2, w0, [sp, #8]
++    str x30, [sp, #24]
++    mov w13, w2
++2:
++    cbz w13, 3f
++    ldrb w14, [x1], #1
++    strb w14, [x12], #1
++    sub w13, w13, #1
++    b 2b
++3:
++    adrp x9, __imp_KiUserCallbackDispatcher
++    ldr x9, [x9, :lo12:__imp_KiUserCallbackDispatcher]
++    br x9
++8:
++    mov w0, #0xc0000000
++    movk w0, #0xfd /* STATUS_STACK_OVERFLOW */
++    ret
++9:
++    mov w0, #0xc0000000
++    movk w0, #0xd /* STATUS_INVALID_PARAMETER */
++    ret
+diff --git a/include/ntuser.h b/include/ntuser.h
+index ce1b18f..6fd6c24 100644
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -44,7 +44,14 @@ typedef enum MONITOR_DPI_TYPE
+ } MONITOR_DPI_TYPE;
+ 
+ typedef NTSTATUS (WINAPI *ntuser_callback)( void *args, ULONG len );
++#ifdef WINE_AROS_GUEST
++/* Linked inside the guest module; no Unix ntdll import or native pointers. */
++extern NTSTATUS __wine_aros_user_callback( ULONG id, const void *args, ULONG len,
++                                         void **ret_ptr, ULONG *ret_len );
++#define KeUserModeCallback __wine_aros_user_callback
++#else
+ NTSYSAPI NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_ptr, ULONG *ret_len );
++#endif
+ 
+ struct user_entry
+ {
+-- 
+2.54.0 (Apple Git-157)
+

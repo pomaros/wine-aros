@@ -7,7 +7,8 @@
 Windows PE code. It does not enable `WINE_UNIX_LIB` or its Unix CRT assumptions.
 Wine class/window/message/GDI logic can therefore retain Windows pointers in the
 isolated address space. Native presentation, input, session ownership and server
-requests require separate service boundaries; this profile supplies none of them.
+requests require separate service boundaries. The [guest callback helper](AROS-CALLBACKS.md)
+provides nested calls into the original ntdll callback dispatcher.
 
 The private `dlls/win32u/aros/guest/pthread.h` adapter uses real ntdll run-once
 and critical-section routines. It is neither a public pthread ABI nor another

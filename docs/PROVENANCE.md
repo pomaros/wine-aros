@@ -356,3 +356,14 @@ and PE profiles unchanged. Nine genuine ARM64 COFF objects build, including
 Windows SEH metadata; no GUI DLL link/runtime claim follows. The32-patch replay
 matches tree3e41adc7379c08fcc727696d38fca5ae194b21cf. Private downstream only;
 not submitted upstream. [Contract and reproduction](AROS-GUEST-WIN32U.md).
+
+## Guest ARM64 callbacks
+
+Patch0033 is original LGPL-2.1-or-later ARM64 code by John Knipper, implementing
+Wine's callback ABI from pinned include/ntuser.h, ntdll/signal_arm64.c and
+ntdll/unix/signal_arm64.c. The original Wine dispatcher remains in ntdll; no
+Unix implementation body is copied into MIT/APL code. Nine guest objects rebuild
+with a direct helper reference. The33-patch replay matches tree
+ af5da2717402499d43c2e23c62e63d80292bbdb4. Native qualification belongs to
+wincompat-aros/docs/desktop/callback-evidence.json. Private downstream only,
+not submitted upstream. [Contract](AROS-CALLBACKS.md).
