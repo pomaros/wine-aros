@@ -57,3 +57,43 @@ station/class/registry/TLS/Win32u/W-CON regression. Evidence belongs in
 wincompat-aros/docs/desktop/desktop-evidence.json. These gates do not qualify
 native window/input surfaces, queued messages, desktop windows, font rasterization,
 clipboard, cross-process sessions or translated x64 execution.
+
+
+## Desktop-owned root windows
+
+An explicit roots attachment supplies the USER and class managers from the
+same shared store. Request144 get_desktop_window returns the actual roots for
+the caller's bound desktop. Force0 does not create objects; force1 creates
+missing Desktop/Message roots and preserves any root already created. Creating
+roots requires DESKTOP_CREATEWINDOW on the actual bound handle. The provider
+validates the live thread/channel and32-bit process/thread identities.
+
+Each root has a real USER handle and a store-owned window_shm_t with the class
+locator and initial per-monitor DPI context0x12. The desktop root carries Wine's
+POPUP/VISIBLE/CLIPSIBLINGS/CLIPCHILDREN styles; Message omits VISIBLE. Initial
+geometry is empty; this provider has no presentation driver. USER entries retain
+the actual creator's pid/tid. Native root records detach from the creator and
+report no current thread owner, matching Wine's detach_window_thread behavior.
+
+Class acquisition is temporary during creation. Detachment releases it, so
+roots do not block unregistering the creator's classes. Their shared class
+locators remain id/offset pairs; readers must reject invalidated identities.
+This root exception does not remove class references held by ordinary windows.
+The desktop owns roots without a desktop-reference cycle. Last desktop close
+revokes root USER identities, invalidates root slots, then invalidates the
+desktop itself. Forced stopped-client teardown drains root storage before
+USER/class/shared managers. A root publication/revocation failure poisons the
+common store or marks desktop failure before the controller can resume clients.
+If USER revocation succeeded before a shared-slot write fails, the compound
+retirement poisons the store even when that failed write was its first slot
+update; rollback would otherwise leave a revoked handle with live backing.
+HOST tests inject failures at USER revocation and all three slot-retirement
+writes and require stopped-client cleanup without resuming lookups.
+
+HOST tests check backing bytes, styles/DPI, repeated calls, default inheritance,
+separate desktops, class detachment and ordered invalidation. The Windows
+fixture issues actual requests and reads USER entries/window payloads through
+its read-only Wine mapping; workers see their own inherited desktop roots.
+This qualifies root object ownership only. Message queues, window creation,
+geometry changes, drawing, fonts, input and interactive GUI acceptance need
+separate integration. Explorer process creation is not supplied by this API.

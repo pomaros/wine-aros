@@ -3,6 +3,18 @@
 
 # Journal
 
+## Desktop and Message roots in the native USER table
+
+Patch0054 adds real per-desktop root objects, shared window metadata and USER
+handles. Detachment follows Wine: creator class references are released and the
+desktop owns roots without a reference cycle. Close orders USER revocation,
+root slot invalidation and desktop release. Review added fail-stop protection
+for the compound retirement after a revoked USER handle; HOST fault injection
+covers all four writes and stopped-client cleanup. HOST sanitizer/layout/native
+compilation and54-patch replay pass. Actual Windows QEMU checks and the genuine
+GUI caller are documented in wincompat-aros/docs/desktop/root-windows-evidence.json;
+message queues/presentation are separate work. No upstream submission.
+
 ## Window references retain actual class metadata
 
 Patch0053 adds class acquisition/release with real shared locators and creation

@@ -574,3 +574,15 @@ its versioned-atom/instance rules, retaining native references and copied real
 shared locators. No external patch imported; no upstream submission. HOST tests
 and pinned Windows status/layout assertions cover the ownership boundary;
 window creation requires separate integration.
+
+
+## Detached desktop and Message roots
+
+Patch0054 is John Knipper's LGPL-2.1-or-later backend extension against the locked
+base. Reference contracts are server/window.c:get_desktop_window/create_window/
+detach_window_thread, server/winstation.c:desktop_destroy and pinned
+window_shm_t/USER/request layouts. It allocates native owners, genuine shared
+slots and USER handles; detachment releases temporary class references as in
+Wine. No external patch imported and no upstream submission. HOST, PE/layout,
+AROS compilation, patch replay and actual guest ownership evidence are reported
+separately from drawing, queues and input.

@@ -52,3 +52,4 @@
 0051-ntdll-aros-desktop-ownership.patch
 0052-ntdll-aros-user-handles.patch
 0053-ntdll-aros-class-window-references.patch
+0054-ntdll-aros-desktop-root-windows.patch

@@ -12,15 +12,16 @@ a=p.parse_args();source=a.wine.resolve();out=a.out.resolve()
 if out.exists():p.error('fresh output required')
 if bool(a.sdk)!=bool(a.cross):p.error('--sdk and --cross must be supplied together')
 if subprocess.check_output(['git','status','--porcelain'],cwd=source):p.error('commit the Wine candidate before recording evidence')
-files=[source/'dlls/ntdll/aros'/name for name in ['server_desktop.c','server_desktop.h','tests/server_desktop.c','tests/server-desktop-layout.c','server_winstation.c','server_winstation.h','server_shared.c','server_shared.h','thread.c','thread.h','namespace.c','namespace.h','object.c','object.h','section.c','section.h','file.c','file.h','image_info.c','image_info.h','name.h','server_atoms.h','server_session.h']]
+files=[source/'dlls/ntdll/aros'/name for name in ['server_desktop.c','server_desktop.h','tests/server_desktop.c','tests/server-desktop-layout.c','server_winstation.c','server_winstation.h','server_shared.c','server_shared.h','thread.c','thread.h','namespace.c','namespace.h','object.c','object.h','section.c','section.h','file.c','file.h','image_info.c','image_info.h','name.h','server_atoms.h','server_session.h','server_user.c','server_user.h','server_classes.c','server_classes.h','server_atoms.c']]
 extra_sources=[f for f in files[4:] if f.suffix=='.c']
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 result={'result':'FAIL','scope':__doc__,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip(),'inputs':{str(f):sha(f) for f in files},'commands':[], 'tool_sha256':sha(Path(__file__).resolve()), 'host_compiler':subprocess.check_output(['clang','--version'],text=True).splitlines()[0]}
+result['nls_sha256']=sha(source/'nls/l_intl.nls')
 result['wine_headers']={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}
 result['windows_compiler_sha256']=sha(a.windows_clang.resolve())
 out.mkdir(parents=True)
 try:
- commands=[['clang','-std=c11','-Wall','-Wextra','-Werror','-g','-fsanitize=address,undefined',str(files[0]),*[str(f) for f in extra_sources],str(files[2]),'-o',str(out/'test')],[str(out/'test')],[str(a.windows_clang.resolve()),'--target=aarch64-windows-gnu','-fsyntax-only','-Werror','-I'+str(source/'include'),'-I'+str(source/'include/msvcrt'),str(files[3])]]
+ commands=[['clang','-std=c11','-Wall','-Wextra','-Werror','-g','-fsanitize=address,undefined',str(files[0]),*[str(f) for f in extra_sources],str(files[2]),'-o',str(out/'test')],[str(out/'test'),str(source/'nls/l_intl.nls')],[str(a.windows_clang.resolve()),'--target=aarch64-windows-gnu','-fsyntax-only','-Werror','-I'+str(source/'include'),'-I'+str(source/'include/msvcrt'),str(files[3])]]
  if a.sdk:
   sdk=a.sdk.resolve();cross=a.cross.resolve()
   result['cross_sha256']=sha(cross)
@@ -33,7 +34,7 @@ try:
   (out/f'step-{i}.log').write_text(run.stdout+run.stderr)
   result['commands'].append({'argv':cmd,'exit':run.returncode})
   if run.returncode or run.stderr:raise RuntimeError(f'step {i} failed or emitted diagnostics')
-  if i==1 and run.stdout.count('PASS ')!=2:raise RuntimeError('missing workload markers')
+  if i==1 and run.stdout.count('PASS ')!=3:raise RuntimeError('missing workload markers')
  if result['wine_headers']!={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}:raise RuntimeError('headers changed')
  if result['inputs']!={str(f):sha(f) for f in files}:raise RuntimeError('inputs changed')
  result['test_sha256']=sha(out/'test')
