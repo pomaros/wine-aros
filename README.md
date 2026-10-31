@@ -5,7 +5,10 @@
 
 Private downstream patch queue and integration project for Wine on AArch64 AROS.
 This repository holds our changes; upstream Wine is cloned separately and pinned
-in [upstream.lock.json](upstream.lock.json). It is not a working Wine port.
+in [upstream.lock.json](upstream.lock.json). The qualified profile executes one
+unchanged Windows ARM64 console on AROS/QEMU, including file/thread/output checks
+and clean shutdown. See the [acceptance audit](https://github.com/pomaros/wincompat-aros/blob/main/docs/console/ACCEPTANCE-AUDIT.md).
+Broader application, GUI and x86/x64 compatibility are not qualified.
 
 The program-level [plan](https://github.com/pomaros/wincompat-aros/blob/main/docs/PLAN.md)
 and [roadmap](https://github.com/pomaros/wincompat-aros/blob/main/docs/ROADMAP.md)

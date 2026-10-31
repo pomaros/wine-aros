@@ -3,6 +3,17 @@
 
 # Journal
 
+## W-CON console qualification complete
+
+The30-patch backend runs the unchanged Windows ARM64 console through real
+Wine11.0 on coherent AROS/QEMU without debugger breakpoints. File roundtrip,
+two workers with checked values/exit codes, independent stdout reread, process
+exit0 and zero domain resources pass. Full integration/runtime/audit evidence
+lives in wincompat-aros/docs/console/runtime-evidence.json and ACCEPTANCE-AUDIT.md.
+This is one qualified console profile; GUI, x86/x64, games and forced termination
+with live peers remain unsupported or unqualified. Private visibility and
+integrated source ownership were verified; no external upstream submission.
+
 ## Sole-thread process shutdown
 
 Add NULL-handle detach and current-process final-exit phases without bypassing

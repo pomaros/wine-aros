@@ -334,4 +334,6 @@ by John Knipper. Pinned Wine RtlExitUserProcess supplies the two-phase call orde
 real LdrShutdownProcess remains in the PE DLL. Three sanitized HOST suites,
 Windows/AROS compilation and30-patch replay pass, tree
 3d6cff3427168cc61621e394bb0f6040b4ae74bc. Forced termination with live peers is
-explicitly unsupported; native process completion requires separate evidence.
+explicitly unsupported. The no-debugger coherent W-CON runtime qualifies native
+process completion, independent stdout reread and zero domain resources; see
+wincompat-aros/docs/console/runtime-evidence.json.
