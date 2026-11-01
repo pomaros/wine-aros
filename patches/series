@@ -77,3 +77,4 @@
 0076-ntdll-aros-window-parent.patch
 0077-ntdll-aros-input-cursor.patch
 0078-win32u-aros-static-freetype.patch
+0079-ntdll-aros-readonly-file-sections.patch

@@ -49,3 +49,20 @@ both type sizes against server_session.h. This supplies backing geometry, not
 class objects, seqlocks or user handle entries. [Native open/query evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/named-section-evidence.json)
 covers three Windows threads, separate handle grants, closure and full console
 regression. It does not qualify shared mapping or GUI initialization.
+
+
+## Readonly file data snapshots
+
+Anonymous SEC_COMMIT/PAGE_READONLY sections can retain a whole immutable file
+snapshot independently of PE validation. They grant query/map-read rights only;
+image information queries report SECTION_NOT_IMAGE and basic information reports
+SEC_COMMIT with the page-rounded extent. File references survive closing the
+original handle and remain owned until all section handles/views retire.
+
+The raw view producer copies file bytes with zero page padding, transfers the
+complete staged view, then publishes real readonly MEM_MAPPED storage. It uses
+a distinct callback from executable PE images and shared session backing.
+Write/execute promotion is refused by the readonly VM registry. Only whole-file
+views at offset zero are supported; concurrent writer coherence, partial/offset
+views and file extension are separate work. This profile targets immutable font
+and resource data, not general coherent Windows file mappings.

@@ -830,3 +830,14 @@ into our MIT tools. The recipe builds actual COFF-ARM64 code and the Win32u link
 records its archive identity. GUI startup reaches real font loading after backend
 initialization; read-share3/raw sections and metric/glyph acceptance are pending.
 No external patch imported or upstream submission.
+
+
+## Readonly file data snapshots
+
+Patch0079 is John Knipper's LGPL-2.1-or-later extension to the native NT file,
+section and view services. Windows NT section/protection contracts and the
+actual FreeType guest file-open request motivate the profile. Native ownership
+retains immutable whole-file bytes and publishes them as readonly MEM_MAPPED
+views, independently of image validation. Whole-file snapshots are explicitly
+distinct from coherent writer-visible mappings. No external patch imported or
+upstream submission. Original controller data-view code remains in wincompat-aros.

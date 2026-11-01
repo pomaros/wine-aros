@@ -150,3 +150,9 @@ async/event/APC requests, and oversized/invalid buffers. They cannot be acquired
 as section backing or seekable files. Short successful writes are preserved;
 counts larger than the request are rejected. Test with tools/test-output.py and
 retain the existing tools/test-file-io.py regression for ordinary files.
+
+Readonly opens accept the existing read/delete share profile5 and the font
+loader's read/write share profile3. Desired access remains GENERIC_READ plus
+SYNCHRONIZE with synchronous/non-directory options. Actual native open/size/read
+and NOT_FOUND results remain authoritative; this does not qualify general
+cross-process Windows sharing enforcement.
