@@ -1,0 +1,63 @@
+From db51176cb2038c3a2d4b694d12f8bef41e2fd5bb Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 03:09:03 +0100
+Subject: [PATCH] Connect AROS window driver lifetime to the copied native
+ bridge
+
+---
+ dlls/win32u/driver.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 60aba702..d44a52d5 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1005,8 +1005,37 @@ static BOOL load_desktop_driver( HWND hwnd )
+  * Each entry point simply loads the real driver and chains to it.
+  */
+ 
++#ifdef WINE_AROS_GUEST
++extern unsigned int __wine_aros_server_packet( void *packet );
++static BOOL aros_CreateWindow( HWND hwnd )
++{
++    UINT64 packet[32] = {31, 1, HandleToULong(hwnd)};
++    return !__wine_aros_server_packet( packet );
++}
++static void aros_DestroyWindow( HWND hwnd )
++{
++    UINT64 packet[32] = {31, 2, HandleToULong(hwnd)};
++    __wine_aros_server_packet( packet );
++}
++static void aros_WindowPosChanged( HWND hwnd, HWND after, HWND owner, UINT flags,
++                                  const struct window_rects *rects, struct window_surface *surface )
++{
++    UINT64 packet[32] = {31, 3, HandleToULong(hwnd)};
++    __wine_aros_server_packet( packet );
++}
++static const struct user_driver_funcs aros_user_driver =
++{
++    .pCreateWindow = aros_CreateWindow,
++    .pDestroyWindow = aros_DestroyWindow,
++    .pWindowPosChanged = aros_WindowPosChanged,
++};
++#endif
++
+ static void load_display_driver(void)
+ {
++#ifdef WINE_AROS_GUEST
++    __wine_set_user_driver( &aros_user_driver, WINE_GDI_DRIVER_VERSION );
++#else
+     USEROBJECTFLAGS flags;
+     HWINSTA winstation;
+ 
+@@ -1019,6 +1048,7 @@ static void load_display_driver(void)
+ 
+         __wine_set_user_driver( &null_user_driver, WINE_GDI_DRIVER_VERSION );
+     }
++#endif
+ }
+ 
+ static const struct user_driver_funcs *load_driver(void)
+-- 
+2.54.0 (Apple Git-157)
+

@@ -139,3 +139,15 @@ fonts use NT open/section/map/unmap/close ownership; engine code does not fake
 missing native services. Font registration from memory uses the same genuine
 FreeType engine. Raw file section support, font deployment and real metric/glyph
 qualification are separate runtime gates.
+
+
+## Native window driver
+
+The AROS guest profile installs its own user driver instead of falling back
+to nodrv_CreateWindow. Create/destroy/placement callbacks send copied integration
+packet31 through the existing per-thread mailbox. The trusted native provider
+validates HWND/channel ownership and owns Intuition resources. The [provider
+contract](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/NATIVE-WINDOWS.md)
+and [evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/native-window-evidence.json)
+separate window lifetime from software surfaces, messages and input. Missing
+pixel/event callbacks are not a usable desktop profile.

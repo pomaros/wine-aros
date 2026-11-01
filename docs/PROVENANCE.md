@@ -861,3 +861,12 @@ canonical region algebra, bounded staged traversal and owned queue publication.
 Wine request layouts and flag values are checked against pinned headers. No
 external patch imported; no upstream submission. Independent Windows fixture
 and controller routing live in wincompat-aros under their existing MIT notices.
+
+
+## AROS native window driver
+
+Patch0082 is John Knipper's LGPL-2.1-or-later Wine user-driver adaptation.
+It uses Wine's driver callback ABI and the existing original copied transport;
+no external implementation imported. The independent native Intuition provider,
+controller routing and Windows bridge fixture live in wincompat-aros under MIT.
+No AROS generic source or Apple platform change; no upstream submission.

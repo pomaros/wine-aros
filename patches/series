@@ -80,3 +80,4 @@
 0079-ntdll-aros-readonly-file-sections.patch
 0080-ntdll-aros-font-directory-open.patch
 0081-ntdll-aros-window-redraw.patch
+0082-win32u-aros-native-window-driver.patch
