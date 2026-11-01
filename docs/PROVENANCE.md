@@ -1121,3 +1121,18 @@ W-CON workloads pass with the rebuilt provider. See
 [import evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-import-evidence.json).
 Automatic Windows refresh and Native-generation/export arbitration require
 additional integration. Private downstream only; no upstream submission.
+
+## Copied clipboard request inspection
+
+Patch105 adds original John Knipper LGPL-2.1-or-later code to inspect a
+complete, unexecuted server-channel transaction without mutating it. It checks
+channel, token, transfer completeness and request/reply framing before exposing
+the opcode. Clipboard refresh classification stays in the Wine adapter. The
+coordinator can use this boundary to defer a call while a Native read runs;
+this patch alone does not implement that deferral or qualify inbound paste.
+
+HOST ASan/UBSan tests cover partial, repeated, foreign-channel and already
+executed inspection alongside existing cancellation and dispatch cases. AROS
+object compilation passes. Full105-patch replay matches source tree
+f63f7e871731e5765d7165a5e0d977e408a646ec. Receipts live in wincompat-aros
+artifacts/w-clp-refresh-channel/{result,replay}.json. No external submission.

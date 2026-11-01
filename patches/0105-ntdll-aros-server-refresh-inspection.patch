@@ -1,0 +1,100 @@
+From 12e34765eb3ae6b94b35ca03c16ae32995127e18 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 14:22:29 +0100
+Subject: [PATCH] ntdll: inspect copied server transactions before asynchronous
+ clipboard refresh
+
+---
+ dlls/ntdll/aros/server_channel.c       | 11 +++++++++++
+ dlls/ntdll/aros/server_channel.h       |  5 +++++
+ dlls/ntdll/aros/server_clipboard.c     |  2 ++
+ dlls/ntdll/aros/server_clipboard.h     |  1 +
+ dlls/ntdll/aros/tests/server_channel.c |  7 +++++++
+ 5 files changed, 26 insertions(+)
+
+diff --git a/dlls/ntdll/aros/server_channel.c b/dlls/ntdll/aros/server_channel.c
+index 3c77270e..27a42461 100644
+--- a/dlls/ntdll/aros/server_channel.c
++++ b/dlls/ntdll/aros/server_channel.c
+@@ -21,6 +21,17 @@ static void put(unsigned char *p,uint64_t n)
+ {for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(8*i));}
+ static uint32_t get32(const unsigned char *p)
+ {return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
++int wine_aros_server_inspect(struct wine_aros_server_channels *s,uint64_t channel,
++    const unsigned char packet[256],uint32_t *opcode)
++{
++    struct wine_aros_server_transfer *t;
++    if(!s || !channel || !packet || !opcode || get(packet)!=30 || get(packet+8)!=1 ||
++       get(packet+16)!=3 || !get(packet+24) || get(packet+32) || get(packet+40))return 0;
++    for(t=s->head;t && t->channel!=channel;t=t->next);
++    if(!t || t->token!=get(packet+24) || t->executed || t->received!=t->request_size ||
++       get32(t->request+4)!=t->request_size-64 || get32(t->request+8)!=t->capacity-64)return 0;
++    *opcode=get32(t->request);return 1;
++}
+ void wine_aros_server_cancel(struct wine_aros_server_channels *s,uint64_t channel)
+ {
+     struct wine_aros_server_transfer **p=&s->head,*t;
+diff --git a/dlls/ntdll/aros/server_channel.h b/dlls/ntdll/aros/server_channel.h
+index 94548dda..5284086d 100644
+--- a/dlls/ntdll/aros/server_channel.h
++++ b/dlls/ntdll/aros/server_channel.h
+@@ -20,6 +20,11 @@ struct wine_aros_server_ops {
+     uint32_t (*execute)(void *,uint64_t,const unsigned char *,size_t,
+                         unsigned char *,size_t,size_t *);
+ };
++/* Inspect a complete, unexecuted execute packet without mutation or borrowed
++ * pointers. A cancelled, partial, cross-channel or stale transaction refuses.
++ * The coordinator may retain its own copied work record while external I/O runs. */
++int wine_aros_server_inspect(struct wine_aros_server_channels *,uint64_t,
++    const unsigned char packet[256],uint32_t *opcode);
+ /* Words: opcode30, version1, operation, token, offset/request bytes,
+  * count/reply capacity. Payload begins at64, <=192 bytes. Operations:
+  * 1 begin (token0), 2 write, 3 execute, 4 read, 5 close/cancel.
+diff --git a/dlls/ntdll/aros/server_clipboard.c b/dlls/ntdll/aros/server_clipboard.c
+index 2132fd06..788e84b0 100644
+--- a/dlls/ntdll/aros/server_clipboard.c
++++ b/dlls/ntdll/aros/server_clipboard.c
+@@ -85,6 +85,8 @@ uint32_t wine_aros_clipboard_destroy(struct wine_aros_clipboard *s)
+     if(!result)memset(s,0,sizeof(*s));
+     return result;
+ }
++int wine_aros_clipboard_refresh_needed(uint32_t opcode)
++{return opcode==207 || opcode==212 || opcode==215;}
+ uint32_t wine_aros_clipboard_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,
+     unsigned char *reply,size_t capacity,size_t *written)
+ {
+diff --git a/dlls/ntdll/aros/server_clipboard.h b/dlls/ntdll/aros/server_clipboard.h
+index 2ff4bfea..571b549e 100644
+--- a/dlls/ntdll/aros/server_clipboard.h
++++ b/dlls/ntdll/aros/server_clipboard.h
+@@ -24,6 +24,7 @@ int wine_aros_clipboard_init(struct wine_aros_clipboard *, void *,
+ int wine_aros_clipboard_publisher(struct wine_aros_clipboard *, void *,
+     uint32_t (*)(void *, const void *, size_t, uint64_t));
+ uint32_t wine_aros_clipboard_destroy(struct wine_aros_clipboard *);
++int wine_aros_clipboard_refresh_needed(uint32_t opcode);
+ uint32_t wine_aros_clipboard_execute(void *, uint64_t, const unsigned char *, size_t,
+     unsigned char *, size_t, size_t *);
+ #endif
+diff --git a/dlls/ntdll/aros/tests/server_channel.c b/dlls/ntdll/aros/tests/server_channel.c
+index 7fa4ff13..205fdbd7 100644
+--- a/dlls/ntdll/aros/tests/server_channel.c
++++ b/dlls/ntdll/aros/tests/server_channel.c
+@@ -42,8 +42,15 @@ int main(void)
+     assert(packet(&s,&ops,1,2,token[0],0,192,data[0],p));
+     for(unsigned c=0;c<2;++c)
+     {
++        uint32_t opcode=0xdeadbeef;unsigned char inspect[256]={0};
++        put(inspect,30);put(inspect+8,1);put(inspect+16,3);put(inspect+24,token[c]);
++        assert(!wine_aros_server_inspect(&s,c+1,inspect,&opcode) && opcode==0xdeadbeef);
+         assert(!packet(&s,&ops,c+1,2,token[c],192,172,data[c]+192,p));
++        assert(wine_aros_server_inspect(&s,c+1,inspect,&opcode) && !opcode);
++        assert(wine_aros_server_inspect(&s,c+1,inspect,&opcode) && calls==c);
++        assert(!wine_aros_server_inspect(&s,2-c,inspect,&opcode));
+         assert(!packet(&s,&ops,c+1,3,token[c],0,0,NULL,p));assert(get(p+16)==364);
++        assert(!wine_aros_server_inspect(&s,c+1,inspect,&opcode));
+         assert(packet(&s,&ops,c+1,3,token[c],0,0,NULL,p));
+         assert(packet(&s,&ops,c+1,4,token[c],1,192,NULL,p));
+         assert(!packet(&s,&ops,c+1,4,token[c],0,192,NULL,p));memcpy(received,p+64,192);
+-- 
+2.54.0 (Apple Git-157)
+

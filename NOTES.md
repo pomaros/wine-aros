@@ -3,6 +3,14 @@
 
 # Journal
 
+## 2026-11-01 — Prepare asynchronous clipboard request deferral
+
+Patch105 exposes nonmutating inspection of complete copied server transactions
+and classifies clipboard calls requiring Native refresh. HOST sanitizers and
+AROS object compilation pass; full105-patch replay exactly matches candidate
+12e34765. No frontend DLL changed. Automatic Native-to-Windows refresh and
+actual inbound EDIT paste remain unqualified; coordinator integration follows.
+
 ## 2026-11-01 — Attribute destroyed-window mouse input; real dialogue passes
 
 Candidate43192aa /patch101 adds hardware_window_retired only after successful
