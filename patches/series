@@ -101,3 +101,4 @@
 0100-win32u-aros-native-pointer.patch
 0101-ntdll-aros-window-retired-input.patch
 0102-ntdll-aros-clipboard-provider.patch
+0103-ntdll-aros-clipboard-publication.patch

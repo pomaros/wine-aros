@@ -21,7 +21,9 @@ The [shared-clock test tool](tools/test-kuser.py) checks atomic publication on H
 The copied [clipboard adapter](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-protocol-evidence.json)
 executes against the Native resident service in a QEMU protocol gate. The [actual Windows EDIT gate](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-copy-paste-evidence.json)
 also passes physical copy/delete/paste and normal rundown through WineProcess.
-Cross-instance sharing and Native clipboard.device synchronization remain open. The provider contract is supplied by wincompat-aros, not duplicated
+[Asynchronous Windows-to-Native publication](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-native-publication-evidence.json)
+also passes an independent unit0 reread after the Windows producer exits.
+Native-to-Windows import and cross-instance sharing remain open. The provider contract is supplied by wincompat-aros, not duplicated
 in the Wine source tree.
 
 ## Ownership

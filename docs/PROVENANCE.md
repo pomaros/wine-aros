@@ -1087,3 +1087,23 @@ passes through WineProcess, with a fresh W-CON runtime regression. Synthesis,
 notifications, cross-instance HWND routing and Native clipboard synchronization
 remain separate work. Upstream disposition: private
 PomAROS downstream, not submitted externally.
+
+
+## Native clipboard publication hook
+
+Patch103 adds an original LGPL-2.1-or-later snapshot/publication hook to the
+clipboard adapter. It reads the authoritative Native provider while open,
+canonicalizes CF_UNICODETEXT through its first NUL, suppresses unchanged-sequence
+publication and invokes a bounded copied-data callback. No device I/O or retained
+clipboard byte store is added to the adapter. The original MIT worker and codec
+live in wincompat-aros and own asynchronous Native transfer/lifetime semantics.
+
+The full103-patch replay matches the clean candidate tree. The
+[actual outbound gate](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-native-publication-evidence.json)
+checks real Windows EDIT copy/delete/paste, asynchronous primary-unit publication,
+Native reread after producer exit and fresh W-CON worker-enabled regression.
+The [Native worker gate](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-worker-evidence.json)
+separately checks two posted waiters, isolated and early cancellation, malformed
+input recovery and stop/join. Native-to-Windows refresh, cross-instance arbitration,
+foreign HWND mapping, notifications and synthesis require additional integration.
+No external upstream submission.

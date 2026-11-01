@@ -1,0 +1,106 @@
+From 5f971f779d27b7ed079f4dde6ccef2e6171a459a Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 13:53:38 +0100
+Subject: [PATCH] ntdll: queue Native Unicode publication when clipboard
+ contents close
+
+---
+ dlls/ntdll/aros/server_clipboard.c | 42 ++++++++++++++++++++++++++++--
+ dlls/ntdll/aros/server_clipboard.h |  9 ++++++-
+ 2 files changed, 48 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_clipboard.c b/dlls/ntdll/aros/server_clipboard.c
+index dc4634bb..7219db68 100644
+--- a/dlls/ntdll/aros/server_clipboard.c
++++ b/dlls/ntdll/aros/server_clipboard.c
+@@ -5,6 +5,7 @@
+  * per-controller clipboard store. No AROS headers or guest pointers required. */
+ #include "service.h"
+ #include <string.h>
++#include <stdlib.h>
+ #define INVALID 0xc000000du
+ #define UNSUPPORTED 0xc00000bbu
+ static uint32_t get32(const unsigned char *p)
+@@ -41,6 +42,40 @@ int wine_aros_clipboard_init(struct wine_aros_clipboard *s,void *opaque,
+     if(request(opaque,&r)!=PC_OK || !r.client)return 0;
+     s->opaque=opaque;s->request=request;s->window=window;s->client=r.client;return 1;
+ }
++int wine_aros_clipboard_publisher(struct wine_aros_clipboard *s,void *opaque,
++    uint32_t (*publish)(void *,const void *,size_t,uint64_t))
++{
++    if(!s || !s->client || s->publish || !publish)return 0;
++    s->publish_opaque=opaque;s->publish=publish;return 1;
++}
++static uint32_t publish_snapshot(struct wine_aros_clipboard *s,uint64_t channel,uint64_t *sequence)
++{
++    struct PomClipRequest r={0};unsigned char *data=NULL;uint32_t code;
++    static const unsigned char empty[2]={0};
++    *sequence=s->export_sequence;
++    if(!s->publish)return 0;
++    r.thread=channel;code=status(call(s,&r,PC_QUERY));if(code)return code;
++    if(r.sequence==s->export_sequence)return 0;
++    r.format=13;code=call(s,&r,PC_GET);
++    if(code==PC_NOT_FOUND) {
++        code=s->publish(s->publish_opaque,empty,sizeof(empty),r.sequence);
++        if(!code)*sequence=r.sequence;
++        return code;
++    }
++    if(code!=PC_BUFFER_SMALL)return status(code);
++    if(r.length<2 || r.length>1024*1024 || (r.length&1))return UNSUPPORTED;
++    data=malloc(r.length);if(!data)return 0xc0000017u;
++    r.bytes=data;r.capacity=r.length;code=status(call(s,&r,PC_GET));
++    if(!code) {
++        /* CF_UNICODETEXT may have spare allocation bytes after its first NUL.
++         * Publish the logical string, never uninitialized trailing capacity. */
++        size_t end=0;while(end+1<r.length && (data[end] || data[end+1]))end+=2;
++        if(end+1>=r.length)code=INVALID;
++        else code=s->publish(s->publish_opaque,data,end+2,r.sequence);
++        if(!code)*sequence=r.sequence;
++    }
++    free(data);return code;
++}
+ uint32_t wine_aros_clipboard_destroy(struct wine_aros_clipboard *s)
+ {
+     struct PomClipRequest r={0};uint32_t result;
+@@ -71,9 +106,12 @@ uint32_t wine_aros_clipboard_execute(void *opaque,uint64_t channel,const unsigne
+         code=owner(s,&r,&win);if(code)break;
+         put32(reply+8,win);r.window=get32(req+12);
+         code=status(call(s,&r,PC_OPEN));break;
+-    case 208:
++    case 208: {
++        uint64_t sequence;
++        code=publish_snapshot(s,channel,&sequence);if(code)break;
+         code=status(call(s,&r,PC_CLOSE));
+-        if(!code){code=owner(s,&r,&win);put32(reply+12,win);}break;
++        if(!code){s->export_sequence=sequence;code=owner(s,&r,&win);put32(reply+12,win);}break;
++    }
+     case 209:
+         code=status(call(s,&r,PC_EMPTY));break;
+     case 210:
+diff --git a/dlls/ntdll/aros/server_clipboard.h b/dlls/ntdll/aros/server_clipboard.h
+index a108b144..2ff4bfea 100644
+--- a/dlls/ntdll/aros/server_clipboard.h
++++ b/dlls/ntdll/aros/server_clipboard.h
+@@ -11,11 +11,18 @@ struct wine_aros_clipboard {
+     /* Qualify every HWND by its service client namespace. Refuse unmapped
+      * foreign owners rather than returning an aliased numeric handle. */
+     uint32_t (*window)(void *, uint64_t, uint32_t, uint32_t *);
+-    uint64_t client;
++    uint64_t client, export_sequence;
++    void *publish_opaque;
++    uint32_t (*publish)(void *, const void *, size_t, uint64_t);
+ };
+ int wine_aros_clipboard_init(struct wine_aros_clipboard *, void *,
+     uint32_t (*)(void *, struct PomClipRequest *),
+     uint32_t (*)(void *, uint64_t, uint32_t, uint32_t *));
++/* Optional Native publication hook. Receives a temporary canonical UTF16LE
++ * snapshot while the clipboard is open; it must copy it before returning.
++ * Only queues Native work, never waits for external device I/O. */
++int wine_aros_clipboard_publisher(struct wine_aros_clipboard *, void *,
++    uint32_t (*)(void *, const void *, size_t, uint64_t));
+ uint32_t wine_aros_clipboard_destroy(struct wine_aros_clipboard *);
+ uint32_t wine_aros_clipboard_execute(void *, uint64_t, const unsigned char *, size_t,
+     unsigned char *, size_t, size_t *);
+-- 
+2.54.0 (Apple Git-157)
+
