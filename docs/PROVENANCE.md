@@ -1082,6 +1082,8 @@ explicit unsupported features are tested by the Native protocol gate.
 Full102-patch replay has an identical tree to the candidate. Actual adapter
 execution against the resident AROS library is recorded in
 [the protocol evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-protocol-evidence.json).
-WineProcess wiring, real Windows copy/paste, synthesis, notifications and Native
-clipboard synchronization are separate work. Upstream disposition: private
+The [separate actual Windows EDIT gate](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-copy-paste-evidence.json)
+passes through WineProcess, with a fresh W-CON runtime regression. Synthesis,
+notifications, cross-instance HWND routing and Native clipboard synchronization
+remain separate work. Upstream disposition: private
 PomAROS downstream, not submitted externally.
