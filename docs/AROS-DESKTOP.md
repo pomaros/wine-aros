@@ -320,3 +320,26 @@ owner disappears in the same transaction and the aggregate count is unchanged.
 The wire admits at most4096 rectangles; hidden-window requests are successful
 no-ops before region parsing, matching Wine. This service does not deliver
 WM_PAINT or present a native window.
+
+
+## Layered window attributes
+
+Requests275/276 retain color key, alpha and original flags on the native HWND
+owner. A query requires an initialized layered state. A mutation requires
+WS_EX_LAYERED; invalid/uninitialized HWNDs use Wine's INVALID_WINDOW_HANDLE
+status. LWA_ALPHA updates alpha, a first mutation without that flag initializes
+alpha0, and subsequent mutations without it preserve alpha. Color key and all
+flags are copied on every successful mutation. Clearing WS_EX_LAYERED resets
+initialization; re-enabling it requires a fresh mutation.
+
+An uninitialized layered window suppresses automatic placement repaints, as
+needed by the UpdateLayeredWindow path. The first attribute mutation stages a
+full-frame/all-children invalidate/erase through the native redraw transaction.
+Geometry/allocation refusal preserves attributes and pending paint; publication
+failure stops the session. Later attribute mutations do not invent additional
+server redraws. Hidden windows retain attributes without creating paint owners.
+These are metadata/paint ownership semantics, not color-key/alpha composition.
+
+The redraw transaction is independent of request165's desktop-selection rules.
+A NULL-HWND request borrows and releases its current desktop on every path;
+implicit desktop redraws cannot retain a permanent desktop lease.

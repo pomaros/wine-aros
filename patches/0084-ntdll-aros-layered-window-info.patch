@@ -1,0 +1,188 @@
+From 8987e1a32051db9ffb3f27eae72a6bbf864a631f Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 03:24:01 +0100
+Subject: [PATCH] Retain layered window attributes and stage first-set redraw
+
+---
+ dlls/ntdll/aros/server_desktop.c              | 42 +++++++++----
+ dlls/ntdll/aros/tests/server-desktop-layout.c |  5 ++
+ dlls/ntdll/aros/tests/server_desktop.c        | 59 ++++++++++++++++++-
+ 3 files changed, 95 insertions(+), 11 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index 3605a376..d5844473 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -25,6 +25,7 @@ struct wine_aros_root_window {
+     struct wine_aros_region clip,update;unsigned has_clip;
+     unsigned char *text;size_t text_length;
+     int32_t is_unicode;unsigned linked,layered,orphan;
++    uint32_t color_key,alpha,layered_flags;
+     unsigned char *extra;uint32_t extra_size;
+ };
+ struct wine_aros_desktop {
+@@ -827,6 +828,7 @@ static uint32_t set_window_position(struct wine_aros_desktops *s,const unsigned
+     rects[2]=size>=80?decode_rect(req+64):rects[0];rects[3]=size>=96?decode_rect(req+80):rects[2];
+     rects[4]=size>=112?decode_rect(req+96):(struct wine_aros_window_rect){0};
+     if(!w->parent)flags|=4;
++    if((w->ex_style&0x80000) && !w->layered)flags|=8;
+     uint32_t status=0;
+     if(w->parent && (w->parent->ex_style&0x400000))for(unsigned i=0;i<5;++i)if((status=mirror_position(rects+i,&w->parent->client_rect)))return status;
+     size_t capacity=s->window_count+s->root_count,n=0;
+@@ -923,17 +925,11 @@ struct redraw_stage {
+     struct wine_aros_region input,update;
+     uint32_t flags,paint;int whole,nested,reassert;
+ };
+-static uint32_t redraw_request(struct wine_aros_desktops *s,uint64_t channel,const unsigned char *req,size_t size)
++static uint32_t redraw_transaction(struct wine_aros_desktops *s,struct wine_aros_root_window *w,
++    uint32_t flags,const unsigned char *req,size_t size)
+ {
+-    struct wine_aros_root_window *w=known_window(s,get(req+12));
+-    if(!get(req+12)) {
+-        struct wine_aros_desktop *desktop=NULL;uint32_t status=wine_aros_desktop_current(s,channel,&desktop);
+-        if(status)return status;w=desktop->top;
+-    }
+-    if(!w)return 0xc0010578u;
+     if(!window_visible(w))return 0;
+-    uint32_t flags=get(req+16),status=0;
+-    if(get(req+12) && w==w->desktop->top)flags&=~0x80u;
++    uint32_t status=0;
+     size_t capacity=s->window_count+s->root_count,n=1;
+     struct redraw_stage *stages=calloc(capacity,sizeof(*stages));if(!stages)return NO_MEMORY;
+     stages[0].window=w;stages[0].flags=flags;stages[0].whole=1;
+@@ -1007,6 +1003,31 @@ static uint32_t redraw_request(struct wine_aros_desktops *s,uint64_t channel,con
+         status=publish_paint_force(s,stages[i].window->channel,reassert);}
+ done:for(size_t i=0;i<capacity;++i){wine_aros_region_destroy(&stages[i].input);wine_aros_region_destroy(&stages[i].update);}free(stages);return status;
+ }
++static uint32_t redraw_request(struct wine_aros_desktops *s,uint64_t channel,const unsigned char *req,size_t size)
++{
++    struct wine_aros_root_window *w=known_window(s,get(req+12));
++    struct wine_aros_desktop *desktop=NULL;uint32_t flags=get(req+16),status=0;
++    if(!get(req+12)) {
++        status=wine_aros_desktop_current(s,channel,&desktop);if(status)return status;w=desktop->top;
++    } else if(w && w==w->desktop->top)flags&=~0x80u;
++    status=w?redraw_transaction(s,w,flags,req,size):0xc0010578u;
++    wine_aros_desktop_release(desktop);return status;
++}
++static uint32_t window_layered(struct wine_aros_desktops *s,unsigned op,const unsigned char *req,unsigned char *reply)
++{
++    struct wine_aros_root_window *w=known_window(s,get(req+12));if(!w)return 0xc0010578u;
++    if(op==275) {
++        if(!w->layered)return 0xc0010578u;
++        put(reply+8,w->color_key);put(reply+12,w->alpha);put(reply+16,w->layered_flags);return 0;
++    }
++    if(!(w->ex_style&0x80000))return 0xc0010578u;
++    /* Stage first-set repaint before publishing metadata. Failures preserve
++     * metadata, or fail-stop if paint publication is already irreversible. */
++    if(!w->layered){uint32_t status=redraw_transaction(s,w,0x485,NULL,64);if(status)return status;}
++    uint32_t flags=get(req+24);
++    if(flags&2)w->alpha=get(req+20);else if(!w->layered)w->alpha=0;
++    w->color_key=get(req+16);w->layered_flags=flags;w->layered=1;return 0;
++}
+ static uint32_t point_in_window(struct wine_aros_root_window *w,int64_t *x,int64_t *y,unsigned dpi,int *hit)
+ {
+     *hit=0;if(!(w->style&0x10000000) || (w->style&0xc8000000u)==0x48000000 || (w->ex_style&0x80020)==0x80020)return 0;
+@@ -1122,13 +1143,14 @@ uint32_t wine_aros_desktops_execute(void *opaque,uint64_t channel,const unsigned
+     if(!s || !s->stations || s->failed || s->shared->poisoned || !channel || !req || !reply || !written || size<64 || capacity<64 || size-64>(get(req)==158?1024u*1024u-64u:get(req)==165?WINE_AROS_REGION_MAX*16u:518u) ||
+        get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
+     uint32_t op=get(req),status=0;size_t extra=0;
+-    if(op!=142 && op!=143 && op!=144 && (op<150 || op>154) && op!=155 && op!=156 && op!=157 && op!=158 && op!=160 && op!=161 && op!=165 && (op<146 || op>149) && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
++    if(op!=142 && op!=143 && op!=144 && (op<150 || op>154) && op!=155 && op!=156 && op!=157 && op!=158 && op!=160 && op!=161 && op!=165 && (op<146 || op>149) && (op<166 || op>169) && (op<177 || op>183) && op!=184 && op!=275 && op!=276)return UNSUPPORTED;
+     memset(reply,0,64);
+     struct wine_aros_thread *thread=wine_aros_thread_by_channel(s->threads,channel);
+     if(!thread)status=0xc000000bu;
+     struct wine_aros_desktop_binding *caller=NULL;
+     if(!status)status=binding(s,wine_aros_thread_id(thread),&caller);
+     if(status)goto done;
++    if(op==275 || op==276){status=size==64?window_layered(s,op,req,reply):INVALID;goto done;}
+     if(op==149){status=size==64?set_parent(s,req,reply):INVALID;goto done;}
+     if(op==157 || op==158){status=window_text(s,op,req,size,reply,capacity,&extra);goto done;}
+     if(op>=150 && op<=154){status=hierarchy(s,caller,op,req,size,reply,capacity,&extra);goto done;}
+diff --git a/dlls/ntdll/aros/tests/server-desktop-layout.c b/dlls/ntdll/aros/tests/server-desktop-layout.c
+index df7f99f9..dcae1973 100644
+--- a/dlls/ntdll/aros/tests/server-desktop-layout.c
++++ b/dlls/ntdll/aros/tests/server-desktop-layout.c
+@@ -77,3 +77,8 @@ _Static_assert(REQ_set_parent==149 && offsetof(struct set_parent_request,handle)
+ 
+ _Static_assert(REQ_redraw_window==165 && offsetof(struct redraw_window_request,window)==12 && offsetof(struct redraw_window_request,flags)==16,"redraw wire fields");
+ _Static_assert(RDW_INVALIDATE==1 && RDW_INTERNALPAINT==2 && RDW_ERASE==4 && RDW_VALIDATE==8 && RDW_NOINTERNALPAINT==16 && RDW_NOERASE==32 && RDW_NOCHILDREN==64 && RDW_ALLCHILDREN==128 && RDW_FRAME==1024 && RDW_NOFRAME==2048,"redraw flags");
++
++_Static_assert(REQ_get_window_layered_info==275 && REQ_set_window_layered_info==276,"layered requests");
++_Static_assert(offsetof(struct get_window_layered_info_request,handle)==12 && offsetof(struct get_window_layered_info_reply,color_key)==8 && offsetof(struct get_window_layered_info_reply,alpha)==12 && offsetof(struct get_window_layered_info_reply,flags)==16,"layered query fields");
++_Static_assert(offsetof(struct set_window_layered_info_request,handle)==12 && offsetof(struct set_window_layered_info_request,color_key)==16 && offsetof(struct set_window_layered_info_request,alpha)==20 && offsetof(struct set_window_layered_info_request,flags)==24,"layered mutation fields");
++_Static_assert(WS_EX_LAYERED==0x80000 && LWA_COLORKEY==1 && LWA_ALPHA==2 && ERROR_INVALID_WINDOW_HANDLE==1400,"layered flags/errors");
+diff --git a/dlls/ntdll/aros/tests/server_desktop.c b/dlls/ntdll/aros/tests/server_desktop.c
+index c5ff8fe2..9cf8690d 100644
+--- a/dlls/ntdll/aros/tests/server_desktop.c
++++ b/dlls/ntdll/aros/tests/server_desktop.c
+@@ -592,9 +592,66 @@ static void redraw_checks(void)
+     assert(redraw_rpc(&f,0xdeadbeef,1,NULL)==0xc0010578u);
+     finish(&f,1);puts("PASS redraw: client/window coordinates, descendant clipping, erase/frame ownership, whole validation, internal paint and invalid HWND");
+ }
++static void layered_checks(void)
++{
++    struct fixture f;init(&f);register_roots(&f);f.desktops.prepare_window_input=fixture_prepare_input;
++    f.desktops.switch_opaque=&f;f.desktops.publish_paint=fixture_paint;
++    unsigned char reply[640];uint32_t desktop=create(&f,"Default",reply);
++    assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,reply));assert(!rpc(&f,0,11,144,1,0,0,0,NULL,reply));uint32_t root=get(reply+8);
++    assert(!window_request(&f,11,root,0,0x8001,0xcf0000,reply));uint32_t main=get(reply+8);
++    assert(!window_request(&f,11,main,0,0x8001,0x40000000,reply));uint32_t child=get(reply+8);
++    assert(rpc(&f,0,11,275,main,0,0,0,NULL,reply)==0xc0010578u);
++    assert(rpc(&f,0,11,276,main,0,0,0,NULL,reply)==0xc0010578u && !f.paint_calls);
++    assert(rpc(&f,0,11,275,0xdeadbeef,0,0,0,NULL,reply)==0xc0010578u);
++    assert(!metadata_rpc(&f,148,main,-20,0,0x80000,reply));
++    struct wine_aros_window_rect wr={80,60,560,380},cr={90,80,550,370},cw={8,8,108,58};
++    assert(!placement_rpc(&f,main,0,0x40,1,wr,cr,reply) && !f.paints[0]); /* unset layered suppresses placement repaint */
++    assert(!placement_rpc(&f,child,0,0x48,1,cw,cw,reply) && !f.paints[0]);
++    assert(!rpc(&f,0,11,276,main,0x12345678,99,1,NULL,reply) && f.paints[0]==2);
++    assert(!rpc(&f,0,11,275,main,0,0,0,NULL,reply) && get(reply+8)==0x12345678 && !get(reply+12) && get(reply+16)==1);
++    struct wine_aros_region update={0};uint32_t flags=0;
++    assert(!wine_aros_window_update(&f.desktops,main,&update,&flags) && update.count==1 && (flags&0x60)==0x60);
++    assert(update.rects[0].left==0 && update.rects[0].top==0 && update.rects[0].right==480 && update.rects[0].bottom==320);
++    wine_aros_region_destroy(&update);
++    assert(!wine_aros_window_update(&f.desktops,child,&update,&flags) && update.count==1 && (flags&0x60)==0x60);
++    wine_aros_region_destroy(&update);
++    assert(!wine_aros_window_validate(&f.desktops,main) && !wine_aros_window_validate(&f.desktops,child));
++    unsigned calls=f.paint_calls;
++    assert(!rpc(&f,0,11,276,main,0xaabbccdd,77,2,NULL,reply) && !f.paints[0] && f.paint_calls==calls);
++    assert(!rpc(&f,0,11,276,main,0xffffffff,99,0x40000001,NULL,reply));
++    assert(!rpc(&f,0,11,275,main,0,0,0,NULL,reply) && get(reply+8)==0xffffffff && get(reply+12)==77 && get(reply+16)==0x40000001);
++    assert(!metadata_rpc(&f,148,main,-20,0,0,reply));
++    assert(rpc(&f,0,11,275,main,0,0,0,NULL,reply)==0xc0010578u);
++    assert(!metadata_rpc(&f,148,main,-20,0,0x80000,reply));
++    struct wine_aros_window_rect bad_window={INT32_MIN,0,INT32_MIN+480,320},bad_client={INT32_MAX-10,0,INT32_MAX,10};
++    assert(!wine_aros_window_geometry(&f.desktops,main,&bad_window,&bad_client,96));
++    assert(rpc(&f,0,11,276,main,1,2,3,NULL,reply)==0xc0000095u && !f.paints[0] && !f.shared.poisoned);
++    assert(rpc(&f,0,11,275,main,0,0,0,NULL,reply)==0xc0010578u);
++    assert(!wine_aros_window_update(&f.desktops,main,&update,&flags) && !update.count);
++    assert(!wine_aros_window_geometry(&f.desktops,main,&wr,&cr,96));
++    assert(!placement_rpc(&f,main,0,0x84,1,wr,cr,reply) && !f.paints[0]);
++    assert(!rpc(&f,0,11,276,main,7,88,1,NULL,reply) && !f.paints[0]); /* first hidden setter */
++    assert(!rpc(&f,0,11,275,main,0,0,0,NULL,reply) && !get(reply+12));
++    assert(!placement_rpc(&f,main,0,0x40,1,wr,cr,reply) && f.paints[0]==2);
++    assert(rpc(&f,0,11,276,main,1,2,3,"X",reply)==0xc000000du);
++    /* A NULL HWND redraw borrows the current desktop; repeated requests must
++     * release that lease before normal desktop teardown. */
++    for(unsigned i=0;i<64;++i){assert(!redraw_rpc(&f,0,0x42,NULL));assert(!redraw_rpc(&f,0,0x50,NULL));}
++    finish(&f,1);
++    init(&f);register_roots(&f);f.desktops.prepare_window_input=fixture_prepare_input;
++    f.desktops.switch_opaque=&f;f.desktops.publish_paint=fixture_paint;
++    desktop=create(&f,"Default",reply);assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,reply));
++    assert(!rpc(&f,0,11,144,1,0,0,0,NULL,reply));root=get(reply+8);
++    assert(!window_request(&f,11,root,0,0x8001,0xcf0000,reply));main=get(reply+8);
++    assert(!metadata_rpc(&f,148,main,-20,0,0x80000,reply));assert(!placement_rpc(&f,main,0,0x40,1,wr,cr,reply));
++    f.paint_fail=f.paint_calls+1;
++    assert(rpc(&f,0,11,276,main,1,2,3,NULL,reply)==0xc0000001u && f.shared.poisoned);
++    f.paint_fail=0;finish(&f,0);
++    puts("PASS layered metadata: style gating, first alpha/key/flags, descendant frame repaint, later retention, reset/hidden, overflow preservation, default-desktop leases and publication fail-stop");
++}
+ int main(int argc,char **argv)
+ {
+-    assert(argc==2);nls_path=argv[1];root_checks();monitor_checks();window_checks();window_failure_checks();visible_checks();placement_checks();hierarchy_checks();text_checks();parent_checks();redraw_checks();
++    assert(argc==2);nls_path=argv[1];root_checks();monitor_checks();window_checks();window_failure_checks();visible_checks();placement_checks();hierarchy_checks();text_checks();parent_checks();redraw_checks();layered_checks();
+     struct fixture f;init(&f);unsigned char reply[640];
+     assert(!rpc(&f,0,11,182,2,0,0,0,NULL,reply) && !get(reply+24));
+     assert(rpc(&f,0,11,182,999,0,0,0,NULL,reply)==0xc000000bu);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -880,3 +880,14 @@ ownership, copied data, filters, quit/hotkey rules and window/thread retirement
 through the original native region/USER/shared owners. Header assertions bind
 all opcodes and layouts. No external patch imported or upstream submission.
 Independent Windows fixture/controller changes live in wincompat-aros under MIT.
+
+
+## Layered window attributes
+
+Patch0084 is John Knipper's LGPL-2.1-or-later native desktop adaptation of
+pinned Wine server/window.c layered-attribute semantics. It retains the existing
+ordered redraw engine, adds owned scalar metadata and suppresses placement
+repaint before attribute initialization. Separating the redraw transaction from
+its request wrapper also balances the wrapper's current-desktop lease. No
+external patch imported or upstream submission; original controller/Windows
+fixture changes remain MIT in wincompat-aros.
