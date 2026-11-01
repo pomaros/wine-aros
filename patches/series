@@ -117,3 +117,4 @@
 0116-win32u-aros-fresh-user-identity-query.patch
 0117-ntdll-aros-copied-sent-message-adapter.patch
 0118-ntdll-aros-owned-sent-queue-provider.patch
+0119-ntdll-aros-trusted-queue-activity-snapshots.patch

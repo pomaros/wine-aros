@@ -1,0 +1,86 @@
+From 392a92c8f077abfe828e9c34fda5d81c2ebb1505 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 19:30:49 +0100
+Subject: [PATCH] ntdll: expose trusted Native queue activity snapshots
+
+---
+ dlls/ntdll/aros/server_queue.c       | 14 ++++++++++++++
+ dlls/ntdll/aros/server_queue.h       |  3 +++
+ dlls/ntdll/aros/tests/server_queue.c | 14 ++++++++++++++
+ 3 files changed, 31 insertions(+)
+
+diff --git a/dlls/ntdll/aros/server_queue.c b/dlls/ntdll/aros/server_queue.c
+index 166483b9..6b459750 100644
+--- a/dlls/ntdll/aros/server_queue.c
++++ b/dlls/ntdll/aros/server_queue.c
+@@ -201,6 +201,20 @@ static void locator(unsigned char *reply,const struct wine_aros_shared_slot *slo
+ {put64(reply+8,slot->id);put64(reply+16,slot->offset);}
+ static uint64_t get64(const unsigned char *p)
+ {return (uint64_t)get(p)|((uint64_t)get(p+4)<<32);}
++uint32_t wine_aros_queues_activity(struct wine_aros_queues *s,void *opaque,
++    uint32_t (*publish)(void *,uint64_t,uint64_t,uint64_t,unsigned))
++{
++    if(!s || !s->desktops || s->failed || store(s)->poisoned || !publish)return INVALID;
++    for(struct wine_aros_queue *q=s->head;q;q=q->next)if(q->active) {
++        uint64_t access=get64(q->payload);
++        if(access%10)return INVALID;
++        unsigned signaled=!!((get(q->payload+12)&get(q->payload+8)) |
++                            (get(q->payload+20)&get(q->payload+16)) | get(q->payload+24));
++        uint32_t status=publish(opaque,q->channel,q->tid,access/10,signaled);
++        if(status)return status;
++    }
++    return 0;
++}
+ static uint32_t queue_publish(struct wine_aros_queue *q,const unsigned char data[QUEUE_BYTES])
+ {
+     struct wine_aros_queues *s=q->owner;
+diff --git a/dlls/ntdll/aros/server_queue.h b/dlls/ntdll/aros/server_queue.h
+index e3ee9695..d681f188 100644
+--- a/dlls/ntdll/aros/server_queue.h
++++ b/dlls/ntdll/aros/server_queue.h
+@@ -28,6 +28,9 @@ int wine_aros_queues_destroy(struct wine_aros_queues *);
+  * Called after window-filter validation and before internal/posted handling. */
+ int wine_aros_queues_sent(struct wine_aros_queues *,void *,
+     uint32_t (*)(void *,uint64_t,unsigned char *,size_t,int *));
++/* Snapshot Native-owned state; callback must not mutate the queue list. */
++uint32_t wine_aros_queues_activity(struct wine_aros_queues *,void *,
++    uint32_t (*)(void *,uint64_t channel,uint64_t tid,uint64_t access_us,unsigned signaled));
+ /* Additional typed native waitable handle for the existing real wait coordinator. */
+ uint32_t wine_aros_queue_wait(void *,uint64_t,struct wine_aros_waitable *);
+ /* Serialized native producer bookkeeping; callers must own the actual source
+diff --git a/dlls/ntdll/aros/tests/server_queue.c b/dlls/ntdll/aros/tests/server_queue.c
+index 49ea0639..21db098c 100644
+--- a/dlls/ntdll/aros/tests/server_queue.c
++++ b/dlls/ntdll/aros/tests/server_queue.c
+@@ -446,6 +446,12 @@ static void foreground_checks(void)
+     }
+     puts("PASS foreground: desktop selection, canonical HWND, old/new notification flags, locator, child/root/stale refusal, window/input retirement and six publication failures");
+ }
++struct activity_probe {unsigned calls,signaled;uint64_t access,tid;uint32_t error;};
++static uint32_t activity_snapshot(void *opaque,uint64_t channel,uint64_t tid,uint64_t access,unsigned signaled)
++{
++    struct activity_probe *p=opaque;assert(channel==11 && tid && signaled<=1);
++    ++p->calls;p->access=access;p->tid=tid;p->signaled=signaled;return p->error;
++}
+ static void driver_checks(void)
+ {
+     struct fixture f;init(&f);unsigned char out[640];uint32_t desktop=create(&f,"Default",out);
+@@ -455,7 +461,15 @@ static void driver_checks(void)
+     assert(!qr(&q,11,113,0,0,0,out));uint64_t handle=get(out+8);
+     struct wine_aros_waitable ref;assert(!wine_aros_queue_wait(&q,handle,&ref));
+     assert(ref.probe(ref.object,11,0)==0x103u);
++    struct activity_probe activity={0};
++    assert(!wine_aros_queues_activity(&q,&activity,activity_snapshot));
++    assert(activity.calls==1 && activity.access==now_us && !activity.signaled);
++    activity.error=0xc00000bbu;
++    assert(wine_aros_queues_activity(&q,&activity,activity_snapshot)==activity.error);
++    activity.error=0;
+     assert(!wine_aros_queue_driver(&q,11,1));
++    assert(!wine_aros_queues_activity(&q,&activity,activity_snapshot) && activity.signaled);
++
+     assert(get(memory+offset+16+24)==0x80000000u && !get(memory+offset+16+12) && !get(memory+offset+16+20));
+     assert(ref.probe(ref.object,11,0)==0 && ref.commit(ref.object,11)==0 && ref.probe(ref.object,11,0)==0);
+     assert(!qr(&q,11,117,~0u,0,0,out) && !get(out+8) && !get(out+12));
+-- 
+2.54.0 (Apple Git-157)
+

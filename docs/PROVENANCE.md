@@ -1301,3 +1301,13 @@ Native broker contract is supplied externally by wincompat-aros. Complete118-pat
 replay matches tree1ee8c6d872f5ebaafda24a2192ed64513d4f4b41. Adapter and queue HOST
 checks pass separately from Native broker IPC and the live-provider ARM64 W-CON/TLS
 runtime. See [transport scope](AROS-SENT.md) for unsupported layouts/hung detection.
+
+## Trusted Native queue snapshots (patch119)
+
+Original LGPL-2.1-or-later Wine downstream additions, John Knipper; no upstream
+submission. Snapshot iteration reads only Native-owned queue payloads and tests
+actual access time, unsignaled/internal-driver-ready state and callback failure.
+HOST sanitizer/layout/AROS-object gate passes at source392a92c; complete119-patch
+isolated-index content replay matches treeb6a1a9f312211af907a14a49a18a3e71d3488f25.
+The live Native service binding passes advanced ARM64 W-CON/TLS. Paired Windows
+abort-if-hung and real unresponsive receiver qualification remain separate.

@@ -25,3 +25,9 @@ checks. Queue provider ordering and ownership are checked by tools/test-queues.p
 Neither tool qualifies Windows execution. Native binding, actual paired Windows
 message execution, regression receipts and remaining clipboard gates belong to
 [wincompat-aros evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/sent-adapter-evidence.json).
+
+Patch119 exposes active Native queue snapshots: actual channel/thread identity,
+shared access time converted from100ns units to microseconds, and the real
+wake-mask/changed-mask/internal-bit signal expression. Snapshot callbacks cannot
+mutate the queue list; errors stop publication and propagate to the coordinator.
+The Native service owns cross-client activity and canonical WINDOW resolution.
