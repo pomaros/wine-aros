@@ -1,0 +1,215 @@
+From ad13708e17121b323bc16be34ff19d80a8ad7eb0 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 00:58:33 +0100
+Subject: [PATCH] ntdll: Query native window rectangles across coordinate and
+ DPI spaces.
+
+---
+ dlls/ntdll/aros/server_desktop.c              | 69 +++++++++++++++++--
+ dlls/ntdll/aros/server_desktop.h              |  6 ++
+ dlls/ntdll/aros/tests/server-desktop-layout.c |  6 ++
+ dlls/ntdll/aros/tests/server_desktop.c        | 30 ++++++++
+ 4 files changed, 107 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index f919a99..5bd7efe 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -20,7 +20,8 @@ struct wine_aros_root_window {
+     struct wine_aros_desktop *desktop;
+     struct wine_aros_class *class;
+     uint64_t channel,instance,window_id,user_data;
+-    uint32_t tid,ex_style,dpi,paint_flags;
++    uint32_t tid,ex_style,dpi,paint_flags,monitor_dpi;
++    struct wine_aros_window_rect window_rect,client_rect;
+     int32_t is_unicode;unsigned linked,layered;
+     unsigned char *extra;uint32_t extra_size;
+ };
+@@ -97,7 +98,7 @@ static uint32_t new_root(struct wine_aros_desktop *d,uint32_t atom,uint32_t tid,
+     unsigned char payload[24]={0};put64(payload,view.id);put64(payload+8,view.offset);put(payload+16,0x12);
+     if(!status)status=wine_aros_shared_alloc(s->shared,payload,sizeof(payload),&w->slot);
+     if(!status) {
+-        w->desktop=d;w->dpi=0x12;w->is_unicode=1;w->pid=(uint32_t)s->threads->process_id;
++        w->desktop=d;w->dpi=0x12;w->is_unicode=1;w->monitor_dpi=96;w->pid=(uint32_t)s->threads->process_id;
+         status=wine_aros_user_alloc(s->users,w,w->slot,1,w->pid,tid,&w->handle);
+         if(!status) {
+             w->style=message?0x86000000u:0x96000000u;
+@@ -359,7 +360,7 @@ static uint32_t create_window(struct wine_aros_desktops *s,uint64_t channel,
+     if(status)return status;
+     struct wine_aros_root_window *w=calloc(1,sizeof(*w));
+     if(!w){wine_aros_class_release(s->classes,class);return NO_MEMORY;}
+-    w->is_unicode=1;w->class=class;w->parent=parent;w->owner=owner;w->channel=channel;w->tid=(uint32_t)caller->tid;
++    w->is_unicode=1;w->monitor_dpi=96;w->class=class;w->parent=parent;w->owner=owner;w->channel=channel;w->tid=(uint32_t)caller->tid;
+     w->pid=(uint32_t)s->threads->process_id;w->style=get(req+44);w->ex_style=get(req+48);w->instance=get64(req+32);
+     w->dpi=parent!=d->top?parent->dpi:((get(req+40)&15)==2?0x12:get(req+40));
+     w->extra_size=view.win_extra;
+@@ -429,19 +430,79 @@ static uint32_t window_info(struct wine_aros_desktops *s,unsigned op,const unsig
+     }
+     return 0;
+ }
++static struct wine_aros_root_window *known_window(struct wine_aros_desktops *s,uint32_t handle)
++{
++    struct wine_aros_root_info info;
++    return wine_aros_desktop_root_info(s,handle,&info)?wine_aros_user_get(s->users,handle,1,NULL):NULL;
++}
++uint32_t wine_aros_window_geometry(struct wine_aros_desktops *s,uint32_t handle,
++    const struct wine_aros_window_rect *window,const struct wine_aros_window_rect *client,uint32_t monitor_dpi)
++{
++    if(!window || !client || !monitor_dpi || window->right<window->left || window->bottom<window->top)return INVALID;
++    struct wine_aros_root_window *w=known_window(s,handle);if(!w)return 0xc0010578u;
++    w->window_rect=*window;w->client_rect=*client;w->monitor_dpi=monitor_dpi;return 0;
++}
++static void rect64(const struct wine_aros_window_rect *r,int64_t out[4])
++{out[0]=r->left;out[1]=r->top;out[2]=r->right;out[3]=r->bottom;}
++static void translate_rect(int64_t r[4],int64_t x,int64_t y)
++{r[0]+=x;r[2]+=x;r[1]+=y;r[3]+=y;}
++static void reflect_rect(int64_t r[4],const struct wine_aros_window_rect *bounds)
++{int64_t width=(int64_t)bounds->right-bounds->left,left=r[0];r[0]=width-r[2];r[2]=width-left;}
++static uint32_t window_rectangles(struct wine_aros_desktops *s,const unsigned char *req,unsigned char *reply)
++{
++    struct wine_aros_root_window *w=known_window(s,get(req+12));if(!w)return 0xc0010578u;
++    int64_t window[4],client[4];rect64(&w->window_rect,window);rect64(&w->client_rect,client);
++    switch(get(req+16)) {
++    case 0:
++        translate_rect(window,-(int64_t)w->client_rect.left,-(int64_t)w->client_rect.top);
++        translate_rect(client,-(int64_t)w->client_rect.left,-(int64_t)w->client_rect.top);
++        if(w->ex_style&0x400000)reflect_rect(window,&w->client_rect);break;
++    case 1:
++        translate_rect(window,-(int64_t)w->window_rect.left,-(int64_t)w->window_rect.top);
++        translate_rect(client,-(int64_t)w->window_rect.left,-(int64_t)w->window_rect.top);
++        if(w->ex_style&0x400000)reflect_rect(client,&w->window_rect);break;
++    case 2:
++        if(w->parent && (w->parent->ex_style&0x400000)){reflect_rect(window,&w->parent->client_rect);reflect_rect(client,&w->parent->client_rect);}break;
++    case 3:
++        for(struct wine_aros_root_window *p=w->parent;p && p!=w->desktop->top;p=p->parent) {
++            translate_rect(window,p->client_rect.left,p->client_rect.top);translate_rect(client,p->client_rect.left,p->client_rect.top);
++        }
++        break;
++    default:return INVALID;
++    }
++    struct wine_aros_root_window *top=w;
++    while(top->parent && top->parent!=w->desktop->top)top=top->parent;
++    uint32_t monitor=top->monitor_dpi,from=(w->dpi&15)==2?monitor:(w->dpi>>8)&0x1ff,to=get(req+20);
++    if(!from)from=monitor;if(!to)to=monitor;
++    if(!from || !to)return INVALID;
++    unsigned char staged[32];
++    for(unsigned i=0;i<8;++i) {
++        int64_t value=i<4?window[i]:client[i-4];
++        if(value<INT32_MIN || value>INT32_MAX)return 0xc0000095u;
++        if(from!=to) {
++            /* Signed64 intermediates give symmetric nearest rounding for
++             * negative/off-screen coordinates without unsigned wrap. */
++            value*=to;value+=value>=0?from/2:-(int64_t)(from/2);value/=(int64_t)from;
++        }
++        if(value<INT32_MIN || value>INT32_MAX)return 0xc0000095u;
++        put(staged+i*4,(uint32_t)(int32_t)value);
++    }
++    memcpy(reply+8,staged,sizeof(staged));return 0;
++}
+ uint32_t wine_aros_desktops_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,unsigned char *reply,size_t capacity,size_t *written)
+ {
+     struct wine_aros_desktops *s=opaque;
+     if(!s || !s->stations || s->failed || s->shared->poisoned || !channel || !req || !reply || !written || size<64 || capacity<64 || size-64>518 ||
+        get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
+     uint32_t op=get(req),status=0;size_t extra=0;
+-    if(op!=142 && op!=143 && op!=144 && (op<146 || op>148) && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
++    if(op!=142 && op!=143 && op!=144 && op!=156 && (op<146 || op>148) && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
+     memset(reply,0,64);
+     struct wine_aros_thread *thread=wine_aros_thread_by_channel(s->threads,channel);
+     if(!thread)status=0xc000000bu;
+     struct wine_aros_desktop_binding *caller=NULL;
+     if(!status)status=binding(s,wine_aros_thread_id(thread),&caller);
+     if(status)goto done;
++    if(op==156){status=size==64?window_rectangles(s,req,reply):INVALID;goto done;}
+     if(op>=146 && op<=148){status=size==64?window_info(s,op,req,reply):INVALID;goto done;}
+     if(op==142){status=create_window(s,channel,caller,req,size,reply);goto done;}
+     if(op==143) {
+diff --git a/dlls/ntdll/aros/server_desktop.h b/dlls/ntdll/aros/server_desktop.h
+index fc518d6..3a7e219 100644
+--- a/dlls/ntdll/aros/server_desktop.h
++++ b/dlls/ntdll/aros/server_desktop.h
+@@ -9,6 +9,7 @@
+ #include "server_user.h"
+ #define WINE_AROS_DESKTOP_BUSY 0x80000011u
+ struct wine_aros_desktop;
++struct wine_aros_desktops;
+ struct wine_aros_desktop_binding;
+ struct wine_aros_root_window;
+ struct wine_aros_root_info {
+@@ -16,6 +17,11 @@ struct wine_aros_root_info {
+     uint64_t id,offset;
+     uint32_t paint_flags,ex_style;
+ };
++struct wine_aros_window_rect {int32_t left,top,right,bottom;};
++/* Native geometry owner only: copied parent-coordinate state. This does not
++ * perform server155 placement, linking, invalidation or native presentation. */
++uint32_t wine_aros_window_geometry(struct wine_aros_desktops *,uint32_t handle,
++    const struct wine_aros_window_rect *,const struct wine_aros_window_rect *,uint32_t monitor_dpi);
+ struct wine_aros_desktops {
+     struct wine_aros_winstations *stations;
+     struct wine_aros_shared_objects *shared;
+diff --git a/dlls/ntdll/aros/tests/server-desktop-layout.c b/dlls/ntdll/aros/tests/server-desktop-layout.c
+index 058912f..44b95e6 100644
+--- a/dlls/ntdll/aros/tests/server-desktop-layout.c
++++ b/dlls/ntdll/aros/tests/server-desktop-layout.c
+@@ -40,3 +40,9 @@ _Static_assert(offsetof(struct init_window_info_request,style)==16 && offsetof(s
+ _Static_assert(offsetof(struct set_window_info_request,new_info)==24 && offsetof(struct set_window_info_reply,old_info)==8,"set metadata");
+ _Static_assert(GWL_STYLE==-16 && GWL_EXSTYLE==-20 && GWLP_ID==-12 && GWLP_HINSTANCE==-6 && GWLP_WNDPROC==-4 && GWLP_USERDATA==-21,"metadata indexes");
+ _Static_assert(ERROR_INVALID_INDEX==1413,"metadata bounds error");
++
++_Static_assert(REQ_get_window_rectangles==156,"rectangle query");
++_Static_assert(offsetof(struct get_window_rectangles_request,handle)==12 && offsetof(struct get_window_rectangles_request,relative)==16 && offsetof(struct get_window_rectangles_request,dpi)==20,"rectangle request");
++_Static_assert(offsetof(struct get_window_rectangles_reply,window)==8 && offsetof(struct get_window_rectangles_reply,client)==24,"rectangle reply");
++_Static_assert(sizeof(struct rectangle)==16 && sizeof(struct wine_aros_window_rect)==16,"rectangle storage");
++_Static_assert(COORDS_CLIENT==0 && COORDS_WINDOW==1 && COORDS_PARENT==2 && COORDS_SCREEN==3,"coordinate spaces");
+diff --git a/dlls/ntdll/aros/tests/server_desktop.c b/dlls/ntdll/aros/tests/server_desktop.c
+index 6de9ef1..cb7421c 100644
+--- a/dlls/ntdll/aros/tests/server_desktop.c
++++ b/dlls/ntdll/aros/tests/server_desktop.c
+@@ -126,6 +126,35 @@ static void metadata_checks(struct fixture *f,uint32_t window,uint32_t top)
+     assert(metadata_rpc(f,146,0,-16,0,0,reply)==0xc0010578u);
+     assert(!metadata_rpc(f,147,window,0xcf0000,0,1,reply));
+ }
++static uint32_t rectangle_rpc(struct fixture *f,uint32_t handle,unsigned relative,uint32_t dpi,unsigned char reply[640])
++{return rpc(f,0,11,156,handle,relative,dpi,0,NULL,reply);}
++static void expect_rect(const unsigned char *p,int32_t l,int32_t t,int32_t r,int32_t b)
++{assert((int32_t)get(p)==l && (int32_t)get(p+4)==t && (int32_t)get(p+8)==r && (int32_t)get(p+12)==b);}
++static void geometry_checks(struct fixture *f,uint32_t main,uint32_t child)
++{
++    unsigned char reply[640];struct wine_aros_window_rect wr={-100,20,100,120},cr={-90,40,85,110};
++    struct wine_aros_window_rect cw={5,6,45,46},cc={7,10,43,44};
++    assert(!wine_aros_window_geometry(&f->desktops,main,&wr,&cr,144));
++    assert(!wine_aros_window_geometry(&f->desktops,child,&cw,&cc,96));
++    assert(!rectangle_rpc(f,main,3,96,reply));expect_rect(reply+8,-100,20,100,120);expect_rect(reply+24,-90,40,85,110);
++    assert(!rectangle_rpc(f,main,0,96,reply));expect_rect(reply+8,-10,-20,190,80);expect_rect(reply+24,0,0,175,70);
++    assert(!rectangle_rpc(f,child,1,96,reply));expect_rect(reply+8,0,0,40,40);expect_rect(reply+24,2,4,38,38);
++    assert(!rectangle_rpc(f,child,3,96,reply));expect_rect(reply+8,-85,46,-45,86);expect_rect(reply+24,-83,50,-47,84);
++    assert(!rectangle_rpc(f,main,3,144,reply));expect_rect(reply+8,-150,30,150,180);
++    assert(!rectangle_rpc(f,main,3,0,reply));expect_rect(reply+8,-150,30,150,180);
++    assert(!metadata_rpc(f,148,main,-20,0,0x400000,reply));
++    assert(!rectangle_rpc(f,child,2,96,reply));expect_rect(reply+8,130,6,170,46);expect_rect(reply+24,132,10,168,44);
++    assert(!rectangle_rpc(f,main,0,96,reply));expect_rect(reply+8,-15,-20,185,80);
++    assert(!metadata_rpc(f,148,main,-20,0,0,reply));
++    assert(rectangle_rpc(f,main,4,96,reply)==0xc000000du);
++    struct wine_aros_window_rect invalid={2,0,1,1};
++    assert(wine_aros_window_geometry(&f->desktops,main,&invalid,&cr,144)==0xc000000du);
++    assert(!rectangle_rpc(f,main,3,96,reply));expect_rect(reply+8,-100,20,100,120);
++    struct wine_aros_window_rect large={INT32_MAX-1,0,INT32_MAX,1};
++    assert(!wine_aros_window_geometry(&f->desktops,main,&large,&large,144));
++    assert(rectangle_rpc(f,main,3,UINT32_MAX,reply)==0xc0000095u);expect_rect(reply+8,0,0,0,0);
++    assert(!wine_aros_window_geometry(&f->desktops,main,&wr,&cr,144));
++}
+ static void window_checks(void)
+ {
+     struct fixture f;init(&f);register_roots(&f);f.desktops.prepare_window_input=fixture_prepare_input;unsigned char reply[640],req[80]={0};size_t n=0;
+@@ -143,6 +172,7 @@ static void window_checks(void)
+     assert(window_request(&f,22,main,0,atom,0x40000000,reply)==0xc00000bbu);
+     assert(!window_request(&f,11,main,0,atom,0x40000000,reply));uint32_t child=get(reply+8);
+     assert(child && f.desktops.window_count==2 && get(reply+12)==main);
++    geometry_checks(&f,main,child);
+     assert(!window_request(&f,11,top,main,atom,0x80000000,reply));uint32_t owned=get(reply+8);
+     assert(get(reply+16)==main);
+     assert(window_request(&f,11,child,main,atom,0,reply)==0xc0000022u);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -163,3 +163,29 @@ the layered flag is removed. Creation currently produces unlinked records;
 linking, activation, actual paint delivery and native presentation have separate
 ownership and qualification requirements. Metadata changes do not manufacture
 painted pixels or messages.
+
+## Rectangle state and queries
+
+Server156 reads the native window/client rectangles in client, window, parent
+or screen coordinates. Storage starts empty at creation. A native geometry-owner
+API copies complete parent-coordinate rectangles and monitor DPI, validates
+ordered window bounds and preserves state on invalid inputs. This API is a
+foundation for the placement provider; it does not implement server155, linking,
+exposure, paint invalidation or presentation.
+
+Screen conversion accumulates ancestor client origins up to the desktop root.
+Client/window-relative queries remove their corresponding origin; RTL mirrors
+the opposite rectangle using Wine's client/window width rule. Parent-relative
+queries account for parent RTL. DPI follows the window awareness context and
+the top-level ancestor's monitor DPI; requested DPI0 uses that monitor's value.
+Intermediate arithmetic uses signed64 values and symmetric nearest rounding,
+including negative off-screen coordinates. Results outside signed32 coordinates
+return INTEGER_OVERFLOW with no partially copied geometry. This intentionally
+avoids wrapping arithmetic rather than exposing wrapped native coordinates.
+
+HOST tests populate native geometry and verify nonzero parent chains, negative
+coordinates, all four spaces, RTL,96-to144 scaling, default monitor DPI, invalid
+input preservation and overflow. Genuine Windows integration verifies the true
+initial empty rectangles through the copied server protocol. Nonzero Wine-driven
+placement, z-order/paint invalidation and native presentation require subsequent
+integration; empty initial reads are not an interactive-window qualification.

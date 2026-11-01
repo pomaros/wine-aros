@@ -731,3 +731,14 @@ inspected in pinned server/window.c get/init/set_window_info and extended-style
 helpers, plus protocol and Win32 index/error definitions. Native scalar/extra-byte
 storage extends the owned window records; no external patch imported and no
 upstream submission. Painting and activation are distinct subsequent providers.
+
+
+## Native window rectangle queries
+
+Patch0070 is John Knipper's LGPL-2.1-or-later backend extension. Coordinate,
+monitor-DPI and mirroring contracts inspected in pinned server/window.c
+get_window_rectangles/client_to_screen_rect/get_window_dpi and server/user.h.
+Native storage and checked signed64 arithmetic are original backend code;
+signed rounding/overflow refusal intentionally avoid wrapped coordinates.
+No external patch imported and no upstream submission. Server155 placement and
+nonzero Wine-driven geometry are separate from initial query qualification.

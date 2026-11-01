@@ -68,3 +68,4 @@
 0067-ntdll-aros-client-user-wire.patch
 0068-ntdll-aros-window-lifecycle.patch
 0069-ntdll-aros-window-metadata.patch
+0070-ntdll-aros-window-rectangles.patch
