@@ -1,0 +1,169 @@
+From 32b9ca40109c0adc63fcc0a37905aa577bfafce3 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 17:13:22 +0100
+Subject: [PATCH] ntdll: query actual thread object access and reference counts
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S      | 16 +++++++++++++
+ dlls/ntdll/aros/tests/thread-layout.c |  7 ++++++
+ dlls/ntdll/aros/tests/thread.c        | 30 +++++++++++++++++++++++-
+ dlls/ntdll/aros/thread.c              | 33 +++++++++++++++++++++++++++
+ dlls/ntdll/aros/thread.h              |  6 +++++
+ 5 files changed, 91 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 3dbf7ba9..abb268ea 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -557,8 +557,11 @@ __wine_aros_dispatcher:
+     str x10, [x20, #40]
+     b 6f
+ .Laros_not_terminate_thread:
++    cmp x8, #0x10 /* NtQueryObject: same scalar query/output shape */
++    b.eq .Laros_thread_query
+     cmp x8, #0x25 /* NtQueryInformationThread */
+     b.ne .Laros_not_thread_query
++.Laros_thread_query:
+     stp x2, x4, [sp, #48]
+     mov w10, w1
+     str x10, [x20, #40]
+@@ -1245,6 +1248,19 @@ __wine_aros_dispatcher:
+     b.eq .Laros_system_reply
+     b 4f
+ .Laros_not_process_info_reply:
++    cmp x8, #0x10
++    b.ne .Laros_not_object_query_reply
++    ldp x12, x13, [sp, #48]
++    ldr x10, [x20, #248]
++    cbz x10, .Laros_object_body
++    cbz x13, .Laros_object_body
++    ldr w10, [x20, #8]
++    str w10, [x13]
++.Laros_object_body:
++    cbnz w0, 4f
++    ldr x11, [x20, #16]
++    b .Laros_system_bytes
++.Laros_not_object_query_reply:
+     cmp x8, #0x25
+     b.ne .Laros_not_thread_query_reply
+     cbz w0, .Laros_system_reply
+diff --git a/dlls/ntdll/aros/tests/thread-layout.c b/dlls/ntdll/aros/tests/thread-layout.c
+index c7585a18..c08f9a7d 100644
+--- a/dlls/ntdll/aros/tests/thread-layout.c
++++ b/dlls/ntdll/aros/tests/thread-layout.c
+@@ -29,3 +29,10 @@ _Static_assert(SYNCHRONIZE==0x100000,"wait access");
+ _Static_assert(ThreadAmILastThread==12,"last-thread query class");
+ 
+ _Static_assert(THREAD_QUERY_LIMITED_INFORMATION==0x800,"limited query access");
++
++_Static_assert(ObjectBasicInformation==0,"object basic class");
++_Static_assert(sizeof(OBJECT_BASIC_INFORMATION)==56,"object basic size");
++_Static_assert(offsetof(OBJECT_BASIC_INFORMATION,GrantedAccess)==4,"object access");
++_Static_assert(offsetof(OBJECT_BASIC_INFORMATION,HandleCount)==8,"object handles");
++_Static_assert(offsetof(OBJECT_BASIC_INFORMATION,PointerCount)==12,"object references");
++_Static_assert(offsetof(OBJECT_BASIC_INFORMATION,CreateTime)==48,"object creation time");
+diff --git a/dlls/ntdll/aros/tests/thread.c b/dlls/ntdll/aros/tests/thread.c
+index 02198a96..e573610f 100644
+--- a/dlls/ntdll/aros/tests/thread.c
++++ b/dlls/ntdll/aros/tests/thread.c
+@@ -189,12 +189,40 @@ static void query_basic(void)
+ #undef QUERY_BASIC
+     puts("PASS basic thread query: actual exit records, provider scheduling metadata, self/retained handles, partial/null outputs and invalid ranges");
+ }
++static void query_object_basic(void)
++{
++    struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
++    struct wine_aros_thread *main=NULL,*child=NULL;uint64_t ignored=99,handle=0,p[32],q[32];
++    assert(wine_aros_threads_init(&threads,&handles,1));
++    assert(!wine_aros_thread_prepare(&threads,ALL,0,&main,&ignored) && !ignored);
++    assert(wine_aros_thread_bind(&threads,main,10,0x201000000));
++    assert(!wine_aros_thread_prepare(&threads,QUERY,1,&child,&handle));
++    assert(wine_aros_thread_bind(&threads,child,11,0x201020000));
++    uint64_t request[32]={3,0x10,1,0,UINT64_MAX-1,0,0x1000,56,0x2000};
++#define OBJECT_QUERY() do {memcpy(p,request,256);wine_aros_thread_object_query_dispatch(&threads,10,(void *)p);} while(0)
++    OBJECT_QUERY();assert(!p[0] && p[1]==56 && p[2]==56 && p[3]==(uint64_t)ALL<<32 && p[4]==UINT64_C(2)<<32 && p[31]==1);
++    for(unsigned i=5;i<10;++i)assert(!p[i]);
++    request[4]=handle;OBJECT_QUERY();assert(!p[0] && (p[3]>>32)==QUERY && p[4]==(UINT64_C(3)<<32|1));
++    OBJECT_QUERY();assert(!p[0] && p[4]==(UINT64_C(3)<<32|1));
++    memcpy(q,request,256);wine_aros_thread_object_query_dispatch(&threads,99,(void *)q);assert(q[0]==0xc0000008u && !q[1] && !q[2]);
++    request[7]=55;OBJECT_QUERY();assert(p[0]==0xc0000004u && !p[1] && !p[2] && p[31]==1);request[7]=56;
++    request[8]=UINT64_MAX;OBJECT_QUERY();assert(p[0]==0xc0000005u && !p[31]);request[8]=0x2000;
++    request[6]=UINT64_MAX-32;OBJECT_QUERY();assert(p[0]==0xc0000005u && !p[2]);request[6]=0x1000;
++    request[8]=0x1004;OBJECT_QUERY();assert(p[0]==0xc000000du && !p[2]);request[8]=0x2000;
++    request[5]=1;OBJECT_QUERY();assert(p[0]==0xc00000bbu && !p[2]);request[5]=0;
++    request[6]=0;OBJECT_QUERY();assert(p[0]==0xc0000005u && !p[2]);request[6]=0x1000;
++    assert(wine_aros_thread_finish(&threads,child,0));
++    OBJECT_QUERY();assert(!p[0] && (p[3]>>32)==QUERY && p[4]==(UINT64_C(2)<<32|1));
++    assert(!wine_aros_handle_close(&handles,handle));OBJECT_QUERY();assert(p[0]==0xc0000008u && !p[2]);
++    assert(wine_aros_thread_finish(&threads,main,0) && wine_aros_threads_destroy(&threads) && !handles.objects);
++#undef OBJECT_QUERY
++}
+ int main(void)
+ {
+     transport();
+     query_last();
+     terminate_self();
+-    query_basic();
++    query_basic();query_object_basic();
+     struct wine_aros_handles handles={0},foreign_handles={0};
+     struct wine_aros_threads threads={0},foreign={0};
+     struct wine_aros_events events={0};
+diff --git a/dlls/ntdll/aros/thread.c b/dlls/ntdll/aros/thread.c
+index 902147fc..412e0302 100644
+--- a/dlls/ntdll/aros/thread.c
++++ b/dlls/ntdll/aros/thread.c
+@@ -239,3 +239,36 @@ void wine_aros_thread_terminate_dispatch(struct wine_aros_threads *threads,uint6
+ done:
+     put(packet,status);
+ }
++
++void wine_aros_thread_object_query_dispatch(struct wine_aros_threads *threads,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t op=get(packet),id=get(packet+8),protocol=get(packet+16);
++    uint64_t handle=get(packet+32),cls=get(packet+40),output=get(packet+48);
++    uint64_t size=get(packet+56),length=get(packet+64);
++    struct wine_aros_thread *held=NULL,*thread;uint32_t status=0xc00000bbu,access;
++    memset(packet,0,256);
++    if(op!=3 || id!=0x10 || protocol!=1)goto done;
++    if(length && !range(length,4)){status=0xc0000005u;goto done;}
++    put(packet+248,1); /* safe to initialize optional ReturnLength, even on error */
++    if(cls)goto done;
++    if(size>UINT32_MAX){status=INVALID_PARAMETER;goto done;}
++    if(size<56){status=0xc0000004u;goto done;}
++    if(!range(output,56)){status=0xc0000005u;goto done;}
++    if(length && overlaps(output,56,length,4)){status=INVALID_PARAMETER;goto done;}
++    thread=wine_aros_thread_by_channel(threads,channel);
++    if(!thread){status=INVALID_HANDLE;goto done;}
++    if(handle==UINT64_MAX-1) {
++        if(thread->references==UINT32_MAX){status=NO_MEMORY;goto done;}
++        ++thread->references;held=thread;access=THREAD_ALL_ACCESS;
++    } else {
++        status=wine_aros_thread_acquire(threads,handle,0,&held);if(status)goto done;
++        thread=held;access=thread->access;
++    }
++    unsigned char data[56]={0};
++    unsigned handles=thread->handle && wine_aros_handle_get(threads->handles,thread->handle,WINE_AROS_THREAD)==thread;
++    put(data+4,access|((uint64_t)handles<<32));
++    put(data+12,thread->references);
++    put(packet+8,56);put(packet+16,56);memcpy(packet+24,data,56);status=0;
++done:
++    wine_aros_thread_release(held);put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/thread.h b/dlls/ntdll/aros/thread.h
+index eea6c793..9823d75b 100644
+--- a/dlls/ntdll/aros/thread.h
++++ b/dlls/ntdll/aros/thread.h
+@@ -81,4 +81,10 @@ void wine_aros_thread_query_dispatch(struct wine_aros_threads *,uint64_t caller_
+  * the controller must finish the registry member only after actual native join.
+  * Other-thread termination is unsupported; no premature signal/retirement. */
+ void wine_aros_thread_terminate_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
++
++/* Protocol1 NtQueryObject ObjectBasicInformation for actual thread objects.
++ * Scalars inwords4..8; reply word1=ULONG used length, word2=body bytes,
++ * bytes24..79=OBJECT_BASIC_INFORMATION. Word31 permits ReturnLength storage
++ * only after its numeric range is validated. Unknown callers/handles refused. */
++void wine_aros_thread_object_query_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

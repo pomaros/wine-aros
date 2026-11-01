@@ -1221,3 +1221,23 @@ c6a9ed26c4cba62614a36bc9779298e1ba95964c. Actual hybrid startup reaches the
 x64 fixture's two worker creations, then waits on the unsupported NtQueryObject
 used by translator ThreadTerm. This is not completed x64 console qualification.
 Evidence lives in wincompat-aros docs/desktop/streamed-read-evidence.json.
+
+
+## Thread object access query (patch113)
+
+Original LGPL-2.1-or-later AROS Wine backend work by John Knipper, against the
+locked Wine11.0 base; private downstream, no upstream submission. Independent
+QEMU/RSP capture confirms Box64EC ThreadTerm querying ObjectBasicInformation
+for the current Windows thread (pseudo-handle-2,class0,length56). The provider
+uses actual thread-table rights, public handle existence and retained reference
+counts. Pseudo-handle semantics and zero remaining fields follow the pinned
+ntdll/unix/file.c basic-info contract, not a fabricated all-access object.
+
+Source32b9ca40 passes HOST sanitizers, Windows layout, dispatcher assembly and
+AROS object checks. A first layout check failed because the fixture used
+CreationTime instead of Wine's CreateTime; corrected fresh check passes.
+Full113-patch replay matches treef4476c519d748b822c2ac2a68e766f5829cfc255.
+Actual x64 workers exit and stdout is written; initial runtime observation failed
+reading a stack past its mapped end during termination capture. Corrected
+bounded stack capture and final runtime verdict are tracked independently in
+wincompat-aros. No guest success is inferred from compilation or that failed run.

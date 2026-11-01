@@ -108,3 +108,22 @@ and copies min(requested length,48), matching pinned Wine. A null data pointer
 permits a length-only query; success alone updates optional ULONG ReturnLength.
 Query-limited access or stronger query-information access is required for public
 handles, including retained handles after exit. Self uses the trusted caller.
+
+
+## Thread object basic information
+
+NtQueryObject/ObjectBasicInformation is supplied for actual registered thread
+objects. Public handles report their stored access grant; the current-thread
+pseudo-handle resolves through the trusted caller channel and has Windows
+THREAD_ALL_ACCESS semantics. HandleCount reflects the existing public handle;
+PointerCount reflects retained references including the query lease. Exited
+objects remain queryable while a public handle retains them. No object or right
+is created by a query. Other object information classes are refused.
+
+The56-byte Windows layout is compile-checked against pinned headers. Other
+metadata fields are zero, matching the pinned Wine basic-info implementation.
+A short output reports INFO_LENGTH_MISMATCH. Body copies occur only on success;
+the optional ULONG ReturnLength is initialized only after its numeric range is
+validated, even on a later error. Invalid callers, stale/type-mismatched handles,
+invalid ranges and aliased outputs are refused. This is a thread-specific
+provider, not general object-type/name/security information support.
