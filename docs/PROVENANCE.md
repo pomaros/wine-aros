@@ -937,3 +937,12 @@ server/queue.c focus/active input ownership and server/window.c last-active popu
 history. Host tests retain shared-publication failure and typed window lifetime
 contracts. No external patch imported or upstream submission. Independent
 Windows fixture/Native routing are MIT in wincompat-aros.
+
+## Native driver event readiness
+
+Patch0091 is John Knipper's LGPL-2.1-or-later native adaptation of pinned Wine
+queue internal driver bits, retained level signaling and event-source rearming.
+The HOST fixture binds private QS_DRIVER definitions to server/queue.c and
+win32u/message.c and checks mask/status/paint separation. No external patch or
+upstream submission. Original event FIFO, Intuition ports, Windows probe and
+QMP test supervisor remain MIT in wincompat-aros.

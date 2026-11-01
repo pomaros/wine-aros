@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 John Knipper
 """Test thread queues, input ownership, actual native waits and retirement failures on HOST; optionally compile for AROS."""
-import argparse,hashlib,json,subprocess
+import argparse,hashlib,json,subprocess,re
 from pathlib import Path
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--wine',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
@@ -20,6 +20,11 @@ files.append(source/'dlls/ntdll/aros/waitable.h')
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 result={'result':'FAIL','scope':__doc__,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip(),'inputs':{str(f):sha(f) for f in files},'commands':[], 'tool_sha256':sha(Path(__file__).resolve()), 'host_compiler':subprocess.check_output(['clang','--version'],text=True).splitlines()[0]}
 result['nls_sha256']=sha(source/'nls/l_intl.nls')
+result['driver_constant_sources']={}
+for relative in ['server/queue.c','dlls/win32u/message.c']:
+ f=source/relative
+ if not re.search(r'#define\s+QS_DRIVER\s+0x80000000\b',f.read_text()):p.error('changed private QS_DRIVER constant: '+relative)
+ result['driver_constant_sources'][relative]=sha(f)
 result['wine_headers']={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}
 result['windows_compiler_sha256']=sha(a.windows_clang.resolve())
 out.mkdir(parents=True)
@@ -37,7 +42,7 @@ try:
   (out/f'step-{i}.log').write_text(run.stdout+run.stderr)
   result['commands'].append({'argv':cmd,'exit':run.returncode})
   if run.returncode or run.stderr:raise RuntimeError(f'step {i} failed or emitted diagnostics')
-  if i==1 and run.stdout.count('PASS ')!=7:raise RuntimeError('missing workload markers')
+  if i==1 and run.stdout.count('PASS ')!=8:raise RuntimeError('missing workload markers')
  if result['wine_headers']!={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}:raise RuntimeError('headers changed')
  if result['inputs']!={str(f):sha(f) for f in files}:raise RuntimeError('inputs changed')
  result['test_sha256']=sha(out/'test')

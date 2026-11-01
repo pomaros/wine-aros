@@ -137,3 +137,12 @@ selected HWND on its owner chain; window-info last_active falls back to the
 queried window after a recorded popup's destruction. Publication errors poison
 the provider. Foreground selection, input attachment and hardware event delivery
 are separate from these operations; no focus messages are fabricated here.
+
+## Native driver readiness
+
+The serialized native producer uses wine_aros_queue_driver to publish its actual
+readiness as QS_DRIVER in internal_bits. The retained queue wait handle remains
+signaled while any internal source is pending, independently of public masks.
+Clearing driver readiness preserves public producers. poll_events/rearm reflects
+a still-ready registered native source instead of a Unix fd. This is driver
+notification, separate from MSG_HARDWARE construction/acceptance and key state.

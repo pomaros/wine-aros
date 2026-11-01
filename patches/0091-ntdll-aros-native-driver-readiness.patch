@@ -1,0 +1,134 @@
+From a314e7886311b9c4071a1448aa0786698dbba6df Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 04:59:39 +0100
+Subject: [PATCH] Wake Wine queues from owned native driver event sources
+
+---
+ dlls/ntdll/aros/server_queue.c              | 22 +++++++++++++++-----
+ dlls/ntdll/aros/server_queue.h              |  2 ++
+ dlls/ntdll/aros/tests/server-queue-layout.c |  2 ++
+ dlls/ntdll/aros/tests/server_queue.c        | 23 ++++++++++++++++++++-
+ 4 files changed, 43 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_queue.c b/dlls/ntdll/aros/server_queue.c
+index 7e150bb3..d42af14f 100644
+--- a/dlls/ntdll/aros/server_queue.c
++++ b/dlls/ntdll/aros/server_queue.c
+@@ -23,7 +23,7 @@ struct wine_aros_queue {
+     struct wine_aros_shared_slot *queue,*input;
+     struct wine_aros_event *event;
+     uint64_t channel,tid;
+-    unsigned refs,active,paint_count;
++    unsigned refs,active,paint_count,driver_source,driver_ready;
+     struct posted_message *posted,**tail;
+     unsigned hotkeys,quit;
+     uint32_t exit_code;
+@@ -165,7 +165,7 @@ uint32_t wine_aros_queue_bits(struct wine_aros_queues *s,uint64_t channel,uint32
+     put(data+12,(get(data+12)|set)&~clear);put(data+20,(get(data+20)|set)&~clear);
+     if(!wine_aros_shared_update(store(s),q->queue,data,sizeof(data)))return 0xc0000001u;
+     memcpy(q->payload,data,sizeof(data));
+-    wine_aros_event_signal(q->event,!!((get(data+12)&get(data+8))|(get(data+20)&get(data+16))));return 0;
++    wine_aros_event_signal(q->event,!!((get(data+12)&get(data+8))|(get(data+20)&get(data+16))|get(data+24)));return 0;
+ }
+ static void locator(unsigned char *reply,const struct wine_aros_shared_slot *slot)
+ {put64(reply+8,slot->id);put64(reply+16,slot->offset);}
+@@ -177,7 +177,16 @@ static uint32_t queue_publish(struct wine_aros_queue *q,const unsigned char data
+     if(s->failed || store(s)->poisoned || !wine_aros_shared_update(store(s),q->queue,data,QUEUE_BYTES))
+         {s->failed=1;store(s)->poisoned=1;return 0xc0000001u;}
+     memcpy(q->payload,data,QUEUE_BYTES);
+-    wine_aros_event_signal(q->event,!!((get(data+12)&get(data+8))|(get(data+20)&get(data+16))));return 0;
++    wine_aros_event_signal(q->event,!!((get(data+12)&get(data+8))|(get(data+20)&get(data+16))|get(data+24)));return 0;
++}
++uint32_t wine_aros_queue_driver(struct wine_aros_queues *s,uint64_t channel,unsigned ready)
++{
++    if(!s || !s->desktops || s->failed || store(s)->poisoned || ready>1)return INVALID;
++    struct wine_aros_queue *q=find(s,channel);if(!q)return BAD_HANDLE;
++    unsigned char data[QUEUE_BYTES];memcpy(data,q->payload,sizeof(data));
++    put(data+24,ready?(get(data+24)|0x80000000u):(get(data+24)&~0x80000000u));
++    uint32_t status=queue_publish(q,data);
++    if(!status){q->driver_source=1;q->driver_ready=ready;}return status;
+ }
+ static void clear_posted_bits(unsigned char *data,int any,int hotkeys)
+ {
+@@ -407,7 +416,10 @@ uint32_t wine_aros_queues_execute(void *opaque,uint64_t channel,const unsigned c
+         }
+     } else {
+         unsigned char data[QUEUE_BYTES];memcpy(data,q->payload,sizeof(data));
+-        if(op==116 && get(req+20))goto done; /* no queue FD registered */
++        if(op==116 && get(req+20)) {
++            if(!q->driver_source)goto done; /* no admitted native source */
++            put(data+24,q->driver_ready?(get(data+24)|0x80000000u):(get(data+24)&~0x80000000u));
++        }
+         put(reply+8,get(data+12));put(reply+12,get(data+20));
+         if(op==116) {
+             uint64_t now;status=timestamp(s,&now);if(status)goto done;put64(data,now);
+@@ -417,7 +429,7 @@ uint32_t wine_aros_queues_execute(void *opaque,uint64_t channel,const unsigned c
+         if(!wine_aros_shared_update(store(s),q->queue,data,sizeof(data)))status=0xc0000001u;
+         else {
+             memcpy(q->payload,data,sizeof(data));
+-            wine_aros_event_signal(q->event,!!((get(data+12)&get(data+8))|(get(data+20)&get(data+16))));
++            wine_aros_event_signal(q->event,!!((get(data+12)&get(data+8))|(get(data+20)&get(data+16))|get(data+24)));
+         }
+     }
+ done:put(reply,status);*written=64;return 0;
+diff --git a/dlls/ntdll/aros/server_queue.h b/dlls/ntdll/aros/server_queue.h
+index 0005955d..b218a939 100644
+--- a/dlls/ntdll/aros/server_queue.h
++++ b/dlls/ntdll/aros/server_queue.h
+@@ -23,5 +23,7 @@ uint32_t wine_aros_queue_wait(void *,uint64_t,struct wine_aros_waitable *);
+ /* Serialized native producer bookkeeping; callers must own the actual source
+  * of these bits. This does not enqueue or manufacture a Windows message. */
+ uint32_t wine_aros_queue_bits(struct wine_aros_queues *,uint64_t channel,uint32_t set,uint32_t clear);
++/* Native driver event-source readiness, independent of public queue masks. */
++uint32_t wine_aros_queue_driver(struct wine_aros_queues *,uint64_t channel,unsigned ready);
+ uint32_t wine_aros_queues_execute(void *,uint64_t,const unsigned char *,size_t,unsigned char *,size_t,size_t *);
+ #endif
+diff --git a/dlls/ntdll/aros/tests/server-queue-layout.c b/dlls/ntdll/aros/tests/server-queue-layout.c
+index c566d0c3..b32d1484 100644
+--- a/dlls/ntdll/aros/tests/server-queue-layout.c
++++ b/dlls/ntdll/aros/tests/server-queue-layout.c
+@@ -35,3 +35,5 @@ _Static_assert(REQ_set_focus_window==193 && REQ_set_active_window==194,"focus/ac
+ _Static_assert(offsetof(struct set_focus_window_request,handle)==12 && offsetof(struct set_active_window_request,handle)==12,"focus/active request");
+ _Static_assert(offsetof(struct set_focus_window_reply,previous)==8 && offsetof(struct set_active_window_reply,previous)==8,"focus/active reply");
+ _Static_assert(offsetof(input_shm_t,active)==4 && offsetof(input_shm_t,focus)==8 && offsetof(input_shm_t,capture)==12,"input ownership layout");
++
++_Static_assert(offsetof(queue_shm_t,internal_bits)==24,"native driver readiness layout");
+diff --git a/dlls/ntdll/aros/tests/server_queue.c b/dlls/ntdll/aros/tests/server_queue.c
+index 63b550c3..8db36866 100644
+--- a/dlls/ntdll/aros/tests/server_queue.c
++++ b/dlls/ntdll/aros/tests/server_queue.c
+@@ -211,9 +211,30 @@ static void focus_active_checks(void)
+     }
+     puts("PASS focus/active: canonical handles, independent state, foreign-thread refusal, owner popup history, destruction cleanup and six publication failures");
+ }
++static void driver_checks(void)
++{
++    struct fixture f;init(&f);unsigned char out[640];uint32_t desktop=create(&f,"Default",out);
++    assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,out));
++    struct wine_aros_queues q={0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
++    assert(!qr(&q,11,114,0,0,0,out));uint64_t offset=get64(out+16);
++    assert(!qr(&q,11,113,0,0,0,out));uint64_t handle=get(out+8);
++    struct wine_aros_waitable ref;assert(!wine_aros_queue_wait(&q,handle,&ref));
++    assert(ref.probe(ref.object,11,0)==0x103u);
++    assert(!wine_aros_queue_driver(&q,11,1));
++    assert(get(memory+offset+16+24)==0x80000000u && !get(memory+offset+16+12) && !get(memory+offset+16+20));
++    assert(ref.probe(ref.object,11,0)==0 && ref.commit(ref.object,11)==0 && ref.probe(ref.object,11,0)==0);
++    assert(!qr(&q,11,117,~0u,0,0,out) && !get(out+8) && !get(out+12));
++    assert(!qr(&q,11,116,0x20,0x20,1,out));assert(get(memory+offset+16+8)==0x20 && get(memory+offset+16+24)==0x80000000u);
++    assert(!wine_aros_queue_driver(&q,11,0) && !get(memory+offset+16+24) && ref.probe(ref.object,11,0)==0x103u);
++    assert(!wine_aros_queue_bits(&q,11,0x20,0));assert(!wine_aros_queue_driver(&q,11,1));
++    assert(!wine_aros_queue_driver(&q,11,0) && ref.probe(ref.object,11,0)==0); /* paint remains */
++    assert(!wine_aros_queue_bits(&q,11,0,0x20));ref.release(ref.object);
++    assert(!wine_aros_handle_close(&f.handles,handle));assert(wine_aros_queues_destroy(&q));finish(&f,1);
++    puts("PASS driver readiness: internal-only level wake, masks/status separation, rearm, independent paint source and retained wait handle");
++}
+ int main(int argc,char **argv)
+ {
+-    assert(argc==2);nls_path=argv[1];focus_active_checks();caret_checks();message_checks();paint_delivery_checks();struct fixture f;init(&f);
++    assert(argc==2);nls_path=argv[1];driver_checks();focus_active_checks();caret_checks();message_checks();paint_delivery_checks();struct fixture f;init(&f);
+     unsigned char out[640];uint32_t a=create(&f,"Default",out);assert(!rpc(&f,0,11,183,a,0,0,0,NULL,out));
+     struct wine_aros_queues q={0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
+     assert(!qr(&q,11,117,0,0,0,out) && !q.live);
+-- 
+2.54.0 (Apple Git-157)
+
