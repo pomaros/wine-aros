@@ -1,0 +1,380 @@
+From 918debb72d76bf804a8a65f7be3716b16c42146d Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 18:22:34 +0100
+Subject: [PATCH] win32u: query current Native identity for foreign USER
+ handles
+
+---
+ dlls/ntdll/aros/server_user.c              | 17 ++++++++++++--
+ dlls/ntdll/aros/server_user.h              |  3 +++
+ dlls/ntdll/aros/tests/server-user-layout.c |  8 +++++++
+ dlls/ntdll/aros/tests/server_user.c        | 11 +++++++++
+ dlls/ntdll/aros/tests/user-provider.h      | 17 ++++++++++++--
+ dlls/win32u/window.c                       | 26 ++++++++++++++++++++++
+ include/wine/server_protocol.h             | 23 ++++++++++++++++++-
+ server/protocol.def                        | 12 ++++++++++
+ server/request_handlers.h                  | 10 +++++++++
+ server/request_trace.h                     | 17 ++++++++++++++
+ server/user.c                              | 15 +++++++++++++
+ 11 files changed, 154 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_user.c b/dlls/ntdll/aros/server_user.c
+index ce576b9c..13211da3 100644
+--- a/dlls/ntdll/aros/server_user.c
++++ b/dlls/ntdll/aros/server_user.c
+@@ -32,7 +32,7 @@ static int write_entry(struct wine_aros_users *s,uint64_t offset,const void *p,s
+ int wine_aros_users_init(struct wine_aros_users *s,struct wine_aros_shared_objects *shared,const struct wine_aros_user_ops *ops)
+ {
+     if(!s || s->shared || s->entries || s->count || s->live || s->clients || !shared ||
+-       !ops || !ops->allocate || !ops->release || !shared->write || shared->poisoned ||
++       !ops || !ops->allocate || !ops->release || !ops->query || !shared->write || shared->poisoned ||
+        shared->extent<WINE_AROS_SESSION_HEADER_SIZE)return 0;
+     s->shared=shared;s->ops=*ops;return 1;
+ }
+@@ -147,7 +147,20 @@ uint32_t wine_aros_user_client_execute(struct wine_aros_users *s,uint32_t pid,ui
+        size!=64 || capacity!=64 || get32(req+4) || get32(req+8))return INVALID;
+     uint32_t op=get32(req),status,h=0;
+     uint16_t type=(uint16_t)(req[12]|((uint16_t)req[13]<<8));
+-    if(op!=277 && op!=278)return 0xc00000bbu;
++    if(op!=277 && op!=278 && op!=WINE_AROS_USER_QUERY)return 0xc00000bbu;
++    if(s->shared->poisoned)return IO_ERROR;
++    if(op==WINE_AROS_USER_QUERY) {
++        uint32_t requested=get32(req+16);
++        if(requested>65535)return INVALID;
++        struct wine_aros_user_identity identity={0};
++        status=s->ops.query(s->ops.opaque,get32(req+12),(uint16_t)requested,&identity);
++        memset(reply,0,64);put32(reply,status);
++        if(!status) {
++            put32(reply+8,identity.handle);put32(reply+12,identity.pid);
++            put32(reply+16,identity.tid);put32(reply+20,identity.type);
++        }
++        *written=64;return 0;
++    }
+     memset(reply,0,64);
+     if(op==277){status=wine_aros_user_client_alloc(s,type,pid,tid,&h);if(!status)put32(reply+8,h);}
+     else status=wine_aros_user_client_free(s,get32(req+16),type);
+diff --git a/dlls/ntdll/aros/server_user.h b/dlls/ntdll/aros/server_user.h
+index 7999cbc4..01dfcd7f 100644
+--- a/dlls/ntdll/aros/server_user.h
++++ b/dlls/ntdll/aros/server_user.h
+@@ -7,10 +7,13 @@
+ #define WINE_AROS_USER_MAX 32744u
+ #define WINE_AROS_USER_ENTRY_SIZE 32u
+ struct wine_aros_user_entry;
++#define WINE_AROS_USER_QUERY 306u
++struct wine_aros_user_identity {uint32_t handle,pid,tid,type;};
+ struct wine_aros_user_ops {
+     void *opaque;
+     uint32_t (*allocate)(void *,uint16_t,uint32_t,uint32_t,uint32_t *);
+     uint32_t (*release)(void *,uint32_t);
++    uint32_t (*query)(void *,uint32_t,uint16_t,struct wine_aros_user_identity *);
+ };
+ struct wine_aros_users {
+     struct wine_aros_shared_objects *shared;
+diff --git a/dlls/ntdll/aros/tests/server-user-layout.c b/dlls/ntdll/aros/tests/server-user-layout.c
+index 11202762..af35faf2 100644
+--- a/dlls/ntdll/aros/tests/server-user-layout.c
++++ b/dlls/ntdll/aros/tests/server-user-layout.c
+@@ -28,3 +28,11 @@ _Static_assert(offsetof(struct free_user_handle_request,type)==12,"free type");
+ _Static_assert(offsetof(struct free_user_handle_request,handle)==16,"free handle");
+ _Static_assert(NTUSER_OBJ_MENU==2 && NTUSER_OBJ_ICON==3 && NTUSER_OBJ_WINPOS==4 &&
+  NTUSER_OBJ_ACCEL==8 && NTUSER_OBJ_IMC==17 && NTUSER_OBJ_HOOK==15,"client types");
++
++_Static_assert(REQ_get_user_handle_info==WINE_AROS_USER_QUERY,"identity opcode");
++_Static_assert(offsetof(struct get_user_handle_info_request,handle)==12,"identity handle");
++_Static_assert(offsetof(struct get_user_handle_info_request,type)==16,"identity type");
++_Static_assert(offsetof(struct get_user_handle_info_reply,handle)==8,"identity full");
++_Static_assert(offsetof(struct get_user_handle_info_reply,pid)==12,"identity pid");
++_Static_assert(offsetof(struct get_user_handle_info_reply,tid)==16,"identity tid");
++_Static_assert(offsetof(struct get_user_handle_info_reply,type)==20,"identity type");
+diff --git a/dlls/ntdll/aros/tests/server_user.c b/dlls/ntdll/aros/tests/server_user.c
+index 946b562a..c50c2b70 100644
+--- a/dlls/ntdll/aros/tests/server_user.c
++++ b/dlls/ntdll/aros/tests/server_user.c
+@@ -41,7 +41,18 @@ static void provider_contract(void)
+     assert(!wine_aros_user_alloc(&ua,&owner,NULL,1,101,1001,&ha));
+     assert(!wine_aros_user_alloc(&ub,&owner,NULL,1,102,1002,&hb));
+     assert(ha!=hb && !wine_aros_user_get(&ua,hb,1,NULL) && !wine_aros_user_get(&ub,ha,1,NULL));
++    unsigned char query[64]={0},reply[64];size_t written=0;
++    query[0]=WINE_AROS_USER_QUERY&255;query[1]=WINE_AROS_USER_QUERY>>8;
++    for(unsigned i=0;i<4;++i)query[12+i]=(unsigned char)(ha>>(8*i));
++    query[16]=1;
++    assert(!wine_aros_user_client_execute(&ub,102,1002,query,64,reply,64,&written));
++    assert(written==64 && !get64(reply) && (uint32_t)get64(reply+8)==ha);
++    assert((uint32_t)(get64(reply+8)>>32)==101 && (uint32_t)get64(reply+16)==1001);
++    assert((uint32_t)(get64(reply+16)>>32)==1);
++    for(unsigned i=24;i<64;++i)assert(!reply[i]);
+     assert(!wine_aros_user_free(&ua,ha,1));
++    assert(!wine_aros_user_client_execute(&ub,102,1002,query,64,reply,64,&written));
++    assert((uint32_t)get64(reply)==0xc0000008u && !get64(reply+8) && !get64(reply+16));
+     assert(!wine_aros_user_alloc(&ub,&owner,NULL,1,102,1002,&out) && out!=ha);
+     assert(wine_aros_users_destroy(&ua) && wine_aros_users_destroy(&ub));
+     assert(!a.provider.live && wine_aros_shared_destroy(&sa) && wine_aros_shared_destroy(&sb));
+diff --git a/dlls/ntdll/aros/tests/user-provider.h b/dlls/ntdll/aros/tests/user-provider.h
+index c0ac24f2..181440be 100644
+--- a/dlls/ntdll/aros/tests/user-provider.h
++++ b/dlls/ntdll/aros/tests/user-provider.h
+@@ -6,15 +6,18 @@
+ struct test_user_provider {
+     uint16_t generation[WINE_AROS_USER_MAX];
+     unsigned char used[WINE_AROS_USER_MAX];
++    uint32_t pid[WINE_AROS_USER_MAX],tid[WINE_AROS_USER_MAX];
++    uint16_t type[WINE_AROS_USER_MAX];
+     unsigned live;
+     uint32_t allocate_status,release_status;
+ };
+ static uint32_t test_user_allocate(void *opaque,uint16_t type,uint32_t pid,uint32_t tid,uint32_t *out)
+ {
+-    struct test_user_provider *p=opaque;(void)type;(void)pid;(void)tid;
++    struct test_user_provider *p=opaque;
+     if(p->allocate_status)return p->allocate_status;
+     for(unsigned i=0;i<WINE_AROS_USER_MAX;++i)if(!p->used[i] && p->generation[i]<65534) {
+         ++p->generation[i];p->used[i]=1;++p->live;
++        p->pid[i]=pid;p->tid[i]=tid;p->type[i]=type;
+         *out=((uint32_t)p->generation[i]<<16)|(WINE_AROS_USER_FIRST+i*2);return 0;
+     }
+     return 0xc0000017u;
+@@ -29,11 +32,21 @@ static uint32_t test_user_release(void *opaque,uint32_t handle)
+     if(i>=WINE_AROS_USER_MAX || !p->used[i] || p->generation[i]!=(handle>>16))return 0xc0000008u;
+     p->used[i]=0;--p->live;return 0;
+ }
++static uint32_t test_user_query(void *opaque,uint32_t handle,uint16_t type,struct wine_aros_user_identity *out)
++{
++    struct test_user_provider *p=opaque;unsigned low=handle&65535,generation=handle>>16;
++    if(low<WINE_AROS_USER_FIRST)return 0xc0000008u;
++    unsigned i=(low-WINE_AROS_USER_FIRST)/2;
++    if(i>=WINE_AROS_USER_MAX || !p->used[i] || (type && type!=p->type[i]) ||
++       (generation && generation!=65535 && generation!=p->generation[i]))return 0xc0000008u;
++    *out=(struct wine_aros_user_identity){((uint32_t)p->generation[i]<<16)|(WINE_AROS_USER_FIRST+i*2),p->pid[i],p->tid[i],p->type[i]};
++    return 0;
++}
+ static int test_user_setup(struct wine_aros_users *users,struct wine_aros_shared_objects *shared,
+                            struct test_user_provider *provider)
+ {
+     memset(provider,0,sizeof(*provider));
+-    struct wine_aros_user_ops ops={provider,test_user_allocate,test_user_release};
++    struct wine_aros_user_ops ops={provider,test_user_allocate,test_user_release,test_user_query};
+     return wine_aros_users_init(users,shared,&ops);
+ }
+ #endif
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 83b6a482..0dbd5cbb 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -133,7 +133,33 @@ static BOOL get_user_entry( HANDLE handle, unsigned short type, struct user_entr
+     WORD index = USER_HANDLE_TO_INDEX( handle );
+ 
+     if (index >= MAX_USER_HANDLES) return FALSE;
++#ifdef WINE_AROS_GUEST
++    /* Revalidate foreign identity instead of retaining a process-local mirror. */
++    if (!read_acquire_user_entry( handle, type, entries + index, entry ) ||
++        entry->pid != GetCurrentProcessId())
++    {
++        BOOL ret = FALSE;
++        SERVER_START_REQ( get_user_handle_info )
++        {
++            req->handle = wine_server_user_handle( handle );
++            req->type = type;
++            if (!wine_server_call( req ))
++            {
++                memset( entry, 0, sizeof(*entry) );
++                entry->pid = reply->pid;
++                entry->tid = reply->tid;
++                entry->type = reply->type;
++                entry->generation = reply->handle >> 16;
++                *full = wine_server_ptr_handle( reply->handle );
++                ret = TRUE;
++            }
++        }
++        SERVER_END_REQ;
++        return ret;
++    }
++#else
+     if (!read_acquire_user_entry( handle, type, entries + index, entry )) return FALSE;
++#endif
+     *full = USER_HANDLE_FROM_INDEX( index, entry->generation );
+     return TRUE;
+ }
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index dc1ceeb1..59680cfa 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -6159,6 +6159,24 @@ struct d3dkmt_mutex_release_reply
+ };
+ 
+ 
++
++struct get_user_handle_info_request
++{
++    struct request_header __header;
++    user_handle_t       handle;
++    unsigned int        type;
++    char __pad_20[4];
++};
++struct get_user_handle_info_reply
++{
++    struct reply_header __header;
++    user_handle_t       handle;
++    unsigned int        pid;
++    unsigned int        tid;
++    unsigned int        type;
++};
++
++
+ enum request
+ {
+     REQ_new_process,
+@@ -6467,6 +6485,7 @@ enum request
+     REQ_d3dkmt_object_open_name,
+     REQ_d3dkmt_mutex_acquire,
+     REQ_d3dkmt_mutex_release,
++    REQ_get_user_handle_info,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -6780,6 +6799,7 @@ union generic_request
+     struct d3dkmt_object_open_name_request d3dkmt_object_open_name_request;
+     struct d3dkmt_mutex_acquire_request d3dkmt_mutex_acquire_request;
+     struct d3dkmt_mutex_release_request d3dkmt_mutex_release_request;
++    struct get_user_handle_info_request get_user_handle_info_request;
+ };
+ union generic_reply
+ {
+@@ -7091,8 +7111,9 @@ union generic_reply
+     struct d3dkmt_object_open_name_reply d3dkmt_object_open_name_reply;
+     struct d3dkmt_mutex_acquire_reply d3dkmt_mutex_acquire_reply;
+     struct d3dkmt_mutex_release_reply d3dkmt_mutex_release_reply;
++    struct get_user_handle_info_reply get_user_handle_info_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 930
++#define SERVER_PROTOCOL_VERSION 931
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/protocol.def b/server/protocol.def
+index 0ac64297..760c5c8f 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4271,3 +4271,15 @@ enum inproc_sync_type
+     data_size_t         runtime_size;   /* size of client runtime data */
+     VARARG(runtime,bytes);              /* client runtime data */
+ @END
++
++
++/* Query current scalar USER identity without exposing shared object locators. */
++@REQ(get_user_handle_info)
++    user_handle_t       handle;
++    unsigned int        type;
++@REPLY
++    user_handle_t       handle;
++    unsigned int        pid;
++    unsigned int        tid;
++    unsigned int        type;
++@END
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index 42eb7dae..c0455333 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -313,6 +313,7 @@ DECL_HANDLER(d3dkmt_share_objects);
+ DECL_HANDLER(d3dkmt_object_open_name);
+ DECL_HANDLER(d3dkmt_mutex_acquire);
+ DECL_HANDLER(d3dkmt_mutex_release);
++DECL_HANDLER(get_user_handle_info);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -623,6 +624,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_d3dkmt_object_open_name,
+     (req_handler)req_d3dkmt_mutex_acquire,
+     (req_handler)req_d3dkmt_mutex_release,
++    (req_handler)req_get_user_handle_info,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -2373,3 +2375,11 @@ C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, key_value) == 20 );
+ C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, fence_value) == 24 );
+ C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, runtime_size) == 32 );
+ C_ASSERT( sizeof(struct d3dkmt_mutex_release_request) == 40 );
++C_ASSERT( offsetof(struct get_user_handle_info_request, handle) == 12 );
++C_ASSERT( offsetof(struct get_user_handle_info_request, type) == 16 );
++C_ASSERT( sizeof(struct get_user_handle_info_request) == 24 );
++C_ASSERT( offsetof(struct get_user_handle_info_reply, handle) == 8 );
++C_ASSERT( offsetof(struct get_user_handle_info_reply, pid) == 12 );
++C_ASSERT( offsetof(struct get_user_handle_info_reply, tid) == 16 );
++C_ASSERT( offsetof(struct get_user_handle_info_reply, type) == 20 );
++C_ASSERT( sizeof(struct get_user_handle_info_reply) == 24 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index ec36688c..dcba90f9 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -3508,6 +3508,20 @@ static void dump_d3dkmt_mutex_release_request( const struct d3dkmt_mutex_release
+     dump_varargs_bytes( ", runtime=", cur_size );
+ }
+ 
++static void dump_get_user_handle_info_request( const struct get_user_handle_info_request *req )
++{
++    fprintf( stderr, " handle=%08x", req->handle );
++    fprintf( stderr, ", type=%08x", req->type );
++}
++
++static void dump_get_user_handle_info_reply( const struct get_user_handle_info_reply *req )
++{
++    fprintf( stderr, " handle=%08x", req->handle );
++    fprintf( stderr, ", pid=%08x", req->pid );
++    fprintf( stderr, ", tid=%08x", req->tid );
++    fprintf( stderr, ", type=%08x", req->type );
++}
++
+ typedef void (*dump_func)( const void *req );
+ 
+ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -3818,6 +3832,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_d3dkmt_object_open_name_request,
+     (dump_func)dump_d3dkmt_mutex_acquire_request,
+     (dump_func)dump_d3dkmt_mutex_release_request,
++    (dump_func)dump_get_user_handle_info_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -4128,6 +4143,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_d3dkmt_object_open_name_reply,
+     (dump_func)dump_d3dkmt_mutex_acquire_reply,
+     NULL,
++    (dump_func)dump_get_user_handle_info_reply,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4438,6 +4454,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "d3dkmt_object_open_name",
+     "d3dkmt_mutex_acquire",
+     "d3dkmt_mutex_release",
++    "get_user_handle_info",
+ };
+ 
+ static const struct
+diff --git a/server/user.c b/server/user.c
+index a4a06455..524e602f 100644
+--- a/server/user.c
++++ b/server/user.c
+@@ -236,3 +236,18 @@ DECL_HANDLER(free_user_handle)
+     else
+         set_error( STATUS_INVALID_HANDLE );
+ }
++
++/* Copy current USER identity for clients without a local shared entry. */
++DECL_HANDLER(get_user_handle_info)
++{
++    user_entry_t *entry = handle_to_entry( req->handle );
++    if (!entry || (req->type && entry->type != req->type))
++    {
++        set_error( STATUS_INVALID_HANDLE );
++        return;
++    }
++    reply->handle = entry_to_handle( entry );
++    reply->pid = entry->pid;
++    reply->tid = entry->tid;
++    reply->type = entry->type;
++}
+-- 
+2.54.0 (Apple Git-157)
+

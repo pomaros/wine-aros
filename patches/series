@@ -114,3 +114,4 @@
 0113-ntdll-aros-thread-object-basic-info.patch
 0114-ntdll-aros-native-global-thread-identities.patch
 0115-ntdll-aros-shared-native-user-provider.patch
+0116-win32u-aros-fresh-user-identity-query.patch

@@ -74,3 +74,21 @@ payload. The controller resolves the caller's thread identity from its native
 channel registry before dispatch; no guest-supplied identity is accepted. Each
 reply carries the actual allocation/free status and successful allocation handle.
 These identities do not render icon pixels or create visible windows.
+
+
+## Fresh foreign identity queries
+
+get_user_handle_info is appended to the generated server protocol at opcode306,
+with pinned request/reply layout checks and a matching ordinary wineserver
+handler. WINE_AROS_GUEST Win32u retains the local current-process entry fast path;
+foreign or missing entries query the Native canonical provider afresh. Temporary
+entries contain copied PID/TID/type/generation and zero payload locator/id.
+GetWindowThreadProcessId therefore revalidates a foreign complete generation on
+each call rather than relying on a potentially stale local mirror.
+
+The required provider query operation implements explicit Wine aliases and type
+filtering without acquiring an owner pointer or lifetime lease. Native resolves
+the trusted caller separately from the queried object's owner. Query fails if
+the process table is poisoned. It does not grant foreign object mutation or
+synchronous message delivery. Existing opcodes retain their indices; generated
+protocol definitions and the guest profile must come from the same Wine source.

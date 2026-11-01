@@ -1277,3 +1277,16 @@ matches tree501cfa87917b438b98cf251e021c2879429d6371. Actual advanced ARM64
 W-CON/TLS passes with68-byte stdout, two joined workers,73 clears and zero
 pending/resource counts. Pair and foreign-routing acceptance are tracked
 separately in wincompat-aros; compilation is not Windows execution.
+
+
+## Fresh foreign USER query (patch116)
+
+Original LGPL-2.1-or-later Wine downstream work, John Knipper. Generated protocol
+get_user_handle_info306, ordinary server handler, AROS provider query and guest
+Win32u fresh foreign/missing-entry lookup; no upstream submission. All generated
+request definitions/traces/handlers derive from protocol.def. Source918debb7
+passes USER/desktop/queues HOST/layout/AROS-object gates and116-patch replay,
+tree3f9fdfa5318774895e11991c57767a67f86cca92. Full Win32u guest objects and DLL
+link pass; actual ARM64 fixture also passes23 direct query assertions, file/two
+workers/68-byte stdout,73 TLS clears and zero resources. Actual paired foreign
+metadata queries and message routing have separate wincompat-aros receipts.
