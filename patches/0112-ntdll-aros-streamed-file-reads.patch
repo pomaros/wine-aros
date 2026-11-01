@@ -1,0 +1,570 @@
+From 6644a4271785afc27d6759b82525410913c125e9 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 17:07:38 +0100
+Subject: [PATCH] ntdll: stream large synchronous file reads with retained
+ channel-bound leases
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S    | 69 +++++++++++++++++++++++++++++
+ dlls/ntdll/aros/file.c              | 44 +++++++++++++++++-
+ dlls/ntdll/aros/file.h              | 11 ++++-
+ dlls/ntdll/aros/tests/create-file.c | 24 +++++-----
+ dlls/ntdll/aros/tests/file-io.c     | 63 ++++++++++++++++++++------
+ dlls/ntdll/aros/tests/file-output.c | 14 +++---
+ dlls/ntdll/aros/tests/file.c        | 26 +++++------
+ dlls/ntdll/aros/tests/read-file.c   | 16 +++----
+ dlls/ntdll/aros/tests/section.c     |  2 +-
+ 9 files changed, 212 insertions(+), 57 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 53699ba2..3dbf7ba9 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -72,6 +72,7 @@ __wine_aros_dispatcher:
+     mrs x10, NZCV
+     stp x18, x10, [sp, #32]
+     str x8, [sp, #64]
++    str xzr, [sp, #216] /* fragmented read mode */
+     ldr x20, [x18, #0x378] /* Wine TEB private syscall frame / mailbox */
+     cbz x20, 3f
+     mov x10, #0
+@@ -668,8 +669,11 @@ __wine_aros_dispatcher:
+     orr x10, x1, x2
+     orr x10, x10, x3
+     cbnz x10, 10f /* No event/APC/asynchronous operation. */
++    cmp x8, #6
++    b.eq .Laros_io_length_ok
+     cmp w6, #128
+     b.hi 10f
++.Laros_io_length_ok:
+     cbz w6, .Laros_io_buffer_ok
+     cbz x5, 7f
+ .Laros_io_buffer_ok:
+@@ -685,6 +689,18 @@ __wine_aros_dispatcher:
+     ldr x10, [x7]
+ .Laros_io_offset:
+     str x10, [x20, #96]
++    cmp x8, #6
++    b.ne .Laros_io_write_prepare
++    cmp w6, #128
++    b.ls .Laros_io_submit
++    mov x10, #1
++    str x10, [sp, #216]
++    str x10, [x20, #24] /* subop1 retains file and begins bounded transfer */
++    str xzr, [sp, #144] /* bytes delivered */
++    mov w10, w6
++    str x10, [sp, #152] /* original request extent */
++    b .Laros_io_submit
++.Laros_io_write_prepare:
+     cmp x8, #8
+     b.ne .Laros_io_submit
+     mov x11, #0
+@@ -1488,6 +1504,8 @@ __wine_aros_dispatcher:
+     b.eq .Laros_position_reply
+     b .Laros_not_io_reply
+ .Laros_io_reply:
++    ldr x10, [sp, #216]
++    cbnz x10, .Laros_large_read_reply
+     ldp x12, x13, [sp, #48]
+     ldr x10, [x20, #8]
+     cmp x10, #128
+@@ -1505,6 +1523,57 @@ __wine_aros_dispatcher:
+     strb w14, [x13, x11]
+     add x11, x11, #1
+     b .Laros_read_copy
++.Laros_large_read_reply:
++    ldr x10, [x20, #8]
++    cmp x10, #128
++    b.hi 3f
++    ldp x11, x12, [sp, #144] /* delivered/requested */
++    sub x12, x12, x11
++    cmp x10, x12
++    b.hi 3f
++    cbnz w0, .Laros_large_read_finish
++    ldr x13, [sp, #56]
++    add x13, x13, x11
++    add x12, x20, #128
++    mov x14, #0
++.Laros_large_read_copy:
++    cmp x14, x10
++    b.hs .Laros_large_read_copied
++    ldrb w15, [x12, x14]
++    strb w15, [x13, x14]
++    add x14, x14, #1
++    b .Laros_large_read_copy
++.Laros_large_read_copied:
++    add x11, x11, x10
++    str x11, [sp, #144]
++    ldr x12, [x20, #16] /* token, zero means completed or short read */
++    cbz x12, .Laros_large_read_finish
++    cbz x10, 3f
++    ldr x10, [sp, #152]
++    cmp x11, x10
++    b.hs 3f
++    stp x12, x11, [sp, #160]
++    mov x10, #0
++.Laros_large_read_clear:
++    add x11, x20, x10
++    stp xzr, xzr, [x11]
++    add x10, x10, #16
++    cmp x10, #256
++    b.lo .Laros_large_read_clear
++    mov x10, #3
++    mov x11, #6
++    stp x10, x11, [x20]
++    mov x10, #15
++    mov x11, #2
++    stp x10, x11, [x20, #16]
++    ldp x10, x11, [sp, #160]
++    stp x10, x11, [x20, #32]
++    b 6b
++.Laros_large_read_finish:
++    ldr x12, [sp, #48]
++    ldr x10, [sp, #144]
++    stp x0, x10, [x12]
++    b 4f
+ .Laros_position_reply:
+     ldp x12, x13, [sp, #48]
+     ldr x10, [x20, #8]
+diff --git a/dlls/ntdll/aros/file.c b/dlls/ntdll/aros/file.c
+index 066e09d2..b88b5fab 100644
+--- a/dlls/ntdll/aros/file.c
++++ b/dlls/ntdll/aros/file.c
+@@ -14,6 +14,16 @@ struct wine_aros_file
+     uint64_t native,size,position;
+     unsigned type,references,opened,writable,readable;
+ };
++struct wine_aros_read {
++    struct wine_aros_read *next;
++    struct wine_aros_file *file;
++    uint64_t token,channel,start,cursor,length;
++};
++static void retire_read(struct wine_aros_files *f,struct wine_aros_read **slot)
++{
++    struct wine_aros_read *r=*slot;*slot=r->next;--f->read_count;
++    wine_aros_file_release(r->file);free(r);
++}
+ static uint64_t get(const unsigned char *p,unsigned n)
+ {
+     uint64_t v=0;for(unsigned i=0;i<n;++i)v|=(uint64_t)p[i]<<(8*i);return v;
+@@ -67,6 +77,7 @@ uint32_t wine_aros_file_read(struct wine_aros_file *o,uint64_t offset,void *buff
+ }
+ void wine_aros_files_destroy(struct wine_aros_files *files)
+ {
++    while(files->reads)retire_read(files,&files->reads);
+     if(files->handles) {
+         wine_aros_handles_close_type(files->handles,WINE_AROS_DIRECTORY);
+         wine_aros_handles_close_type(files->handles,WINE_AROS_FILE);
+@@ -131,7 +142,7 @@ static uint32_t path(const unsigned char *name,size_t bytes,char out[257])
+        (used-component==2 && out[component]=='.' && out[component+1]=='.'))return NAME_INVALID;
+     out[used]=0;return 0;
+ }
+-void wine_aros_files_dispatch(struct wine_aros_files *files,unsigned char packet[256])
++void wine_aros_files_dispatch(struct wine_aros_files *files,uint64_t channel,unsigned char packet[256])
+ {
+     uint64_t words[16];unsigned char name[128];uint32_t status=NOT_SUPPORTED;
+     for(unsigned i=0;i<16;++i)words[i]=get(packet+8*i,8);
+@@ -185,6 +196,37 @@ void wine_aros_files_dispatch(struct wine_aros_files *files,unsigned char packet
+         }
+         if(status) {wine_aros_handle_close(files->handles,handle);goto done;}
+         put(packet+8,handle,8);put(packet+16,information,8);
++    } else if(words[1]==6 && words[2]==15 && (words[3]==1 || words[3]==2)) {
++        struct wine_aros_read **slot=&files->reads,*r;
++        if(words[3]==1) {
++            if(words[5] || words[6] || words[7] || words[10]>UINT32_MAX)goto done;
++            if(!range(words[8],16) || (words[10] && !range(words[9],words[10])) ||
++               (words[11] && !range(words[11],8))) {status=ACCESS_VIOLATION;goto done;}
++            if(words[10] && overlap(words[8],16,words[9],words[10])) {status=INVALID_PARAMETER;goto done;}
++            for(r=files->reads;r;r=r->next)if(r->channel==channel){status=INVALID_PARAMETER;goto done;}
++            struct wine_aros_file *file=wine_aros_file_acquire(files,words[4]);
++            if(!file) {status=INVALID_HANDLE;goto done;}
++            uint64_t start=words[12]==UINT64_MAX-1?file->position:words[12];
++            if(start>INT64_MAX || words[10]>(uint64_t)INT64_MAX-start) {wine_aros_file_release(file);status=INVALID_PARAMETER;goto done;}
++            if(files->next_read==UINT64_MAX || files->read_count==UINT32_MAX || !(r=calloc(1,sizeof(*r)))) {
++                wine_aros_file_release(file);status=0xc0000017u;goto done;
++            }
++            r->file=file;r->start=start;r->length=words[10];r->channel=channel;r->token=++files->next_read;
++            r->next=files->reads;files->reads=r;++files->read_count;
++        } else {
++            while(*slot && ((*slot)->token!=words[4] || (*slot)->channel!=channel))slot=&(*slot)->next;
++            if(!*slot){status=INVALID_HANDLE;goto done;}
++            if((*slot)->cursor!=words[5]) {status=INVALID_PARAMETER;goto done;}
++        }
++        r=*slot;size_t length=(size_t)(r->length-r->cursor),actual=0;if(length>128)length=128;
++        status=wine_aros_file_read(r->file,r->start+r->cursor,packet+128,length,&actual);
++        if(!status && actual>length)status=0xc0000001u;
++        if(status){retire_read(files,slot);goto done;}
++        if(length && !actual && !r->cursor)status=0xc0000011u;
++        r->cursor+=actual;r->file->position=r->start+r->cursor;
++        put(packet+8,actual,8);
++        if(status || actual<length || r->cursor==r->length)retire_read(files,slot);
++        else put(packet+16,r->token,8);
+     } else if((words[1]==6 || words[1]==8) && words[2]==15) {
+         struct wine_aros_file *o=wine_aros_handle_get(files->handles,words[4],WINE_AROS_FILE);
+         struct wine_aros_output *stream=wine_aros_handle_get(files->handles,words[4],WINE_AROS_OUTPUT);
+diff --git a/dlls/ntdll/aros/file.h b/dlls/ntdll/aros/file.h
+index 6e63db21..3bb97e3e 100644
+--- a/dlls/ntdll/aros/file.h
++++ b/dlls/ntdll/aros/file.h
+@@ -32,10 +32,12 @@ struct wine_aros_file_ops
+     uint32_t (*query_attributes)(void *,const char *,struct wine_aros_file_basic *);
+ 
+ };
++struct wine_aros_read;
+ struct wine_aros_files
+ {
+     struct wine_aros_file_ops ops;
+     struct wine_aros_handles *handles;
++    struct wine_aros_read *reads;uint64_t next_read;unsigned read_count;
+ };
+ /* Initialize zeroed state; one domain controller serializes all operations.
+  * Handles belong only to this table. Never share the table across processes. */
+@@ -78,10 +80,17 @@ uint32_t wine_aros_file_read(struct wine_aros_file *,uint64_t offset,void *,size
+  * word12=copied signed ByteOffset (NULL becomes -2/current position).
+  * Event/APC/context/Key must be NULL, length<=128, write bytes at128..255.
+  * Reply word1=actual length, read bytes at128..255; IOSB updated by guest.
++ * Read subop1 inword3 starts a retained streaming operation with the same
++ * scalar shape; length is ULONG and callbacks transfer at most128 bytes.
++ * Reply word2 is a continuation token, zero on completion/short read/EOF.
++ * Read subop2 uses word4=token, word5=delivered cursor, bound to trusted channel.
++ * Handle close cannot revoke an accepted file lease. Wrong channel/cursor/replay
++ * is refused. Teardown cancels residual leases; successful process exit checks
++ * the read list/count are empty before teardown.
+  * Protocol16 NtQuery/SetInformationFile: words4..8=x0..x4, word9=copied
+  * position for Set. Only FilePositionInformation(14), length8, nonnegative
+  * positions. Query reply word1=8 and word2=position; Set information is zero.
+  * Protocol1 NtClose uses scalar handle in word4.
+  * All pointer fields are numeric guest VAs and are never dereferenced here. */
+-void wine_aros_files_dispatch(struct wine_aros_files *,unsigned char packet[256]);
++void wine_aros_files_dispatch(struct wine_aros_files *,uint64_t channel,unsigned char packet[256]);
+ #endif
+diff --git a/dlls/ntdll/aros/tests/create-file.c b/dlls/ntdll/aros/tests/create-file.c
+index 225d04d7..eae4ab98 100644
+--- a/dlls/ntdll/aros/tests/create-file.c
++++ b/dlls/ntdll/aros/tests/create-file.c
+@@ -31,7 +31,7 @@ int main(void)
+     struct wine_aros_file_ops ops={&v,directory,close_directory,open_file,read_file,close_file,NULL,overwrite_file,NULL,NULL};
+     assert(wine_aros_files_init(&files,&ops,&handles));uint64_t p[32],prior=0;
+     for(unsigned info=2;info<=3;++info) {
+-        v.information=info;request(p);wine_aros_files_dispatch(&files,(void *)p);
++        v.information=info;request(p);wine_aros_files_dispatch(&files,0,(void *)p);
+         assert(!p[0] && p[1] && p[1]!=prior && p[2]==info);prior=p[1];
+         struct wine_aros_file *ref=wine_aros_file_acquire(&files,prior);assert(ref && !wine_aros_file_size(ref));
+         unsigned closed=v.closed;assert(!wine_aros_handle_close(&handles,prior));assert(v.closed==closed);
+@@ -42,21 +42,21 @@ int main(void)
+         unsigned calls=v.calls;request(p);p[indexes[i]]=0xdead;
+         /* Use null rather than another valid output address. */
+         if(indexes[i]==4 || indexes[i]==7)p[indexes[i]]=0;
+-        wine_aros_files_dispatch(&files,(void *)p);assert(p[0] && !p[1] && v.calls==calls && !handles.objects);
++        wine_aros_files_dispatch(&files,0,(void *)p);assert(p[0] && !p[1] && v.calls==calls && !handles.objects);
+     }
+-    unsigned calls=v.calls;request(p);p[7]=p[4]+4;wine_aros_files_dispatch(&files,(void *)p);
++    unsigned calls=v.calls;request(p);p[7]=p[4]+4;wine_aros_files_dispatch(&files,0,(void *)p);
+     assert(p[0]==0xc000000du && v.calls==calls);
+-    request(p);((unsigned char *)p)[128+14]=':';wine_aros_files_dispatch(&files,(void *)p);
++    request(p);((unsigned char *)p)[128+14]=':';wine_aros_files_dispatch(&files,0,(void *)p);
+     assert(p[0]==0xc0000033u && v.calls==calls);
+-    files.ops.overwrite_file=NULL;request(p);wine_aros_files_dispatch(&files,(void *)p);
++    files.ops.overwrite_file=NULL;request(p);wine_aros_files_dispatch(&files,0,(void *)p);
+     assert(p[0]==0xc00000bbu && v.calls==calls);files.ops.overwrite_file=overwrite_file;
+     /* OPEN_EXISTING must preserve backing and return FILE_OPENED, whereas a
+      * write-only overwrite must never permit reads or section data access. */
+-    request(p);p[5]=0x80100080;p[10]=1;p[11]=1;wine_aros_files_dispatch(&files,(void *)p);
++    request(p);p[5]=0x80100080;p[10]=1;p[11]=1;wine_aros_files_dispatch(&files,0,(void *)p);
+     assert(!p[0] && p[2]==1);
+     struct wine_aros_file *readref=wine_aros_file_acquire(&files,p[1]);assert(readref && wine_aros_file_size(readref)==17);
+     wine_aros_file_release(readref);assert(!wine_aros_handle_close(&handles,p[1]));
+-    request(p);p[5]=0x40100080;wine_aros_files_dispatch(&files,(void *)p);assert(!p[0]);
++    request(p);p[5]=0x40100080;wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0]);
+     uint64_t writeonly=p[1];struct wine_aros_file *wref=wine_aros_file_acquire(&files,writeonly);
+     char byte;size_t actual=99;
+     assert(wine_aros_file_read(wref,0,&byte,1,&actual)==0xc0000022u && actual==99);
+@@ -65,20 +65,20 @@ int main(void)
+     for(unsigned variant=0;variant<4;++variant) {
+         request(p);p[5]=0x80100080;p[10]=1;p[11]=1;
+         if(variant==0)p[10]=3;else if(variant==1)p[11]=3;else if(variant==2)p[5]|=0x40000000u;else p[3]=0x20;
+-        wine_aros_files_dispatch(&files,(void *)p);assert(p[0] && v.calls==rejected && !handles.objects);
++        wine_aros_files_dispatch(&files,0,(void *)p);assert(p[0] && v.calls==rejected && !handles.objects);
+     }
+     calls=v.calls;
+     puts("PASS create contract: exact request, provider create/overwrite information, retained resource, unsupported shapes rejected before mutation");
+-    uint64_t next=handles.next;handles.next=UINT64_MAX;request(p);wine_aros_files_dispatch(&files,(void *)p);
++    uint64_t next=handles.next;handles.next=UINT64_MAX;request(p);wine_aros_files_dispatch(&files,0,(void *)p);
+     assert(p[0]==0xc0000017u && v.calls==calls && !handles.objects);handles.next=next;
+-    unsigned closed=v.closed;v.status=0xc0000043u;request(p);wine_aros_files_dispatch(&files,(void *)p);
++    unsigned closed=v.closed;v.status=0xc0000043u;request(p);wine_aros_files_dispatch(&files,0,(void *)p);
+     assert(p[0]==v.status && !p[1] && !handles.objects && v.closed==closed && v.calls==calls+1);
+     v.status=0;
+     for(unsigned i=0;i<2;++i) {
+-        v.information=i?2:1;v.size=i?1:0;request(p);wine_aros_files_dispatch(&files,(void *)p);
++        v.information=i?2:1;v.size=i?1:0;request(p);wine_aros_files_dispatch(&files,0,(void *)p);
+         assert(p[0]==0xc0000001u && !p[1] && !handles.objects && v.closed==closed+i+1);
+     }
+-    v.information=2;v.size=0;request(p);wine_aros_files_dispatch(&files,(void *)p);assert(!p[0]);
++    v.information=2;v.size=0;request(p);wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0]);
+     wine_aros_files_destroy(&files);assert(!handles.objects && v.closed==closed+3);
+     struct wine_aros_files invalid={0};ops.open_file=NULL;ops.read_file=NULL;ops.close_file=NULL;
+     assert(!wine_aros_files_init(&invalid,&ops,&handles));
+diff --git a/dlls/ntdll/aros/tests/file-io.c b/dlls/ntdll/aros/tests/file-io.c
+index f733a287..a75cd6f1 100644
+--- a/dlls/ntdll/aros/tests/file-io.c
++++ b/dlls/ntdll/aros/tests/file-io.c
+@@ -4,7 +4,7 @@
+ #include <assert.h>
+ #include <stdio.h>
+ #include <string.h>
+-struct provider {unsigned char bytes[256];size_t size,limit;unsigned reads,writes,closed;uint32_t failure;int bad_length;};
++struct provider {unsigned char bytes[1024];size_t size,limit;unsigned reads,writes,closed;uint32_t failure;int bad_length;};
+ static uint32_t directory(void *p,const char *n,uint64_t *h){(void)p;(void)n;(void)h;assert(0);return 1;}
+ static void close_directory(void *p,uint64_t h){(void)p;(void)h;assert(0);}
+ static uint32_t open_file(void *p,const char *n,uint64_t *h,uint64_t *size)
+@@ -25,32 +25,67 @@ static uint64_t open_handle(struct wine_aros_files *f,int create)
+  p[0]=3;p[1]=create?0x55:0x33;p[2]=4;p[3]=0x60;p[4]=0x1000;p[5]=create?0xc0100080:0x80100000;p[7]=0x2000;
+  p[8]=create?0:5;p[9]=create?0x80:0x60;p[11]=5;p[13]=0x40;p[14]=n*2;p[15]=48;
+  for(size_t i=0;i<n;++i)((unsigned char *)p)[128+2*i]=(unsigned char)name[i];
+- wine_aros_files_dispatch(f,(void *)p);assert(!p[0] && p[1]);return p[1];
++ wine_aros_files_dispatch(f,0,(void *)p);assert(!p[0] && p[1]);return p[1];
+ }
+ static void io(uint64_t p[32],uint64_t handle,unsigned id,size_t length)
+ {memset(p,0,256);p[0]=3;p[1]=id;p[2]=15;p[4]=handle;p[8]=0x1000;p[9]=0x2000;p[10]=length;p[12]=UINT64_MAX-1;}
+ static uint64_t position(struct wine_aros_files *f,uint64_t h,int set,uint64_t value)
+-{uint64_t p[32]={3,set?0x27:0x11,16,0,h,0x1000,0x2000,8,14,value};wine_aros_files_dispatch(f,(void *)p);assert(!p[0] && p[1]==(set?0:8));return p[2];}
++{uint64_t p[32]={3,set?0x27:0x11,16,0,h,0x1000,0x2000,8,14,value};wine_aros_files_dispatch(f,0,(void *)p);assert(!p[0] && p[1]==(set?0:8));return p[2];}
++static void fragmented_reads(void)
++{
++ struct provider v={0};struct wine_aros_handles handles={0};struct wine_aros_files f={0};
++ struct wine_aros_file_ops ops={&v,directory,close_directory,open_file,read_file,close_file,NULL,overwrite,write_file,NULL};
++ assert(wine_aros_files_init(&f,&ops,&handles));v.size=sizeof(v.bytes);
++ for(size_t i=0;i<v.size;++i)v.bytes[i]=(unsigned char)(i*17+3);
++ uint64_t h=open_handle(&f,0),p[32],token;unsigned char actual[513];size_t cursor=0;
++ io(p,h,6,sizeof(actual));p[3]=1;p[12]=7;
++ wine_aros_files_dispatch(&f,17,(void *)p);assert(!p[0] && p[1]==128 && p[2] && f.read_count==1);
++ memcpy(actual,(char *)p+128,128);cursor=128;token=p[2];
++ uint64_t q[32]={3,6,15,2,token,cursor};wine_aros_files_dispatch(&f,18,(void *)q);assert(q[0]==0xc0000008u && f.read_count==1);
++ memset(q,0,256);q[0]=3;q[1]=6;q[2]=15;q[3]=2;q[4]=token;q[5]=cursor+1;
++ wine_aros_files_dispatch(&f,17,(void *)q);assert(q[0]==0xc000000du && f.read_count==1);
++ io(q,h,6,264);q[3]=1;wine_aros_files_dispatch(&f,17,(void *)q);assert(q[0]==0xc000000du && f.read_count==1);
++ assert(!wine_aros_handle_close(&handles,h) && !v.closed);
++ while(token) {
++  memset(p,0,256);p[0]=3;p[1]=6;p[2]=15;p[3]=2;p[4]=token;p[5]=cursor;
++  wine_aros_files_dispatch(&f,17,(void *)p);assert(!p[0] && p[1] && p[1]<=128 && cursor+p[1]<=sizeof(actual));
++  memcpy(actual+cursor,(char *)p+128,p[1]);cursor+=p[1];token=p[2];
++ }
++ assert(cursor==sizeof(actual) && !memcmp(actual,v.bytes+7,sizeof(actual)) && !f.reads && !f.read_count && v.closed==1);
++ memset(p,0,256);p[0]=3;p[1]=6;p[2]=15;p[3]=2;p[4]=f.next_read;p[5]=cursor;
++ wine_aros_files_dispatch(&f,17,(void *)p);assert(p[0]==0xc0000008u);
++ h=open_handle(&f,0);v.size=200;io(p,h,6,264);p[3]=1;p[12]=0;wine_aros_files_dispatch(&f,17,(void *)p);token=p[2];assert(!p[0] && p[1]==128 && token);
++ memset(p,0,256);p[0]=3;p[1]=6;p[2]=15;p[3]=2;p[4]=token;p[5]=128;
++ wine_aros_files_dispatch(&f,17,(void *)p);assert(!p[0] && p[1]==72 && !p[2] && position(&f,h,0,0)==200);
++ io(p,h,6,264);p[3]=1;wine_aros_files_dispatch(&f,17,(void *)p);assert(p[0]==0xc0000011u && !p[1] && !f.reads);
++ v.size=1024;io(p,h,6,264);p[3]=1;p[12]=0;wine_aros_files_dispatch(&f,17,(void *)p);token=p[2];assert(!p[0] && token);
++ v.failure=0xc0000001u;memset(p,0,256);p[0]=3;p[1]=6;p[2]=15;p[3]=2;p[4]=token;p[5]=128;
++ wine_aros_files_dispatch(&f,17,(void *)p);assert(p[0]==v.failure && !p[1] && !f.reads && !f.read_count);v.failure=0;
++ assert(position(&f,h,0,0)==128);
++ io(p,h,6,264);p[3]=1;p[12]=0;wine_aros_files_dispatch(&f,17,(void *)p);assert(!p[0] && f.read_count==1);
++ wine_aros_files_destroy(&f);assert(!f.reads && !f.read_count && !handles.objects && v.closed==2);
++}
+ int main(void)
+ {
+  struct provider v={0};struct wine_aros_handles handles={0};struct wine_aros_files f={0};
+  struct wine_aros_file_ops ops={&v,directory,close_directory,open_file,read_file,close_file,NULL,overwrite,write_file,NULL};
+  assert(wine_aros_files_init(&f,&ops,&handles));uint64_t h=open_handle(&f,1),p[32];
+- io(p,h,8,5);memcpy((unsigned char *)p+128,"hello",5);wine_aros_files_dispatch(&f,(void *)p);assert(!p[0] && p[1]==5 && v.writes==1);
++ io(p,h,8,5);memcpy((unsigned char *)p+128,"hello",5);wine_aros_files_dispatch(&f,0,(void *)p);assert(!p[0] && p[1]==5 && v.writes==1);
+  assert(position(&f,h,0,0)==5);position(&f,h,1,0);
+- io(p,h,6,8);wine_aros_files_dispatch(&f,(void *)p);assert(!p[0] && p[1]==5 && !memcmp((char *)p+128,"hello",5));
+- io(p,h,6,8);wine_aros_files_dispatch(&f,(void *)p);assert(p[0]==0xc0000011u && !p[1]);
+- io(p,h,6,0);p[9]=0;wine_aros_files_dispatch(&f,(void *)p);assert(!p[0] && !p[1] && position(&f,h,0,0)==5);
+- io(p,h,6,2);p[11]=0x3000;p[12]=1;wine_aros_files_dispatch(&f,(void *)p);assert(!p[0] && p[1]==2 && !memcmp((char *)p+128,"el",2) && position(&f,h,0,0)==3);
+- position(&f,h,1,5);v.limit=2;io(p,h,8,4);memcpy((char *)p+128,"abcd",4);wine_aros_files_dispatch(&f,(void *)p);assert(!p[0] && p[1]==2 && position(&f,h,0,0)==7 && v.size==7);
++ io(p,h,6,8);wine_aros_files_dispatch(&f,0,(void *)p);assert(!p[0] && p[1]==5 && !memcmp((char *)p+128,"hello",5));
++ io(p,h,6,8);wine_aros_files_dispatch(&f,0,(void *)p);assert(p[0]==0xc0000011u && !p[1]);
++ io(p,h,6,0);p[9]=0;wine_aros_files_dispatch(&f,0,(void *)p);assert(!p[0] && !p[1] && position(&f,h,0,0)==5);
++ io(p,h,6,2);p[11]=0x3000;p[12]=1;wine_aros_files_dispatch(&f,0,(void *)p);assert(!p[0] && p[1]==2 && !memcmp((char *)p+128,"el",2) && position(&f,h,0,0)==3);
++ position(&f,h,1,5);v.limit=2;io(p,h,8,4);memcpy((char *)p+128,"abcd",4);wine_aros_files_dispatch(&f,0,(void *)p);assert(!p[0] && p[1]==2 && position(&f,h,0,0)==7 && v.size==7);
+  struct wine_aros_file *ref=wine_aros_file_acquire(&f,h);assert(ref && wine_aros_file_size(ref)==7);wine_aros_file_release(ref);
+- uint64_t readonly=open_handle(&f,0);unsigned writes=v.writes;io(p,readonly,8,1);wine_aros_files_dispatch(&f,(void *)p);assert(p[0]==0xc0000022u && v.writes==writes);
++ uint64_t readonly=open_handle(&f,0);unsigned writes=v.writes;io(p,readonly,8,1);wine_aros_files_dispatch(&f,0,(void *)p);assert(p[0]==0xc0000022u && v.writes==writes);
+  puts("PASS file I/O: copied write/read bytes, short transfer, synchronous position, explicit offset, EOF, zero length, tracked size and read-only write denial");
+  unsigned reads=v.reads;
+- for(unsigned t=0;t<9;++t){io(p,h,6,2);switch(t){case 0:p[5]=1;break;case 1:p[6]=1;break;case 2:p[7]=1;break;case 3:p[3]=1;break;case 4:p[10]=129;break;case 5:p[8]=0;break;case 6:p[9]=p[8]+1;break;case 7:p[12]=UINT64_MAX;break;case 8:p[11]=0x3000;p[12]=INT64_MAX;break;}wine_aros_files_dispatch(&f,(void *)p);assert(p[0] && !p[1] && v.reads==reads && position(&f,h,0,0)==7);}
+- for(unsigned id=6;id<=8;id+=2){v.failure=0xc0000001u;io(p,h,id,2);wine_aros_files_dispatch(&f,(void *)p);assert(p[0]==v.failure && !p[1] && position(&f,h,0,0)==7);v.failure=0;v.bad_length=1;io(p,h,id,2);wine_aros_files_dispatch(&f,(void *)p);assert(p[0]==0xc0000001u && !p[1] && position(&f,h,0,0)==7);v.bad_length=0;}
+- uint64_t bad[32]={3,0x27,16,0,h,0x1000,0x2000,8,14,UINT64_MAX};wine_aros_files_dispatch(&f,(void *)bad);assert(bad[0]==0xc000000du && position(&f,h,0,0)==7);
+- assert(!wine_aros_handle_close(&handles,h));io(p,h,6,2);wine_aros_files_dispatch(&f,(void *)p);assert(p[0]==0xc0000008u);
++ for(unsigned t=0;t<9;++t){io(p,h,6,2);switch(t){case 0:p[5]=1;break;case 1:p[6]=1;break;case 2:p[7]=1;break;case 3:p[3]=9;break;case 4:p[10]=129;break;case 5:p[8]=0;break;case 6:p[9]=p[8]+1;break;case 7:p[12]=UINT64_MAX;break;case 8:p[11]=0x3000;p[12]=INT64_MAX;break;}wine_aros_files_dispatch(&f,0,(void *)p);assert(p[0] && !p[1] && v.reads==reads && position(&f,h,0,0)==7);}
++ for(unsigned id=6;id<=8;id+=2){v.failure=0xc0000001u;io(p,h,id,2);wine_aros_files_dispatch(&f,0,(void *)p);assert(p[0]==v.failure && !p[1] && position(&f,h,0,0)==7);v.failure=0;v.bad_length=1;io(p,h,id,2);wine_aros_files_dispatch(&f,0,(void *)p);assert(p[0]==0xc0000001u && !p[1] && position(&f,h,0,0)==7);v.bad_length=0;}
++ uint64_t bad[32]={3,0x27,16,0,h,0x1000,0x2000,8,14,UINT64_MAX};wine_aros_files_dispatch(&f,0,(void *)bad);assert(bad[0]==0xc000000du && position(&f,h,0,0)==7);
++ assert(!wine_aros_handle_close(&handles,h));io(p,h,6,2);wine_aros_files_dispatch(&f,0,(void *)p);assert(p[0]==0xc0000008u);
+  wine_aros_files_destroy(&f);assert(v.closed==2 && !handles.objects);
++ fragmented_reads();
+  puts("PASS file I/O refusals: async/oversize/invalid buffers and offsets, unchanged position on provider errors, malformed transfer counts, stale handles and exact teardown");
+ }
+diff --git a/dlls/ntdll/aros/tests/file-output.c b/dlls/ntdll/aros/tests/file-output.c
+index cf0c5869..68d0cf9b 100644
+--- a/dlls/ntdll/aros/tests/file-output.c
++++ b/dlls/ntdll/aros/tests/file-output.c
+@@ -28,21 +28,21 @@ int main(void)
+     assert(wine_aros_files_init(&files,&files_ops,&handles));
+     assert(!wine_aros_file_bind_output(&files,&ops,17,&handle));
+     assert(!wine_aros_file_acquire(&files,handle));
+-    request(p,handle,6);wine_aros_files_dispatch(&files,(void *)p);assert(!p[0] && p[1]==6 && s.length==6 && !memcmp(s.bytes,"abcdef",6));
+-    s.limit=2;request(p,handle,6);wine_aros_files_dispatch(&files,(void *)p);assert(!p[0] && p[1]==2 && s.length==8 && !memcmp(s.bytes,"abcdefab",8));
+-    request(p,handle,0);p[9]=0;wine_aros_files_dispatch(&files,(void *)p);assert(!p[0] && !p[1] && s.length==8);
++    request(p,handle,6);wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0] && p[1]==6 && s.length==6 && !memcmp(s.bytes,"abcdef",6));
++    s.limit=2;request(p,handle,6);wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0] && p[1]==2 && s.length==8 && !memcmp(s.bytes,"abcdefab",8));
++    request(p,handle,0);p[9]=0;wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0] && !p[1] && s.length==8);
+     puts("PASS output stream: copied bytes, actual short counts, sequential provider and zero-length write");
+     unsigned calls=s.calls;
+     for(unsigned i=0;i<10;++i) {
+         request(p,handle,4);
+         switch(i) {case 0:p[1]=6;break;case 1:p[5]=1;break;case 2:p[6]=1;break;case 3:p[7]=1;break;case 4:p[3]=1;break;case 5:p[10]=129;break;case 6:p[11]=0x3000;break;case 7:p[12]=0;break;case 8:p[9]=p[8];break;case 9:p[8]=0;break;}
+-        wine_aros_files_dispatch(&files,(void *)p);assert(p[0] && !p[1] && s.calls==calls);
++        wine_aros_files_dispatch(&files,0,(void *)p);assert(p[0] && !p[1] && s.calls==calls);
+     }
+-    s.failure=0xc000007fu;request(p,handle,4);wine_aros_files_dispatch(&files,(void *)p);assert(p[0]==s.failure && !p[1]);
+-    s.failure=0;s.bad=1;request(p,handle,4);wine_aros_files_dispatch(&files,(void *)p);assert(p[0]==0xc0000001u && !p[1]);s.bad=0;
++    s.failure=0xc000007fu;request(p,handle,4);wine_aros_files_dispatch(&files,0,(void *)p);assert(p[0]==s.failure && !p[1]);
++    s.failure=0;s.bad=1;request(p,handle,4);wine_aros_files_dispatch(&files,0,(void *)p);assert(p[0]==0xc0000001u && !p[1]);s.bad=0;
+     puts("PASS output refusals: reads, async, oversized/aliased buffers, explicit seek, native errors and invalid provider counts");
+     assert(!wine_aros_handle_close(&handles,handle) && s.releases==1);
+-    request(p,handle,4);wine_aros_files_dispatch(&files,(void *)p);assert(p[0]==0xc0000008u);
++    request(p,handle,4);wine_aros_files_dispatch(&files,0,(void *)p);assert(p[0]==0xc0000008u);
+     assert(!wine_aros_file_bind_output(&files,&ops,17,&handle));
+     uint64_t saved=handles.next;handles.next=UINT64_MAX;uint64_t sentinel=99;
+     assert(wine_aros_file_bind_output(&files,&ops,17,&sentinel)==0xc0000017u && sentinel==99 && s.releases==1);handles.next=saved;
+diff --git a/dlls/ntdll/aros/tests/file.c b/dlls/ntdll/aros/tests/file.c
+index 09baee88..20472fdd 100644
+--- a/dlls/ntdll/aros/tests/file.c
++++ b/dlls/ntdll/aros/tests/file.c
+@@ -49,10 +49,10 @@ int main(void)
+     struct wine_aros_files files={0};struct wine_aros_file_ops ops={&p,open_directory,close_directory,NULL,NULL,NULL,NULL,NULL,NULL,query_attributes};
+     assert(wine_aros_files_init(&files,&ops,&handles));assert(!wine_aros_files_init(&files,&ops,&handles));
+     uint64_t packet[32],first,second;
+-    request(packet,root,7);packet[5]=0x80100000;packet[9]=0x4021;wine_aros_files_dispatch(&files,(void *)packet);
++    request(packet,root,7);packet[5]=0x80100000;packet[9]=0x4021;wine_aros_files_dispatch(&files,0,(void *)packet);
+     assert(!packet[0] && packet[1] && packet[2]==1 && p.opened==1);first=packet[1];
+     memset(packet,0,256);packet[0]=3;packet[1]=0x49;packet[2]=5;packet[4]=first;packet[5]=0x2000;packet[6]=0x3000;packet[7]=8;packet[8]=4;
+-    wine_aros_files_dispatch(&files,(void *)packet);
++    wine_aros_files_dispatch(&files,0,(void *)packet);
+     assert(!packet[0] && packet[1]==8 && packet[2]==UINT64_C(0x2000000007));
+     for(unsigned test=0;test<12;++test) {
+         request(packet,root,7);
+@@ -70,45 +70,45 @@ int main(void)
+         case 10:packet[8]=8;break;
+         case 11:packet[2]=1;break;
+         }
+-        wine_aros_files_dispatch(&files,(void *)packet);assert(packet[0] && !packet[1] && p.attempts==1);
++        wine_aros_files_dispatch(&files,0,(void *)packet);assert(packet[0] && !packet[1] && p.attempts==1);
+     }
+     uint16_t bad[32];memcpy(bad,root,sizeof(root));
+     const uint16_t suffixes[][5]={{'.','.',0},{'a',':','b',0},{'a','/','b',0},{'a','\\','\\',0},{0xdc00,0},{0xd800,0},{'a',0,'b',0}};
+     for(unsigned i=0;i<7;++i) {
+         size_t n=i==0?2:i==4 || i==5?1:3;
+         memcpy(bad+7,suffixes[i],n*2);request(packet,bad,7+n);
+-        wine_aros_files_dispatch(&files,(void *)packet);assert(packet[0]==0xc0000033u && p.attempts==1);
++        wine_aros_files_dispatch(&files,0,(void *)packet);assert(packet[0]==0xc0000033u && p.attempts==1);
+     }
+     puts("PASS directory open: real resource, volume query, invalid shapes, traversal and Unicode refusals");
+     uint16_t child[8];memcpy(child,root,sizeof(root));child[7]=0xe9;
+-    request(packet,child,8);wine_aros_files_dispatch(&files,(void *)packet);assert(packet[0]==0xc0000034u && !packet[1]);
++    request(packet,child,8);wine_aros_files_dispatch(&files,0,(void *)packet);assert(packet[0]==0xc0000034u && !packet[1]);
+     char unicode[256];snprintf(unicode,sizeof(unicode),"%s/\xc3\xa9",p.root);assert(!mkdir(unicode,0700));
+-    request(packet,child,8);wine_aros_files_dispatch(&files,(void *)packet);assert(!packet[0]);second=packet[1];assert(first!=second);
++    request(packet,child,8);wine_aros_files_dispatch(&files,0,(void *)packet);assert(!packet[0]);second=packet[1];assert(first!=second);
+     for(unsigned test=0;test<6;++test) {
+         memset(packet,0,256);packet[0]=3;packet[1]=0x49;packet[2]=5;packet[4]=first;packet[5]=0x2000;packet[6]=0x3000;packet[7]=8;packet[8]=4;
+         switch(test) {case 0:packet[4]=0;break;case 1:packet[8]=1;break;case 2:packet[7]=7;break;case 3:packet[5]=0;break;case 4:packet[6]=UINT64_MAX-3;break;case 5:packet[6]=packet[5]+15;break;}
+-        wine_aros_files_dispatch(&files,(void *)packet);assert(packet[0] && !packet[1] && !packet[2]);
++        wine_aros_files_dispatch(&files,0,(void *)packet);assert(packet[0] && !packet[1] && !packet[2]);
+     }
+     memset(packet,0,256);packet[0]=3;packet[1]=0xf;packet[2]=1;packet[4]=first;
+-    wine_aros_files_dispatch(&files,(void *)packet);assert(!packet[0] && p.closed==1);
++    wine_aros_files_dispatch(&files,0,(void *)packet);assert(!packet[0] && p.closed==1);
+     packet[0]=3;packet[1]=0xf;packet[2]=1;packet[4]=first;
+-    wine_aros_files_dispatch(&files,(void *)packet);assert(packet[0]==0xc0000008u && p.closed==1);
+-    request(packet,root,7);wine_aros_files_dispatch(&files,(void *)packet);assert(!packet[0] && packet[1]!=first && packet[1]!=second);
++    wine_aros_files_dispatch(&files,0,(void *)packet);assert(packet[0]==0xc0000008u && p.closed==1);
++    request(packet,root,7);wine_aros_files_dispatch(&files,0,(void *)packet);assert(!packet[0] && packet[1]!=first && packet[1]!=second);
+     /* Metadata query owns no file handle; real host stat and full-width copied
+      * provider timestamps check the transport independently of DOS conversion. */
+     unsigned opened=p.opened,closed=p.closed;
+     request(packet,root,7);packet[1]=0x3d;packet[5]=0x3000;
+-    wine_aros_files_dispatch(&files,(void *)packet);
++    wine_aros_files_dispatch(&files,0,(void *)packet);
+     assert(!packet[0] && packet[1]==11 && packet[2]==22 && packet[3]==33 && packet[4]==44 && packet[5]==0x10);
+     assert(p.queries==1 && p.opened==opened && p.closed==closed);
+     for(unsigned test=0;test<5;++test) {
+         request(packet,root,7);packet[1]=0x3d;packet[5]=0x3000;
+         switch(test) {case 0:packet[5]=0;break;case 1:packet[5]=UINT64_MAX-39;break;case 2:packet[12]=first;break;case 3:packet[13]=0x80;break;case 4:packet[15]=47;break;}
+-        wine_aros_files_dispatch(&files,(void *)packet);assert(packet[0] && !packet[1] && !packet[5]);
++        wine_aros_files_dispatch(&files,0,(void *)packet);assert(packet[0] && !packet[1] && !packet[5]);
+     }
+     assert(p.queries==1);
+     request(packet,root,7);packet[1]=0x3d;packet[5]=0x3000;packet[14]=16;
+-    ((unsigned char *)packet)[142]='q';wine_aros_files_dispatch(&files,(void *)packet);
++    ((unsigned char *)packet)[142]='q';wine_aros_files_dispatch(&files,0,(void *)packet);
+     assert(packet[0]==0xc0000034u && !packet[1] && !packet[5] && p.queries==2);
+     wine_aros_files_destroy(&files);assert(!handles.objects && p.opened==p.closed);
+     wine_aros_files_destroy(&files);assert(p.opened==p.closed);
+diff --git a/dlls/ntdll/aros/tests/read-file.c b/dlls/ntdll/aros/tests/read-file.c
+index d64a6da7..19c22e8a 100644
+--- a/dlls/ntdll/aros/tests/read-file.c
++++ b/dlls/ntdll/aros/tests/read-file.c
+@@ -47,8 +47,8 @@ int main(void)
+     struct wine_aros_files files={0};struct wine_aros_handles handles={0};
+     struct wine_aros_file_ops ops={&v,directory,close_directory,open_file,read_file,close_file,same_file,NULL,NULL,NULL};
+     assert(wine_aros_files_init(&files,&ops,&handles));uint64_t p[32];
+-    request(p,"missing.dll");p[8]=3;wine_aros_files_dispatch(&files,(void *)p);assert(p[0]==0xc0000034u && !p[1]);
+-    request(p,"module.dll");p[8]=3;wine_aros_files_dispatch(&files,(void *)p);assert(!p[0] && p[1] && p[2]==1 && v.opened==1);uint64_t id=p[1];
++    request(p,"missing.dll");p[8]=3;wine_aros_files_dispatch(&files,0,(void *)p);assert(p[0]==0xc0000034u && !p[1]);
++    request(p,"module.dll");p[8]=3;wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0] && p[1] && p[2]==1 && v.opened==1);uint64_t id=p[1];
+     assert(!wine_aros_handle_get(&handles,id,WINE_AROS_DIRECTORY));
+     struct wine_aros_file *ref=wine_aros_file_acquire(&files,id);assert(ref && wine_aros_file_size(ref)==sizeof(data));
+     char buffer[64]={0};size_t n=999;assert(!wine_aros_file_read(ref,3,buffer,8,&n) && n==8 && !memcmp(buffer,data+3,8));
+@@ -56,24 +56,24 @@ int main(void)
+     assert(!wine_aros_file_read(ref,sizeof(data),buffer,8,&n) && !n);
+     unsigned reads=v.reads;n=999;assert(wine_aros_file_read(ref,UINT64_MAX,buffer,2,&n) && n==999 && v.reads==reads);
+     assert(wine_aros_file_read(ref,0,NULL,2,&n) && v.reads==reads);
+-    memset(p,0,256);p[0]=3;p[1]=0x39;p[2]=1;p[4]=id;p[9]=0x9009c;wine_aros_files_dispatch(&files,(void *)p);assert(p[0]==0xc00000bbu);
++    memset(p,0,256);p[0]=3;p[1]=0x39;p[2]=1;p[4]=id;p[9]=0x9009c;wine_aros_files_dispatch(&files,0,(void *)p);assert(p[0]==0xc00000bbu);
+     assert(!wine_aros_handle_close(&handles,id));assert(!wine_aros_file_acquire(&files,id) && !v.closed);
+     assert(!wine_aros_file_read(ref,0,buffer,sizeof(data),&n) && n==sizeof(data) && !memcmp(buffer,data,n));
+     wine_aros_file_release(ref);assert(v.closed==1);
+     puts("PASS read-only file: real open/size/offset/short-read/EOF, unsupported FSCTL, retained read after handle close, final native close");
+     for(unsigned test=0;test<4;++test) {
+         request(p,"module.dll");switch(test) {case 0:p[5]|=2;break;case 1:p[8]=0;break;case 2:p[9]=0;break;case 3:p[12]=id;break;}
+-        wine_aros_files_dispatch(&files,(void *)p);assert(p[0] && !p[1] && v.opened==1);
++        wine_aros_files_dispatch(&files,0,(void *)p);assert(p[0] && !p[1] && v.opened==1);
+     }
+-    request(p,"module.dll");wine_aros_files_dispatch(&files,(void *)p);assert(!p[0] && p[1]!=id);ref=wine_aros_file_acquire(&files,p[1]);assert(ref);
++    request(p,"module.dll");wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0] && p[1]!=id);ref=wine_aros_file_acquire(&files,p[1]);assert(ref);
+     wine_aros_files_destroy(&files);assert(!handles.objects && v.closed==1);assert(!wine_aros_file_read(ref,0,buffer,2,&n) && n==2 && !memcmp(buffer,"MZ",2));
+     wine_aros_file_release(ref);assert(v.closed==v.opened);
+     struct wine_aros_files partial={0};ops.close_file=NULL;assert(!wine_aros_files_init(&partial,&ops,&handles));
+     char alias[256],other[256];snprintf(alias,sizeof(alias),"%s/alias.dll",v.root);snprintf(other,sizeof(other),"%s/other.dll",v.root);
+     assert(!link(name,alias));f=fopen(other,"wb");assert(f && fwrite(data,1,sizeof(data),f)==sizeof(data));assert(!fclose(f));
+-    request(p,"module.dll");wine_aros_files_dispatch(&files,(void *)p);assert(!p[0]);ref=wine_aros_file_acquire(&files,p[1]);assert(ref);
+-    request(p,"alias.dll");wine_aros_files_dispatch(&files,(void *)p);assert(!p[0]);struct wine_aros_file *same=wine_aros_file_acquire(&files,p[1]);assert(same);
+-    request(p,"other.dll");wine_aros_files_dispatch(&files,(void *)p);assert(!p[0]);struct wine_aros_file *different=wine_aros_file_acquire(&files,p[1]);assert(different);
++    request(p,"module.dll");wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0]);ref=wine_aros_file_acquire(&files,p[1]);assert(ref);
++    request(p,"alias.dll");wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0]);struct wine_aros_file *same=wine_aros_file_acquire(&files,p[1]);assert(same);
++    request(p,"other.dll");wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0]);struct wine_aros_file *different=wine_aros_file_acquire(&files,p[1]);assert(different);
+     wine_aros_files_destroy(&files);
+     assert(!wine_aros_file_same(ref,same));assert(wine_aros_file_same(ref,different)==0xc00000d4u);
+     wine_aros_file_release(ref);wine_aros_file_release(same);wine_aros_file_release(different);assert(v.closed==v.opened);
+diff --git a/dlls/ntdll/aros/tests/section.c b/dlls/ntdll/aros/tests/section.c
+index 47be8c16..4db50f84 100644
+--- a/dlls/ntdll/aros/tests/section.c
++++ b/dlls/ntdll/aros/tests/section.c
+@@ -31,7 +31,7 @@ static uint64_t file_open(struct wine_aros_files *f)
+     uint64_t p[32]={3,0x33,4,0,0x1000,0x80100000,0,0x2000,5,0x60,0,0,0,0x40,20,48};
+     const char *path="\\??\\C:\\x.x";assert(strlen(path)==10);
+     for(unsigned i=0;i<10;++i)((unsigned char *)p)[128+2*i]=path[i];
+-    wine_aros_files_dispatch(f,(void *)p);assert(!p[0]);return p[1];
++    wine_aros_files_dispatch(f,0,(void *)p);assert(!p[0]);return p[1];
+ }
+ static void create(uint64_t p[32],uint64_t file)
+ {memset(p,0,256);p[0]=3;p[1]=0x4a;p[2]=11;p[4]=0x1000;p[5]=0xf000d;p[7]=0x2000;p[8]=0x20;p[9]=0x1000000;p[10]=file;}
+-- 
+2.54.0 (Apple Git-157)
+

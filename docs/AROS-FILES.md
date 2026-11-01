@@ -110,8 +110,9 @@ separate. See wincompat-aros docs/console/create-contract-evidence.json.
 ## Synchronous file data and position
 
 Protocol15 implements NtReadFile and NtWriteFile using copied native staging
-buffers, with a deliberate128-byte per-call limit. Larger requests are refused,
-never truncated. Event/APC/context/Key inputs are unsupported. Null ByteOffset
+buffers. Writes retain a128-byte per-call limit; larger reads stream through
+channel-bound Native leases in128-byte fragments. Requests are never silently
+truncated. Event/APC/context/Key inputs are unsupported. Null ByteOffset
 or -2 selects the file object's current position; nonnegative explicit offsets
 also update that position after a successful operation. Negative append offsets
 are unsupported. Native offsets may have a tighter limit (the DOS provider uses
@@ -121,7 +122,8 @@ Reads copy only the actual returned bytes. A nonzero-length read returning zero
 bytes reports STATUS_END_OF_FILE with zero Information; zero-length reads succeed.
 Short successful writes advance by the actual count, and grow the tracked size
 only for bytes written. Read-only handles reject writes before the provider.
-Failed or malformed provider replies leave the logical position unchanged.
+Failed or malformed provider replies leave the logical position unchanged for
+that fragment; prior successful fragments retain their actual progress.
 Native providers must not claim more bytes than requested.
 
 Protocol16 supports NtQueryInformationFile/NtSetInformationFile for the eight-byte
@@ -180,3 +182,17 @@ and read-only attributes. The UTC volume profile converts DOS write time; missin
 creation/access/change metadata is zero. Actual Windows/native proof belongs to
 wincompat-aros; unsupported relative roots, long paths and full timestamp metadata
 are not claimed.
+
+
+### Retained large reads
+
+Read subop1 of protocol15 retains the file object and captures the starting
+offset. The trusted Native channel, a monotonic token and exact delivered cursor
+identify continuation subop2. Closing the public handle cannot invalidate the
+accepted read. Each provider call transfers at most128 bytes; guest code copies
+only those bytes and reports the accumulated count in the Windows IOSB.
+Short reads end successfully; EOF after a copied prefix ends with that prefix.
+Initial EOF returns STATUS_END_OF_FILE. Provider failures retire the lease,
+with the guest reporting prior bytes alongside the failure. Foreign, reordered
+and replayed continuations are refused. Teardown releases canceled leases;
+normal process exit requires an empty read list before teardown.

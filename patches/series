@@ -110,3 +110,4 @@
 0109-ntdll-aros-native-registry-view.patch
 0110-ntdll-aros-interpreted-x64-page-access.patch
 0111-ntdll-aros-anonymous-shared-sections.patch
+0112-ntdll-aros-streamed-file-reads.patch

@@ -1201,3 +1201,23 @@ replay matches treea62c1502d829b1c8052e8f39f134fe6acb790804. Receipts live in
 wincompat-aros artifacts/w-xlt-anonymous-*-qualified and
 artifacts/w-xlt-anonymous-queue-replay. Actual startup and console qualification
 are separate runtime results, not implied by these checks.
+
+
+## Streamed synchronous file reads (patch112)
+
+Original Wine AROS backend work, John Knipper, LGPL-2.1-or-later, against the
+locked Wine11.0 base; private downstream, no upstream submission. Independent
+QEMU/RSP observation showed a264-byte NtReadFile at offset120 refused by our
+128-byte dispatcher bound, followed by the real kernel32 load errorc000007b.
+The patch adds retained, channel/token/cursor-bound Native read leases and
+guest fragment copying/IOSB accumulation. Writes keep their explicit128-byte
+limit. Native file position reflects actual progress, with leases surviving
+handle closure and retiring on short read/EOF/error/teardown.
+
+HOST sanitizer, Windows layout, ARM64 dispatcher assembly and AROS object
+checks pass for file-I/O, readonly files, sections, create-file, output and
+directory contracts at source6644a427. Full112-patch replay matches tree
+c6a9ed26c4cba62614a36bc9779298e1ba95964c. Actual hybrid startup reaches the
+x64 fixture's two worker creations, then waits on the unsupported NtQueryObject
+used by translator ThreadTerm. This is not completed x64 console qualification.
+Evidence lives in wincompat-aros docs/desktop/streamed-read-evidence.json.
