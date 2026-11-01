@@ -49,3 +49,11 @@ hung-window timing and native queue producer/wake integration need separate
 qualification. Presentation, text and the interactive editor remain later gates.
 Run [test-queues.py](../tools/test-queues.py) for mechanism evidence; actual guest
 receipts live in wincompat-aros/docs/desktop/queue-evidence.json.
+
+
+The desktop paint owner publishes QS_PAINT using actual pending region/internal
+paint counts. A count change with remaining owners reasserts changed bits; the
+last validation clears readiness. Queue retirement first destroys its thread's
+windows so their paint sources drain while the queue still exists. Queue manager
+lifetime installs/removes the desktop publication callback. This is native source
+ownership and wake signaling, separately from WM_PAINT message construction.

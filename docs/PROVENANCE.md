@@ -763,3 +763,14 @@ region algebra owns custom shapes and temporary clipping results. No external
 patch copied or upstream submission. Compiled protocol assertions correct the
 previous interpretation of opcode161: custom/surface region; visible region is160.
 Custom pixel-format composition is explicitly unsupported, not approximated.
+
+
+## Window placement and owned pending paint
+
+Patch0073 is John Knipper's LGPL-2.1-or-later native backend extension. Contracts
+inspected in pinned server/window.c set_window_pos, update-region lifetime and
+paint count helpers, and server/queue.c queue bits/paint counts. Native placement
+uses staged rollback and conservative desktop invalidation rather than copying
+Wine's minimal exposure implementation. It may repaint extra valid pixels;
+software profile, pending ownership and future message delivery stay explicit.
+No external patch imported and no upstream submission.

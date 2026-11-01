@@ -1,0 +1,432 @@
+From 928c563eb923785df9438ba73f2806b5c72ba397 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 01:20:00 +0100
+Subject: [PATCH] ntdll: Place AROS windows with owned paint regions and queue
+ publication.
+
+---
+ dlls/ntdll/aros/server_desktop.c              | 140 +++++++++++++++++-
+ dlls/ntdll/aros/server_desktop.h              |   6 +
+ dlls/ntdll/aros/server_queue.c                |  17 ++-
+ dlls/ntdll/aros/tests/server-desktop-layout.c |   6 +
+ dlls/ntdll/aros/tests/server_desktop.c        |  71 ++++++++-
+ dlls/ntdll/aros/tests/server_queue.c          |  14 ++
+ 6 files changed, 244 insertions(+), 10 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index 9bed5f9..a5d01a9 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -21,8 +21,8 @@ struct wine_aros_root_window {
+     struct wine_aros_class *class;
+     uint64_t channel,instance,window_id,user_data;
+     uint32_t tid,ex_style,dpi,paint_flags,monitor_dpi;
+-    struct wine_aros_window_rect window_rect,client_rect,visible_rect,surface_rect;
+-    struct wine_aros_region clip;unsigned has_clip;
++    struct wine_aros_window_rect window_rect,client_rect,visible_rect,surface_rect,valid_rect;
++    struct wine_aros_region clip,update;unsigned has_clip;
+     int32_t is_unicode;unsigned linked,layered;
+     unsigned char *extra;uint32_t extra_size;
+ };
+@@ -47,6 +47,7 @@ static void put64(unsigned char *p,uint64_t n){for(unsigned i=0;i<8;++i)p[i]=(un
+ static struct wine_aros_handles *table(struct wine_aros_desktops *s){return s->stations->namespace->handles;}
+ static struct desktop_handle *handle(struct wine_aros_desktops *s,uint32_t id){return wine_aros_handle_get(table(s),id,WINE_AROS_DESKTOP);}
+ static void locator(unsigned char *reply,const struct wine_aros_desktop *d){put64(reply+8,d->slot->id);put64(reply+16,d->slot->offset);}
++static uint32_t publish_paint(struct wine_aros_desktops *,uint64_t);
+ static void unlink_window(struct wine_aros_root_window *w)
+ {
+     if(!w->linked)return;
+@@ -64,7 +65,7 @@ static int free_root(struct wine_aros_desktops *s,struct wine_aros_root_window *
+          * roll back even if the first shared-slot write was refused. */
+         s->failed=1;s->shared->poisoned=1;ok=0;
+     }
+-    wine_aros_region_destroy(&w->clip);
++    wine_aros_region_destroy(&w->clip);wine_aros_region_destroy(&w->update);
+     wine_aros_properties_destroy(&w->properties,s->classes->atoms);
+     free(w);*ptr=NULL;--s->root_count;return ok;
+ }
+@@ -210,8 +211,9 @@ static int destroy_window_leaf(struct wine_aros_desktops *s,struct wine_aros_roo
+     if(!wine_aros_shared_release(s->shared,w->slot)){s->failed=1;s->shared->poisoned=1;ok=0;}
+     for(struct wine_aros_root_window *p=s->windows;p;p=p->next)if(p->owner==w)p->owner=NULL;
+     struct wine_aros_root_window **p=&s->windows;while(*p!=w)p=&(*p)->next;*p=w->next;--s->window_count;
+-    wine_aros_region_destroy(&w->clip);
++    wine_aros_region_destroy(&w->clip);wine_aros_region_destroy(&w->update);
+     wine_aros_properties_destroy(&w->properties,s->classes->atoms);
++    if(publish_paint(s,w->channel)){s->failed=1;s->shared->poisoned=1;ok=0;}
+     if(!wine_aros_class_release(s->classes,w->class) || !wine_aros_desktop_user(s,w->channel,0)){s->failed=1;ok=0;}
+     wine_aros_desktop_release(w->desktop);free(w->extra);free(w);return ok;
+ }
+@@ -237,6 +239,8 @@ static int destroy_thread_windows(struct wine_aros_desktops *s,uint64_t channel,
+         if(!w)break;if(!destroy_window(s,w,force)){ok=0;if(!force)break;}}
+     return ok;
+ }
++int wine_aros_windows_forget(struct wine_aros_desktops *s,uint64_t channel)
++{return s && s->stations && destroy_thread_windows(s,channel,1) && !s->failed && !s->shared->poisoned;}
+ int wine_aros_desktops_forget(struct wine_aros_desktops *s,uint64_t channel)
+ {
+     if(!destroy_thread_windows(s,channel,1))s->failed=1;
+@@ -446,6 +450,30 @@ static struct wine_aros_root_window *known_window(struct wine_aros_desktops *s,u
+     struct wine_aros_root_info info;
+     return wine_aros_desktop_root_info(s,handle,&info)?wine_aros_user_get(s->users,handle,1,NULL):NULL;
+ }
++static uint32_t publish_paint(struct wine_aros_desktops *s,uint64_t channel)
++{
++    if(!channel || !s->publish_paint)return 0;
++    unsigned count=0;for(struct wine_aros_root_window *w=s->windows;w;w=w->next)
++        if(w->channel==channel){if(w->update.count)++count;if(w->paint_flags&0x10)++count;}
++    uint32_t status=s->publish_paint(s->switch_opaque,channel,count);
++    if(status){s->failed=1;s->shared->poisoned=1;}return status;
++}
++uint32_t wine_aros_window_update(struct wine_aros_desktops *s,uint32_t handle,struct wine_aros_region *out,uint32_t *flags)
++{
++    if(!out || !flags)return INVALID;struct wine_aros_root_window *w=known_window(s,handle);if(!w)return 0xc0010578u;
++    uint32_t status=wine_aros_region_assign(out,w->update.rects,w->update.count);if(!status)*flags=w->paint_flags;return status;
++}
++uint32_t wine_aros_window_invalidate(struct wine_aros_desktops *s,uint32_t handle,const struct wine_aros_region *region)
++{
++    struct wine_aros_root_window *w=known_window(s,handle);if(!w)return 0xc0010578u;
++    uint32_t status=wine_aros_region_combine(&w->update,&w->update,region,WINE_AROS_REGION_UNION);
++    if(!status && w->update.count){w->paint_flags|=0x60;status=publish_paint(s,w->channel);}return status;
++}
++uint32_t wine_aros_window_validate(struct wine_aros_desktops *s,uint32_t handle)
++{
++    struct wine_aros_root_window *w=known_window(s,handle);if(!w)return 0xc0010578u;
++    wine_aros_region_destroy(&w->update);w->paint_flags&=~0xf0u;return publish_paint(s,w->channel);
++}
+ uint32_t wine_aros_window_geometry(struct wine_aros_desktops *s,uint32_t handle,
+     const struct wine_aros_window_rect *window,const struct wine_aros_window_rect *client,uint32_t monitor_dpi)
+ {
+@@ -711,19 +739,121 @@ static uint32_t get_window_region(struct wine_aros_desktops *s,const unsigned ch
+     *extra=bytes;
+ done:wine_aros_region_destroy(&region);return status;
+ }
++static uint32_t paint_bounds(struct wine_aros_root_window *w,struct wine_aros_region *region)
++{
++    if(!window_visible(w))return 0;
++    struct wine_aros_window_rect bounds=intersect_rects(w->window_rect,w->window_rect);
++    uint32_t status=wine_aros_region_assign(region,&bounds,1);
++    if(w==w->desktop->top)return status;
++    int64_t x=w->window_rect.left,y=w->window_rect.top;
++    for(struct wine_aros_root_window *p=w->parent;!status && p && p!=w->desktop->top;p=p->parent) {
++        struct wine_aros_region clip={0};bounds=intersect_rects(p->client_rect,p->window_rect);
++        x+=p->client_rect.left;y+=p->client_rect.top;
++        status=wine_aros_region_offset(region,p->client_rect.left,p->client_rect.top);
++        if(!status)status=wine_aros_region_assign(&clip,&bounds,1);
++        if(!status)status=wine_aros_region_combine(region,region,&clip,WINE_AROS_REGION_INTERSECT);
++        wine_aros_region_destroy(&clip);
++    }
++    if(!status)status=wine_aros_region_offset(region,-x,-y);return status;
++}
++struct placement_stage {
++    struct wine_aros_root_window *window,saved;
++    struct wine_aros_region update;
++    uint32_t flags;int visible;
++};
++static struct wine_aros_window_rect decode_rect(const unsigned char *p)
++{return (struct wine_aros_window_rect){(int32_t)get(p),(int32_t)get(p+4),(int32_t)get(p+8),(int32_t)get(p+12)};}
++static uint32_t mirror_position(struct wine_aros_window_rect *r,const struct wine_aros_window_rect *parent)
++{
++    int64_t width=(int64_t)parent->right-parent->left,l=width-r->right,right=width-r->left;
++    if(l<INT32_MIN || l>INT32_MAX || right<INT32_MIN || right>INT32_MAX)return 0xc0000095u;
++    r->left=(int32_t)l;r->right=(int32_t)right;return 0;
++}
++static uint32_t shift_position(struct wine_aros_window_rect *r,int64_t x)
++{
++    int64_t l=(int64_t)r->left+x,right=(int64_t)r->right+x;
++    if(l<INT32_MIN || l>INT32_MAX || right<INT32_MIN || right>INT32_MAX)return 0xc0000095u;
++    r->left=(int32_t)l;r->right=(int32_t)right;return 0;
++}
++static uint32_t set_window_position(struct wine_aros_desktops *s,const unsigned char *req,size_t size,unsigned char *reply)
++{
++    if(size<64 || size>112 || (size-64)%16)return INVALID;
++    struct wine_aros_root_window *w=known_window(s,get(req+20));if(!w)return 0xc0010578u;
++    uint32_t flags=(uint16_t)(req[12]|((uint16_t)req[13]<<8)),paint=(uint16_t)(req[14]|((uint16_t)req[15]<<8));
++    if(paint&~1u || (w->paint_flags&6))return UNSUPPORTED; /* software-surface profile */
++    if(!get(req+16))return INVALID;
++    struct wine_aros_window_rect rects[5];rects[0]=decode_rect(req+28);rects[1]=decode_rect(req+44);
++    if(rects[0].right<rects[0].left || rects[0].bottom<rects[0].top)return INVALID;
++    rects[2]=size>=80?decode_rect(req+64):rects[0];rects[3]=size>=96?decode_rect(req+80):rects[2];
++    rects[4]=size>=112?decode_rect(req+96):(struct wine_aros_window_rect){0};
++    if(!w->parent)flags|=4;
++    uint32_t status=0;
++    if(w->parent && (w->parent->ex_style&0x400000))for(unsigned i=0;i<5;++i)if((status=mirror_position(rects+i,&w->parent->client_rect)))return status;
++    size_t capacity=s->window_count+s->root_count,n=0;
++    struct placement_stage *stages=calloc(capacity,sizeof(*stages));if(!stages)return NO_MEMORY;
++    for(struct wine_aros_root_window *p=s->windows;p;p=p->next)if(p->desktop==w->desktop){stages[n].window=p;stages[n].saved=*p;stages[n++].visible=window_visible(p);}
++    struct wine_aros_root_window *roots[]={w->desktop->top,w->desktop->message};
++    for(unsigned i=0;i<2;++i)if(roots[i]){stages[n].window=roots[i];stages[n].saved=*roots[i];stages[n++].visible=window_visible(roots[i]);}
++    struct wine_aros_root_window old=*w;int was_visible=window_visible(w);
++    w->window_rect=rects[0];w->client_rect=rects[1];w->visible_rect=rects[2];w->surface_rect=rects[3];w->valid_rect=rects[4];
++    w->monitor_dpi=get(req+16);w->paint_flags=(w->paint_flags&~7u)|paint;
++    if(!(flags&4) && (status=wine_aros_window_link(s,w->handle,get(req+24))))goto rollback;
++    if(flags&0x40)w->style|=0x10000000;else if(flags&0x80)w->style&=~0x10000000u;
++    if(w->ex_style&0x400000) {
++        int64_t delta=((int64_t)w->client_rect.right-w->client_rect.left)-((int64_t)old.client_rect.right-old.client_rect.left);
++        if(delta)for(struct wine_aros_root_window *p=w->children;p;p=p->sibling) {
++            if((status=shift_position(&p->window_rect,delta)) || (status=shift_position(&p->client_rect,delta)) ||
++               (status=shift_position(&p->visible_rect,delta)) || (status=shift_position(&p->surface_rect,delta)))goto rollback;
++        }
++    }
++    /* Conservative exposure repaints visible windows on the affected desktop.
++     * This may over-invalidate, but preserves all required exposed pixels and
++     * pending data; native presentation still owns top-level occlusion. */
++    int changed=memcmp(&old.window_rect,&w->window_rect,sizeof(old.window_rect)) || memcmp(&old.client_rect,&w->client_rect,sizeof(old.client_rect)) ||
++        memcmp(&old.visible_rect,&w->visible_rect,sizeof(old.visible_rect)) || memcmp(&old.surface_rect,&w->surface_rect,sizeof(old.surface_rect)) ||
++        old.style!=w->style || old.ex_style!=w->ex_style || old.previous!=w->previous || old.linked!=w->linked || (flags&0x20) ||
++        memcmp(&rects[4],&rects[1],sizeof(rects[4]));
++    int redraw=!(flags&8) && changed && (was_visible || window_visible(w));
++    for(size_t i=0;i<n;++i) {
++        struct placement_stage *st=stages+i;struct wine_aros_root_window *p=st->window;st->flags=p->paint_flags;
++        if(!window_visible(p)) {
++            if(st->visible)st->flags&=~0xf0u;
++            else status=wine_aros_region_assign(&st->update,p->update.rects,p->update.count);
++        } else {
++            struct wine_aros_region visible={0};status=paint_bounds(p,&visible);
++            if(!status)status=wine_aros_region_combine(&st->update,&p->update,&visible,WINE_AROS_REGION_INTERSECT);
++            if(!status && redraw)status=wine_aros_region_combine(&st->update,&st->update,&visible,WINE_AROS_REGION_UNION);
++            if(!status && redraw && st->update.count)st->flags|=0x60;
++            wine_aros_region_destroy(&visible);
++        }
++        if(status)goto rollback;
++    }
++    /* No allocation or other fallible native state mutation follows this
++     * point. Queue publication failure is an irreversible fail-stop. */
++    for(size_t i=0;i<n;++i){struct placement_stage *st=stages+i;
++        wine_aros_region_destroy(&st->window->update);st->window->update=st->update;st->update=(struct wine_aros_region){0};st->window->paint_flags=st->flags;}
++    for(size_t i=0;i<n;++i)if((status=publish_paint(s,stages[i].window->channel)))goto done;
++    put(reply+8,w->style);put(reply+12,w->ex_style);
++    struct wine_aros_root_window *top=w;while(!(top->paint_flags&1) && top->parent && top->parent!=w->desktop->top)top=top->parent;
++    if(window_visible(top) && (top->paint_flags&1))put(reply+16,top->handle);
++    goto done;
++rollback:for(size_t i=0;i<n;++i)*stages[i].window=stages[i].saved;
++done:for(size_t i=0;i<n;++i)wine_aros_region_destroy(&stages[i].update);free(stages);return status;
++}
+ uint32_t wine_aros_desktops_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,unsigned char *reply,size_t capacity,size_t *written)
+ {
+     struct wine_aros_desktops *s=opaque;
+     if(!s || !s->stations || s->failed || s->shared->poisoned || !channel || !req || !reply || !written || size<64 || capacity<64 || size-64>518 ||
+        get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
+     uint32_t op=get(req),status=0;size_t extra=0;
+-    if(op!=142 && op!=143 && op!=144 && op!=156 && op!=160 && op!=161 && (op<146 || op>148) && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
++    if(op!=142 && op!=143 && op!=144 && op!=155 && op!=156 && op!=160 && op!=161 && (op<146 || op>148) && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
+     memset(reply,0,64);
+     struct wine_aros_thread *thread=wine_aros_thread_by_channel(s->threads,channel);
+     if(!thread)status=0xc000000bu;
+     struct wine_aros_desktop_binding *caller=NULL;
+     if(!status)status=binding(s,wine_aros_thread_id(thread),&caller);
+     if(status)goto done;
++    if(op==155){status=set_window_position(s,req,size,reply);goto done;}
+     if(op==161){status=size==64?get_window_region(s,req,reply,capacity,&extra):INVALID;goto done;}
+     if(op==160){status=size==64?get_visible_region(s,req,reply,capacity,&extra):INVALID;goto done;}
+     if(op==156){status=size==64?window_rectangles(s,req,reply):INVALID;goto done;}
+diff --git a/dlls/ntdll/aros/server_desktop.h b/dlls/ntdll/aros/server_desktop.h
+index ebd428b..9d668bc 100644
+--- a/dlls/ntdll/aros/server_desktop.h
++++ b/dlls/ntdll/aros/server_desktop.h
+@@ -40,6 +40,7 @@ struct wine_aros_desktops {
+     void *switch_opaque;
+     uint32_t (*switch_input)(void *,uint64_t,struct wine_aros_desktop *);
+     uint32_t (*prepare_window_input)(void *,uint64_t);
++    uint32_t (*publish_paint)(void *,uint64_t,unsigned);
+     uint32_t default_handle;unsigned live,binding_count,failed;
+ };
+ int wine_aros_desktops_init(struct wine_aros_desktops *,struct wine_aros_winstations *,struct wine_aros_shared_objects *,struct wine_aros_threads *);
+@@ -47,6 +48,11 @@ int wine_aros_desktops_init(struct wine_aros_desktops *,struct wine_aros_winstat
+  * clients run; destroy desktops before USER/class/shared managers. */
+ int wine_aros_desktops_roots(struct wine_aros_desktops *,struct wine_aros_users *,struct wine_aros_classes *);
+ int wine_aros_desktop_root_info(struct wine_aros_desktops *,uint32_t handle,struct wine_aros_root_info *);
++/* Native paint ownership: regions use window-relative coordinates. */
++uint32_t wine_aros_window_invalidate(struct wine_aros_desktops *,uint32_t,const struct wine_aros_region *);
++uint32_t wine_aros_window_validate(struct wine_aros_desktops *,uint32_t);
++uint32_t wine_aros_window_update(struct wine_aros_desktops *,uint32_t,struct wine_aros_region *,uint32_t *flags);
++int wine_aros_windows_forget(struct wine_aros_desktops *,uint64_t);
+ /* Retained native desktop identity for input owners, independent of handles. */
+ uint32_t wine_aros_desktop_current(struct wine_aros_desktops *,uint64_t channel,struct wine_aros_desktop **);
+ int wine_aros_desktop_retain(struct wine_aros_desktop *);
+diff --git a/dlls/ntdll/aros/server_queue.c b/dlls/ntdll/aros/server_queue.c
+index 4a2bbe0..26b7e13 100644
+--- a/dlls/ntdll/aros/server_queue.c
++++ b/dlls/ntdll/aros/server_queue.c
+@@ -16,7 +16,7 @@ struct wine_aros_queue {
+     struct wine_aros_shared_slot *queue,*input;
+     struct wine_aros_event *event;
+     uint64_t channel,tid;
+-    unsigned refs,active;
++    unsigned refs,active,paint_count;
+     unsigned char payload[QUEUE_BYTES];
+ };
+ static uint32_t get(const unsigned char *p)
+@@ -86,15 +86,24 @@ static uint32_t switch_input(void *opaque,uint64_t channel,struct wine_aros_desk
+ }
+ static uint32_t prepare_window_input(void *opaque,uint64_t channel)
+ {struct wine_aros_queue *q=NULL;return create(opaque,channel,&q);}
++static uint32_t publish_paint(void *opaque,uint64_t channel,unsigned count)
++{
++    struct wine_aros_queues *s=opaque;struct wine_aros_queue *q=find(s,channel);
++    if(!q)return count?BAD_HANDLE:0;
++    if(q->paint_count==count)return 0;
++    uint32_t status=wine_aros_queue_bits(s,channel,count?0x20:0,count?0:0x20);
++    if(!status)q->paint_count=count;return status;
++}
+ int wine_aros_queues_init(struct wine_aros_queues *s,struct wine_aros_desktops *desktops,void *opaque,uint64_t (*clock_us)(void *))
+ {
+-    if(!s || s->desktops || s->head || !desktops || !desktops->shared || desktops->switch_input || desktops->prepare_window_input || desktops->failed || desktops->shared->poisoned || !clock_us)return 0;
++    if(!s || s->desktops || s->head || !desktops || !desktops->shared || desktops->switch_input || desktops->prepare_window_input || desktops->publish_paint || desktops->failed || desktops->shared->poisoned || !clock_us)return 0;
+     s->desktops=desktops;s->clock_opaque=opaque;s->clock_us=clock_us;
+-    desktops->switch_opaque=s;desktops->switch_input=switch_input;desktops->prepare_window_input=prepare_window_input;return 1;
++    desktops->switch_opaque=s;desktops->switch_input=switch_input;desktops->prepare_window_input=prepare_window_input;desktops->publish_paint=publish_paint;return 1;
+ }
+ int wine_aros_queues_forget(struct wine_aros_queues *s,uint64_t channel)
+ {
+     if(!s || !s->desktops)return 0;
++    if(!wine_aros_windows_forget(s->desktops,channel))return 0;
+     struct wine_aros_queue *q=find(s,channel);if(!q)return !s->failed && !store(s)->poisoned;
+     /* Revoke both published objects before releasing desktop ownership. A
+      * failed compound retirement is irreversible and must stop all clients. */
+@@ -113,7 +122,7 @@ int wine_aros_queues_destroy(struct wine_aros_queues *s)
+         wine_aros_queues_forget(s,q->channel);
+     }
+     int ok=!s->failed && !store(s)->poisoned && !s->head && !s->live && !s->active;
+-    s->desktops->switch_opaque=NULL;s->desktops->switch_input=NULL;s->desktops->prepare_window_input=NULL;
++    s->desktops->switch_opaque=NULL;s->desktops->switch_input=NULL;s->desktops->prepare_window_input=NULL;s->desktops->publish_paint=NULL;
+     memset(s,0,sizeof(*s));return ok;
+ }
+ static uint32_t event_probe(void *opaque,uint64_t channel,unsigned prior)
+diff --git a/dlls/ntdll/aros/tests/server-desktop-layout.c b/dlls/ntdll/aros/tests/server-desktop-layout.c
+index facb9d7..fbecbc6 100644
+--- a/dlls/ntdll/aros/tests/server-desktop-layout.c
++++ b/dlls/ntdll/aros/tests/server-desktop-layout.c
+@@ -56,3 +56,9 @@ _Static_assert(DCX_WINDOW==1 && DCX_CLIPCHILDREN==8 && DCX_PARENTCLIP==32 && SET
+ _Static_assert(REQ_get_window_region==161,"custom/surface region request");
+ _Static_assert(offsetof(struct get_window_region_request,window)==12 && offsetof(struct get_window_region_request,surface)==16,"window region input");
+ _Static_assert(offsetof(struct get_window_region_reply,visible_rect)==8 && offsetof(struct get_window_region_reply,total_size)==24,"window region reply");
++
++_Static_assert(REQ_set_window_pos==155,"placement request");
++_Static_assert(offsetof(struct set_window_pos_request,swp_flags)==12 && offsetof(struct set_window_pos_request,paint_flags)==14 && offsetof(struct set_window_pos_request,monitor_dpi)==16,"placement flags");
++_Static_assert(offsetof(struct set_window_pos_request,handle)==20 && offsetof(struct set_window_pos_request,previous)==24 && offsetof(struct set_window_pos_request,window)==28 && offsetof(struct set_window_pos_request,client)==44,"placement geometry");
++_Static_assert(offsetof(struct set_window_pos_reply,new_style)==8 && offsetof(struct set_window_pos_reply,new_ex_style)==12 && offsetof(struct set_window_pos_reply,surface_win)==16,"placement result");
++_Static_assert(SWP_NOZORDER==4 && SWP_NOREDRAW==8 && SWP_FRAMECHANGED==32 && SWP_SHOWWINDOW==64 && SWP_HIDEWINDOW==128 && QS_PAINT==32,"position and paint bits");
+diff --git a/dlls/ntdll/aros/tests/server_desktop.c b/dlls/ntdll/aros/tests/server_desktop.c
+index cea2b5b..88f54cc 100644
+--- a/dlls/ntdll/aros/tests/server_desktop.c
++++ b/dlls/ntdll/aros/tests/server_desktop.c
+@@ -19,6 +19,7 @@ struct fixture {
+     struct wine_aros_winstations stations;struct wine_aros_shared_objects shared;struct wine_aros_threads threads;
+     struct wine_aros_users users;struct wine_aros_classes classes;
+     struct wine_aros_desktops desktops;struct wine_aros_thread *main,*worker;uint32_t root,station;uint64_t worker_handle;
++    unsigned paints[2],paint_calls,paint_fail;
+ };
+ static uint32_t rpc(struct fixture *f,int station,uint64_t channel,unsigned op,unsigned a,unsigned b,unsigned c,unsigned d,const char *name,unsigned char reply[640])
+ {
+@@ -266,6 +267,74 @@ static void visible_checks(void)
+     assert(visible_rpc(&f,0,0,640,reply)==0xc0010578u);
+     finish(&f,1);puts("PASS visible regions: linked siblings, transparent/minimized parents, child/custom/surface clipping, overflow and complete rundown");
+ }
++static uint32_t fixture_paint(void *opaque,uint64_t channel,unsigned count)
++{
++    struct fixture *f=opaque;assert(channel==11 || channel==22);
++    if(++f->paint_calls==f->paint_fail)return 0xc0000001u;
++    f->paints[channel==22]=count;return 0;
++}
++static uint32_t placement_surface_rpc(struct fixture *f,uint32_t window,uint32_t previous,uint16_t flags,uint16_t paint,
++    struct wine_aros_window_rect wr,struct wine_aros_window_rect cr,struct wine_aros_window_rect surface,unsigned char reply[640])
++{
++    unsigned char req[112]={0};size_t written=0;put(req,155);put(req+4,48);put(req+8,576);put(req+12,flags|((uint32_t)paint<<16));
++    put(req+16,96);put(req+20,window);put(req+24,previous);
++    const struct wine_aros_window_rect *rects[]={&wr,&cr,&wr,&surface};unsigned offsets[]={28,44,64,80};
++    for(unsigned i=0;i<4;++i){unsigned char *p=req+offsets[i];put(p,(uint32_t)rects[i]->left);put(p+4,(uint32_t)rects[i]->top);put(p+8,(uint32_t)rects[i]->right);put(p+12,(uint32_t)rects[i]->bottom);}
++    assert(!wine_aros_desktops_execute(&f->desktops,11,req,sizeof(req),reply,640,&written) && written==64);return get(reply);
++}
++static uint32_t placement_rpc(struct fixture *f,uint32_t window,uint32_t previous,uint16_t flags,uint16_t paint,
++    struct wine_aros_window_rect wr,struct wine_aros_window_rect cr,unsigned char reply[640])
++{return placement_surface_rpc(f,window,previous,flags,paint,wr,cr,wr,reply);}
++static void placement_checks(void)
++{
++    struct fixture f;init(&f);register_roots(&f);f.desktops.prepare_window_input=fixture_prepare_input;
++    f.desktops.switch_opaque=&f;f.desktops.publish_paint=fixture_paint;
++    unsigned char reply[640];uint32_t desktop=create(&f,"Default",reply);
++    assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,reply));assert(!rpc(&f,0,11,144,1,0,0,0,NULL,reply));uint32_t root=get(reply+8);
++    assert(!window_request(&f,11,root,0,0x8001,0xcf0000,reply));uint32_t main=get(reply+8);
++    struct wine_aros_window_rect wr={80,60,560,380};
++    assert(!placement_rpc(&f,main,0,0x3c,1,wr,wr,reply) && !get(reply+16) && !f.paints[0]);
++    assert(!rectangle_rpc(&f,main,3,96,reply));expect_rect(reply+8,80,60,560,380);
++    assert(!placement_rpc(&f,main,0,0x40,1,wr,wr,reply) && get(reply+16)==main && f.paints[0]==1);
++    struct wine_aros_region update={0};uint32_t flags=0;
++    assert(!wine_aros_window_update(&f.desktops,main,&update,&flags) && update.count==1 && (flags&0x60)==0x60);
++    assert(update.rects[0].left==0 && update.rects[0].right==480 && update.rects[0].bottom==320);wine_aros_region_destroy(&update);
++    struct wine_aros_window_rect tiny={80,60,81,61};
++    assert(!placement_surface_rpc(&f,main,0,0xc,1,wr,wr,tiny,reply));
++    assert(!wine_aros_window_update(&f.desktops,main,&update,&flags) && update.count==1 && update.rects[0].right==480 && update.rects[0].bottom==320);
++    wine_aros_region_destroy(&update);assert(!wine_aros_window_surface(&f.desktops,main,&wr,&wr,1));
++    assert(!window_request(&f,11,main,0,0x8001,0x50000000,reply));uint32_t child=get(reply+8);
++    struct wine_aros_window_rect cr={10,10,110,60};
++    assert(!placement_rpc(&f,child,0,0x40,1,cr,cr,reply) && f.paints[0]==2);
++    assert(!rectangle_rpc(&f,child,3,96,reply));expect_rect(reply+8,90,70,190,120);
++    assert(!wine_aros_window_validate(&f.desktops,main) && f.paints[0]==1);
++    assert(!wine_aros_window_validate(&f.desktops,child) && !f.paints[0]);
++    assert(!placement_rpc(&f,main,0,4,1,wr,wr,reply) && f.paints[0]==2); /* empty valid area invalidates unchanged geometry */
++    assert(!wine_aros_window_validate(&f.desktops,main) && !wine_aros_window_validate(&f.desktops,child) && !f.paints[0]);
++    wr=(struct wine_aros_window_rect){90,70,570,390};
++    assert(!placement_rpc(&f,main,0,0xc,1,wr,wr,reply) && !f.paints[0]);
++    assert(!rectangle_rpc(&f,child,3,96,reply));expect_rect(reply+8,100,80,200,130);
++    wr.right=670;wr.bottom=410;assert(!placement_rpc(&f,main,0,4,1,wr,wr,reply) && f.paints[0]==2);
++    unsigned calls=f.paint_calls;struct wine_aros_window_rect bad={1,1,500,500};
++    assert(placement_rpc(&f,main,0xdeadbeef,0,1,bad,bad,reply)==0xc0010578u && f.paint_calls==calls);
++    assert(!rectangle_rpc(&f,main,3,96,reply));expect_rect(reply+8,90,70,670,410);
++    assert(placement_rpc(&f,main,0,0,2,bad,bad,reply)==0xc00000bbu && f.paint_calls==calls);
++    assert(!placement_rpc(&f,main,0,0x84,1,wr,wr,reply) && !f.paints[0]);
++    assert(!wine_aros_window_update(&f.desktops,child,&update,&flags) && !update.count);wine_aros_region_destroy(&update);
++    assert(!metadata_rpc(&f,148,main,-20,0,0x400000,reply));wr=(struct wine_aros_window_rect){0,0,200,100};
++    assert(!placement_rpc(&f,main,0,0x40,1,wr,wr,reply));cr=(struct wine_aros_window_rect){20,10,40,30};
++    assert(!placement_rpc(&f,child,0,4,1,cr,cr,reply));assert(!rectangle_rpc(&f,child,2,96,reply));expect_rect(reply+8,20,10,40,30);
++    wr.right=250;assert(!placement_rpc(&f,main,0,4,1,wr,wr,reply));assert(!rectangle_rpc(&f,child,2,96,reply));expect_rect(reply+8,20,10,40,30);
++    struct wine_aros_window_rect large={INT32_MAX-1,0,INT32_MAX,1};assert(!wine_aros_window_geometry(&f.desktops,child,&large,&large,96));
++    wr.right=251;assert(placement_rpc(&f,main,0,4,1,wr,wr,reply)==0xc0000095u);
++    assert(!rectangle_rpc(&f,main,3,96,reply));expect_rect(reply+8,0,0,250,100);
++    finish(&f,1);
++    init(&f);register_roots(&f);f.desktops.prepare_window_input=fixture_prepare_input;f.desktops.switch_opaque=&f;f.desktops.publish_paint=fixture_paint;
++    desktop=create(&f,"Default",reply);assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,reply));assert(!rpc(&f,0,11,144,1,0,0,0,NULL,reply));root=get(reply+8);
++    assert(!window_request(&f,11,root,0,0x8001,0,reply));main=get(reply+8);wr=(struct wine_aros_window_rect){0,0,100,100};f.paint_fail=f.paint_calls+1;
++    assert(placement_rpc(&f,main,0,0x40,1,wr,wr,reply) && f.shared.poisoned && f.desktops.failed);finish(&f,0);
++    puts("PASS placement: hidden/show/move/resize/hide, preserved paint ownership, rollback, RTL child anchors and publication fail-stop");
++}
+ static void root_checks(void)
+ {
+     struct fixture f;init(&f);register_roots(&f);unsigned char reply[640];
+@@ -361,7 +430,7 @@ static void monitor_checks(void)
+ }
+ int main(int argc,char **argv)
+ {
+-    assert(argc==2);nls_path=argv[1];root_checks();monitor_checks();window_checks();window_failure_checks();visible_checks();
++    assert(argc==2);nls_path=argv[1];root_checks();monitor_checks();window_checks();window_failure_checks();visible_checks();placement_checks();
+     struct fixture f;init(&f);unsigned char reply[640];
+     assert(!rpc(&f,0,11,182,2,0,0,0,NULL,reply) && !get(reply+24));
+     assert(rpc(&f,0,11,182,999,0,0,0,NULL,reply)==0xc000000bu);
+diff --git a/dlls/ntdll/aros/tests/server_queue.c b/dlls/ntdll/aros/tests/server_queue.c
+index 32f4895..84ab7a4 100644
+--- a/dlls/ntdll/aros/tests/server_queue.c
++++ b/dlls/ntdll/aros/tests/server_queue.c
+@@ -32,6 +32,20 @@ int main(int argc,char **argv)
+     assert(!qr(&q,11,113,0,0,0,out));uint64_t alias=get(out+8);assert(alias!=handle);
+     struct wine_aros_events events={0};assert(wine_aros_events_init(&events,&f.handles));
+     assert(wine_aros_event_set(&events,handle,NULL)==0xc0000008u);
++    register_roots(&f);assert(!rpc(&f,0,11,144,1,0,0,0,NULL,out));uint32_t root=get(out+8);
++    assert(!window_request(&f,11,root,0,0x8001,0, out));uint32_t window=get(out+8);
++    struct wine_aros_window_rect rect={0,0,100,100};
++    assert(!qr(&q,11,116,0x20,0x20,0,out));
++    assert(!placement_rpc(&f,window,0,0x40,1,rect,rect,out));assert(get(memory+offset+16+12)&0x20);
++    assert(!qr(&q,11,117,0x20,0,0,out) && !(get(memory+offset+16+20)&0x20));
++    assert(!window_request(&f,11,window,0,0x8001,0,out));uint32_t paint_child=get(out+8);
++    struct wine_aros_window_rect child_rect={10,10,20,20};assert(!placement_rpc(&f,paint_child,0,0x40,1,child_rect,child_rect,out));
++    assert(get(memory+offset+16+20)&0x20); /* a second pending window reasserts changed bits */
++    struct wine_aros_waitable paint_ref;assert(!wine_aros_queue_wait(&q,alias,&paint_ref));assert(paint_ref.probe(paint_ref.object,11,0)==0);
++    assert(!wine_aros_window_validate(&f.desktops,window));assert(get(memory+offset+16+12)&0x20);
++    assert(!wine_aros_window_validate(&f.desktops,paint_child));assert(!(get(memory+offset+16+12)&0x20));assert(paint_ref.probe(paint_ref.object,11,0)==0x103u);paint_ref.release(paint_ref.object);
++    assert(!rpc(&f,0,11,143,window,0,0,0,NULL,out));
++    puts("PASS paint queues: real window update ownership sets QS_PAINT, signals wait and validation clears producer state");
+     struct wine_aros_waits waits={0};struct wine_aros_wait_ops ops={NULL,clock_us,wake};
+     assert(wine_aros_waits_init(&waits,&events,&f.threads,&ops));waits.extra_opaque=&q;waits.extra_acquire=wine_aros_queue_wait;
+     assert(!qr(&q,11,116,8,8,0,out));assert(get(memory+offset+16+8)==8 && get(memory+offset+16+16)==8);
+-- 
+2.54.0 (Apple Git-157)
+

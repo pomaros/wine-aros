@@ -193,6 +193,48 @@ integration; empty initial reads are not an interactive-window qualification.
 
 [Region ownership and queries](AROS-REGIONS.md) add ordered child linking,
 custom shapes and visible/software-surface clipping. Native placement helpers
-copy actual geometry/region ownership; server155 exposure and paint invalidation
-remain a separate integration boundary. Custom pixel-format composition refuses
+copy actual geometry/region ownership; the placement transaction owns exposure and pending paint invalidation
+separately from these helpers. Custom pixel-format composition refuses
 explicitly rather than returning a surface without required holes.
+
+## Placement and pending paint ownership
+
+Server155 copies window/client/visible/surface/valid rectangles from Wine and
+updates the software-surface profile. It validates shape, monitor DPI, parent
+RTL conversions and sibling insertion before completing the request. Rectangles
+are already resolved by Win32u; SWP move/size decisions are not recomputed from
+stale native coordinates. SHOW/HIDE updates style, and RTL parent width changes
+shift linked children while retaining their right-edge anchors. Reply fields
+report actual style, extended style and visible clipping-surface owner.
+
+Placement stages native geometry/linkage and independent pending update regions
+while clients are stopped in the controller. Invalid input, coordinate overflow
+or staging allocation failure restores the previous geometry/linkage and keeps
+old pending regions. Only after successful staging are update-region ownership
+and paint counts committed. An irreversible queue publication failure poisons
+the session; clients must stop rather than observe a partially published result.
+
+Exposure is conservatively implemented by invalidating visible windows on the
+affected desktop when a redraw-requiring placement changes geometry, visibility,
+order, frame or valid-pixel coverage. This can repaint more than Wine's minimal
+exposure algorithm, but preserves pixels requiring repaint. Pending regions use
+window coordinates and are cropped to window/ancestor client bounds; a temporary
+small surface does not discard pending window pixels. NOREDRAW suppresses fresh
+exposure while retaining/cropping owned updates. Hiding a parent validates its
+newly hidden descendants. Custom pixel-format and layered surface placement are
+explicitly unsupported until their producers/composition semantics are supplied.
+
+Native region update/validation APIs retain per-window paint ownership. The queue
+manager publishes QS_PAINT from the thread's actual pending window/internal-paint
+counts and signals its existing wait event. Count changes reassert changed bits;
+removing one pending window keeps paint readiness while others remain. Validation
+clears the bit after the last owner drains. Thread queue retirement removes its
+windows before releasing queue/input backing; stopped-process teardown releases
+all regions and references. These bits do not themselves deliver WM_PAINT.
+
+HOST tests verify hidden/show/move/resize/hide, preserved updates across a tiny
+surface, zero valid-pixel coverage, rollback, RTL anchors, queue changed/wake bits,
+wait-event readiness and publication fail-stop. Actual Windows fixture issues
+placements, checks screen rectangles and reads real QS_PAINT shared state through
+show/hide. Native presentation and paint-message delivery require subsequent
+providers and acceptance beyond placement/queue ownership.
