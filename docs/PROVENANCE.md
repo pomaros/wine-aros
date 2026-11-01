@@ -742,3 +742,13 @@ Native storage and checked signed64 arithmetic are original backend code;
 signed rounding/overflow refusal intentionally avoid wrapped coordinates.
 No external patch imported and no upstream submission. Server155 placement and
 nonzero Wine-driven geometry are separate from initial query qualification.
+
+
+## Region algebra foundation
+
+Patch0071 is John Knipper's original LGPL-2.1-or-later native backend code.
+Canonical band and empty-wire contracts were inspected in pinned server/region.c;
+the implementation uses an independent y-boundary/interval sweep, without copying
+the upstream X11-derived implementation or importing an external patch. Independent
+cell-coverage and allocator-failure tests are separate from AROS execution.
+No upstream submission. Shared rectangle declaration is reused by desktop code.

@@ -1,0 +1,262 @@
+From 5e82fd1cf04f7650499469447940f942d9f5357b Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 01:02:45 +0100
+Subject: [PATCH] ntdll: Add owned banded regions for native AROS window
+ clipping.
+
+---
+ dlls/ntdll/aros/server_desktop.h            |   2 +-
+ dlls/ntdll/aros/server_region.c             | 102 ++++++++++++++++++++
+ dlls/ntdll/aros/server_region.h             |  18 ++++
+ dlls/ntdll/aros/tests/server-region-alloc.h |   7 ++
+ dlls/ntdll/aros/tests/server_region.c       |  70 ++++++++++++++
+ 5 files changed, 198 insertions(+), 1 deletion(-)
+ create mode 100644 dlls/ntdll/aros/server_region.c
+ create mode 100644 dlls/ntdll/aros/server_region.h
+ create mode 100644 dlls/ntdll/aros/tests/server-region-alloc.h
+ create mode 100644 dlls/ntdll/aros/tests/server_region.c
+
+diff --git a/dlls/ntdll/aros/server_desktop.h b/dlls/ntdll/aros/server_desktop.h
+index 3a7e219..33ff062 100644
+--- a/dlls/ntdll/aros/server_desktop.h
++++ b/dlls/ntdll/aros/server_desktop.h
+@@ -7,6 +7,7 @@
+ #include "thread.h"
+ #include "server_classes.h"
+ #include "server_user.h"
++#include "server_region.h"
+ #define WINE_AROS_DESKTOP_BUSY 0x80000011u
+ struct wine_aros_desktop;
+ struct wine_aros_desktops;
+@@ -17,7 +18,6 @@ struct wine_aros_root_info {
+     uint64_t id,offset;
+     uint32_t paint_flags,ex_style;
+ };
+-struct wine_aros_window_rect {int32_t left,top,right,bottom;};
+ /* Native geometry owner only: copied parent-coordinate state. This does not
+  * perform server155 placement, linking, invalidation or native presentation. */
+ uint32_t wine_aros_window_geometry(struct wine_aros_desktops *,uint32_t handle,
+diff --git a/dlls/ntdll/aros/server_region.c b/dlls/ntdll/aros/server_region.c
+new file mode 100644
+index 0000000..891eb84
+--- /dev/null
++++ b/dlls/ntdll/aros/server_region.c
+@@ -0,0 +1,102 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "server_region.h"
++#include <stdlib.h>
++#include <string.h>
++#define INVALID 0xc000000du
++#define NO_MEMORY 0xc0000017u
++#define OVERFLOW 0xc0000095u
++struct interval {int32_t left,right;};
++static int cmp_y(const void *a,const void *b)
++{int32_t x=*(const int32_t *)a,y=*(const int32_t *)b;return (x>y)-(x<y);}
++static int cmp_x(const void *a,const void *b)
++{const struct interval *x=a,*y=b;return x->left!=y->left?(x->left>y->left?1:-1):(x->right>y->right)-(x->right<y->right);}
++static int valid(const struct wine_aros_region *r)
++{
++    if(!r || r->count>WINE_AROS_REGION_MAX || (r->count && !r->rects))return 0;
++    for(size_t i=0;i<r->count;++i)if(r->rects[i].right<r->rects[i].left || r->rects[i].bottom<r->rects[i].top)return 0;
++    return 1;
++}
++static size_t merge(struct interval *v,size_t n)
++{
++    if(!n)return 0;qsort(v,n,sizeof(*v),cmp_x);size_t used=1;
++    for(size_t i=1;i<n;++i)if(v[i].left<=v[used-1].right) {
++        if(v[i].right>v[used-1].right)v[used-1].right=v[i].right;
++    } else v[used++]=v[i];
++    return used;
++}
++static size_t band(const struct wine_aros_region *r,int32_t top,int32_t bottom,struct interval *v)
++{
++    size_t n=0;
++    for(size_t i=0;i<r->count;++i){const struct wine_aros_window_rect *p=r->rects+i;
++        if(p->top<=top && p->bottom>=bottom && p->left<p->right)v[n++]=(struct interval){p->left,p->right};}
++    return merge(v,n);
++}
++static size_t intersect(const struct interval *a,size_t na,const struct interval *b,size_t nb,struct interval *out)
++{
++    size_t i=0,j=0,n=0;
++    while(i<na && j<nb){int32_t l=a[i].left>b[j].left?a[i].left:b[j].left,r=a[i].right<b[j].right?a[i].right:b[j].right;
++        if(l<r)out[n++]=(struct interval){l,r};
++        if(a[i].right<b[j].right)++i;else ++j;}
++    return n;
++}
++static size_t subtract(const struct interval *a,size_t na,const struct interval *b,size_t nb,struct interval *out)
++{
++    size_t n=0,j=0;
++    for(size_t i=0;i<na;++i){int32_t left=a[i].left,right=a[i].right;
++        while(j<nb && b[j].right<=left)++j;
++        for(size_t k=j;k<nb && b[k].left<right;++k){
++            if(b[k].left>left)out[n++]=(struct interval){left,b[k].left};
++            if(b[k].right>left)left=b[k].right;if(left>=right)break;
++        }
++        if(left<right)out[n++]=(struct interval){left,right};
++    }
++    return n;
++}
++uint32_t wine_aros_region_combine(struct wine_aros_region *dst,const struct wine_aros_region *a,
++    const struct wine_aros_region *b,enum wine_aros_region_op op)
++{
++    if(!dst || !valid(a) || !valid(b) || op>WINE_AROS_REGION_SUBTRACT || op<WINE_AROS_REGION_UNION)return INVALID;
++    size_t total=a->count+b->count;
++    if(!total){wine_aros_region_destroy(dst);return 0;}
++    int32_t *ys=malloc(2*total*sizeof(*ys));struct interval *ia=malloc(total*sizeof(*ia)),*ib=malloc(total*sizeof(*ib)),*out=malloc(total*sizeof(*out));
++    struct wine_aros_region result={0};size_t capacity=0,previous=0,previous_count=0,edges=0;uint32_t status=NO_MEMORY;
++    if(!ys || !ia || !ib || !out)goto done;
++    for(unsigned which=0;which<2;++which){const struct wine_aros_region *r=which?b:a;
++        for(size_t i=0;i<r->count;++i){ys[edges++]=r->rects[i].top;ys[edges++]=r->rects[i].bottom;}}
++    qsort(ys,edges,sizeof(*ys),cmp_y);
++    for(size_t y=1;y<edges;++y){int32_t top=ys[y-1],bottom=ys[y];if(top==bottom)continue;
++        size_t na=band(a,top,bottom,ia),nb=band(b,top,bottom,ib),n;
++        if(op==WINE_AROS_REGION_UNION){memcpy(out,ia,na*sizeof(*out));memcpy(out+na,ib,nb*sizeof(*out));n=merge(out,na+nb);}
++        else if(op==WINE_AROS_REGION_INTERSECT)n=intersect(ia,na,ib,nb,out);
++        else n=subtract(ia,na,ib,nb,out);
++        if(!n)continue;
++        int same=previous_count==n && result.count && result.rects[previous].bottom==top;
++        if(same)for(size_t i=0;i<n;++i)if(result.rects[previous+i].left!=out[i].left || result.rects[previous+i].right!=out[i].right){same=0;break;}
++        if(same){for(size_t i=0;i<n;++i)result.rects[previous+i].bottom=bottom;continue;}
++        if(n>WINE_AROS_REGION_MAX-result.count)goto done;
++        if(result.count+n>capacity){size_t next=capacity?capacity*2:16;if(next<result.count+n)next=result.count+n;if(next>WINE_AROS_REGION_MAX)next=WINE_AROS_REGION_MAX;
++            void *p=realloc(result.rects,next*sizeof(*result.rects));if(!p)goto done;result.rects=p;capacity=next;}
++        previous=result.count;previous_count=n;
++        for(size_t i=0;i<n;++i)result.rects[result.count++]=(struct wine_aros_window_rect){out[i].left,top,out[i].right,bottom};
++    }
++    free(dst->rects);*dst=result;result=(struct wine_aros_region){0};status=0;
++done:free(ys);free(ia);free(ib);free(out);wine_aros_region_destroy(&result);return status;
++}
++uint32_t wine_aros_region_assign(struct wine_aros_region *dst,const struct wine_aros_window_rect *rects,size_t count)
++{
++    struct wine_aros_region input={(struct wine_aros_window_rect *)rects,count},empty={0};
++    return wine_aros_region_combine(dst,&input,&empty,WINE_AROS_REGION_UNION);
++}
++uint32_t wine_aros_region_offset(struct wine_aros_region *r,int64_t x,int64_t y)
++{
++    if(!valid(r))return INVALID;
++    for(size_t i=0;i<r->count;++i){const struct wine_aros_window_rect *p=r->rects+i;
++        if(x<(int64_t)INT32_MIN-p->left || x>(int64_t)INT32_MAX-p->right ||
++           y<(int64_t)INT32_MIN-p->top || y>(int64_t)INT32_MAX-p->bottom)return OVERFLOW;}
++    for(size_t i=0;i<r->count;++i){r->rects[i].left=(int32_t)(r->rects[i].left+x);r->rects[i].right=(int32_t)(r->rects[i].right+x);
++        r->rects[i].top=(int32_t)(r->rects[i].top+y);r->rects[i].bottom=(int32_t)(r->rects[i].bottom+y);}
++    return 0;
++}
++void wine_aros_region_destroy(struct wine_aros_region *r)
++{if(r){free(r->rects);*r=(struct wine_aros_region){0};}}
+diff --git a/dlls/ntdll/aros/server_region.h b/dlls/ntdll/aros/server_region.h
+new file mode 100644
+index 0000000..e649490
+--- /dev/null
++++ b/dlls/ntdll/aros/server_region.h
+@@ -0,0 +1,18 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SERVER_REGION_H
++#define WINE_AROS_SERVER_REGION_H
++#include <stdint.h>
++#include <stddef.h>
++struct wine_aros_window_rect {int32_t left,top,right,bottom;};
++#define WINE_AROS_REGION_MAX 4096u
++struct wine_aros_region {struct wine_aros_window_rect *rects;size_t count;};
++enum wine_aros_region_op {WINE_AROS_REGION_UNION,WINE_AROS_REGION_INTERSECT,WINE_AROS_REGION_SUBTRACT};
++/* All results are canonical y/x bands. Output may alias either input;
++ * failed operations preserve the entire destination. Empty input is valid. */
++uint32_t wine_aros_region_combine(struct wine_aros_region *,const struct wine_aros_region *,
++    const struct wine_aros_region *,enum wine_aros_region_op);
++uint32_t wine_aros_region_assign(struct wine_aros_region *,const struct wine_aros_window_rect *,size_t);
++uint32_t wine_aros_region_offset(struct wine_aros_region *,int64_t,int64_t);
++void wine_aros_region_destroy(struct wine_aros_region *);
++#endif
+diff --git a/dlls/ntdll/aros/tests/server-region-alloc.h b/dlls/ntdll/aros/tests/server-region-alloc.h
+new file mode 100644
+index 0000000..0913dcd
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server-region-alloc.h
+@@ -0,0 +1,7 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include <stdlib.h>
++void *wine_aros_region_test_malloc(size_t);
++void *wine_aros_region_test_realloc(void *,size_t);
++#define malloc wine_aros_region_test_malloc
++#define realloc wine_aros_region_test_realloc
+diff --git a/dlls/ntdll/aros/tests/server_region.c b/dlls/ntdll/aros/tests/server_region.c
+new file mode 100644
+index 0000000..83bfc1d
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server_region.c
+@@ -0,0 +1,70 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../server_region.h"
++#include <assert.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++static unsigned allocation_calls,allocation_failure;
++void *wine_aros_region_test_malloc(size_t size)
++{if(++allocation_calls==allocation_failure)return NULL;return malloc(size);}
++void *wine_aros_region_test_realloc(void *p,size_t size)
++{if(++allocation_calls==allocation_failure)return NULL;return realloc(p,size);}
++static unsigned seed=0x7265676e;
++static unsigned random_value(void){seed=seed*1664525u+1013904223u;return seed;}
++static int contains(const struct wine_aros_region *r,int x,int y)
++{for(size_t i=0;i<r->count;++i){const struct wine_aros_window_rect *p=r->rects+i;if(x>=p->left && x<p->right && y>=p->top && y<p->bottom)return 1;}return 0;}
++static void canonical(const struct wine_aros_region *r)
++{
++    for(size_t i=0;i<r->count;++i){const struct wine_aros_window_rect *p=r->rects+i;
++        assert(p->left<p->right && p->top<p->bottom);
++        if(i){const struct wine_aros_window_rect *q=p-1;
++            if(p->top==q->top)assert(p->bottom==q->bottom && p->left>q->right);
++            else assert(p->top>=q->bottom);}}
++}
++int main(void)
++{
++    for(unsigned trial=0;trial<1000;++trial){struct wine_aros_window_rect av[12],bv[12];
++        struct wine_aros_region raw_a={av,random_value()%13},raw_b={bv,random_value()%13},a={0},b={0},result={0};
++        for(unsigned which=0;which<2;++which){struct wine_aros_region *r=which?&raw_b:&raw_a;
++            for(size_t i=0;i<r->count;++i){int l=(int)(random_value()%17)-8,t=(int)(random_value()%17)-8;
++                r->rects[i]=(struct wine_aros_window_rect){l,t,l+(int)(random_value()%9),t+(int)(random_value()%9)};}}
++        assert(!wine_aros_region_assign(&a,av,raw_a.count) && !wine_aros_region_assign(&b,bv,raw_b.count));canonical(&a);canonical(&b);
++        for(unsigned op=0;op<3;++op){assert(!wine_aros_region_combine(&result,&a,&b,(enum wine_aros_region_op)op));canonical(&result);
++            for(int y=-10;y<18;++y)for(int x=-10;x<18;++x){int aa=contains(&raw_a,x,y),bb=contains(&raw_b,x,y);
++                int expected=op==0?(aa||bb):op==1?(aa&&bb):(aa&&!bb);assert(contains(&result,x,y)==expected);}
++            struct wine_aros_region alias={0};assert(!wine_aros_region_assign(&alias,a.rects,a.count));
++            assert(!wine_aros_region_combine(&alias,&alias,&b,(enum wine_aros_region_op)op));
++            assert(alias.count==result.count && (!alias.count || !memcmp(alias.rects,result.rects,alias.count*sizeof(*alias.rects))));
++            wine_aros_region_destroy(&alias);
++        }
++        wine_aros_region_destroy(&a);wine_aros_region_destroy(&b);wine_aros_region_destroy(&result);
++    }
++    struct wine_aros_window_rect touch[]={{0,0,2,2},{2,0,4,2},{0,2,4,4}};
++    struct wine_aros_region r={0};assert(!wine_aros_region_assign(&r,touch,3));
++    assert(r.count==1 && r.rects[0].right==4 && r.rects[0].bottom==4);
++    struct wine_aros_window_rect prior=r.rects[0],invalid={2,0,1,1};
++    assert(wine_aros_region_assign(&r,&invalid,1)==0xc000000du && !memcmp(&prior,r.rects,sizeof(prior)));
++    assert(wine_aros_region_offset(&r,INT64_MAX,0)==0xc0000095u && !memcmp(&prior,r.rects,sizeof(prior)));
++    assert(!wine_aros_region_offset(&r,-8,9) && r.rects[0].left==-8 && r.rects[0].top==9);
++    for(unsigned failure=1;failure<=5;++failure) {
++        struct wine_aros_region source={touch,3},empty={0};prior=r.rects[0];
++        allocation_failure=allocation_calls+failure;
++        assert(wine_aros_region_combine(&r,&source,&empty,WINE_AROS_REGION_UNION)==0xc0000017u);
++        assert(r.count==1 && !memcmp(&prior,r.rects,sizeof(prior)));allocation_failure=0;
++    }
++    struct wine_aros_window_rect *many=calloc(2*WINE_AROS_REGION_MAX,sizeof(*many));assert(many);
++    for(unsigned i=0;i<WINE_AROS_REGION_MAX;++i) {
++        many[i]=(struct wine_aros_window_rect){(int32_t)(4*i),0,(int32_t)(4*i+1),1};
++        many[WINE_AROS_REGION_MAX+i]=(struct wine_aros_window_rect){(int32_t)(4*i+2),0,(int32_t)(4*i+3),1};
++    }
++    struct wine_aros_region first={many,WINE_AROS_REGION_MAX},second={many+WINE_AROS_REGION_MAX,WINE_AROS_REGION_MAX};
++    prior=r.rects[0];assert(wine_aros_region_combine(&r,&first,&second,WINE_AROS_REGION_UNION)==0xc0000017u);
++    assert(r.count==1 && !memcmp(&prior,r.rects,sizeof(prior)));free(many);
++    struct wine_aros_region over={touch,WINE_AROS_REGION_MAX+1};
++    assert(wine_aros_region_combine(&r,&over,&r,WINE_AROS_REGION_UNION)==0xc000000du && r.rects[0].left==-8);
++    assert(!wine_aros_region_combine(&r,&r,&r,WINE_AROS_REGION_SUBTRACT) && !r.count && !r.rects);
++    wine_aros_region_destroy(&r);
++    puts("PASS regions: 1000 differential rectangle sets, three boolean operations, aliasing and canonical bands");
++    puts("PASS regions: edge merging, empty results, allocation/cap failure preservation and checked translation");
++}
+-- 
+2.54.0 (Apple Git-157)
+

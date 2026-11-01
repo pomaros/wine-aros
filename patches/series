@@ -69,3 +69,4 @@
 0068-ntdll-aros-window-lifecycle.patch
 0069-ntdll-aros-window-metadata.patch
 0070-ntdll-aros-window-rectangles.patch
+0071-ntdll-aros-region-algebra.patch
