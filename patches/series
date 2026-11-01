@@ -70,3 +70,4 @@
 0069-ntdll-aros-window-metadata.patch
 0070-ntdll-aros-window-rectangles.patch
 0071-ntdll-aros-region-algebra.patch
+0072-ntdll-aros-window-clipping.patch

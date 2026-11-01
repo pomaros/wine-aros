@@ -189,3 +189,10 @@ input preservation and overflow. Genuine Windows integration verifies the true
 initial empty rectangles through the copied server protocol. Nonzero Wine-driven
 placement, z-order/paint invalidation and native presentation require subsequent
 integration; empty initial reads are not an interactive-window qualification.
+
+
+[Region ownership and queries](AROS-REGIONS.md) add ordered child linking,
+custom shapes and visible/software-surface clipping. Native placement helpers
+copy actual geometry/region ownership; server155 exposure and paint invalidation
+remain a separate integration boundary. Custom pixel-format composition refuses
+explicitly rather than returning a surface without required holes.

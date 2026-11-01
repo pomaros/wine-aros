@@ -28,7 +28,36 @@ failure-atomic translation. Optional AROS compilation builds the production
 object without allocator hooks. Desktop/queue regressions verify the shared
 rectangle declaration after its move to this header.
 
-The module is a prerequisite for visible/update region ownership. Its HOST and
-AROS object evidence does not establish get_visible_region execution, clipping
-of native windows, message delivery, painting or presentation. Window linkage,
-custom regions, exposure and request serialization require their own integration.
+## Window integration
+
+Windows own optional custom regions independently of their visible/surface
+rectangles. Absence and an explicitly empty shape remain distinct. Native
+placement primitives retain ordered linked children, implement TOP/BOTTOM/
+TOPMOST/NOTOPMOST and preserve linked TOPMOST through scalar metadata changes.
+Destruction unlinks records and frees their custom region with other ownership.
+
+Server160 get_visible_region computes visibility through ancestors, including
+hidden/minimized parents. It intersects window/client/surface bounds and custom
+shapes, subtracts linked children and preceding opaque siblings as requested,
+and maps results to screen coordinates. Top-level siblings are left to native
+presentation, matching Wine's boundary. Top clipping ownership follows the
+surface flag. Empty results serialize one zero rectangle; insufficient reply
+capacity reports BUFFER_OVERFLOW and the true total size without a partial region.
+
+Server161 get_window_region returns a custom shape or software surface region.
+A missing custom region returns no payload/size0; an explicit empty region returns
+a zero rectangle/size16. RTL queries mirror custom shapes without modifying
+owned state. Software surface queries intersect visible bounds/custom shape and union visible
+direct-child contributions clipped to the parent client/custom region;
+hidden windows have no returned surface. Custom pixel-format composition remains
+explicitly unsupported until its producer and child-hole semantics are supplied.
+The native shape/link/surface helpers are placement foundations, not server155
+exposure/invalidation or native presentation.
+
+HOST tests populate nonzero native geometry to verify sibling order, parent/
+child/custom/surface clipping, transparent siblings, minimized ancestors, RTL,
+short replies and complete rundown. The AROS process profile additionally runs
+nonzero production region algebra with area/count checks and an overflow
+preservation check. The actual Windows fixture verifies real initial empty
+visible regions and absent custom/surface state through requests160/161; it does
+not establish nonzero Wine-driven placement or presentation.

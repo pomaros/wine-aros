@@ -752,3 +752,14 @@ the implementation uses an independent y-boundary/interval sweep, without copyin
 the upstream X11-derived implementation or importing an external patch. Independent
 cell-coverage and allocator-failure tests are separate from AROS execution.
 No upstream submission. Shared rectangle declaration is reused by desktop code.
+
+
+## Linked window clipping and region queries
+
+Patch0072 is John Knipper's LGPL-2.1-or-later native backend extension. Contracts
+inspected in pinned server/window.c link_window/get_visible_region/clip_children,
+get_window_region, get_surface_region and region serialization. The independent
+region algebra owns custom shapes and temporary clipping results. No external
+patch copied or upstream submission. Compiled protocol assertions correct the
+previous interpretation of opcode161: custom/surface region; visible region is160.
+Custom pixel-format composition is explicitly unsupported, not approximated.
