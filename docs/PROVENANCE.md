@@ -902,3 +902,7 @@ owned region algebra and staged mutation preserve native lifetime/failure
 contracts. Layout/flag assertions bind the wire ABI. No external patch imported
 or upstream submission; independent Windows fixture/controller routing remain
 MIT in wincompat-aros.
+
+## Windows shared user data
+
+Patch0086 is John Knipper's LGPL-2.1-or-later Wine-specific shared-data provider and HOST/layout tests, bound to pinned Wine KUSER_SHARED_DATA definitions and default Windows10 profile. No external patch imported or upstream submission. Independent Native mapping/clock integration and Windows fixture remain MIT in wincompat-aros.

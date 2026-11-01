@@ -16,6 +16,8 @@ The program-level [plan](https://github.com/pomaros/wincompat-aros/blob/main/doc
 and [roadmap](https://github.com/pomaros/wincompat-aros/blob/main/docs/ROADMAP.md)
 live in wincompat-aros. Read them before adding build or runtime code.
 
+The [shared-clock test tool](tools/test-kuser.py) checks atomic publication on HOST, pinned Windows layout and optional AROS compilation; runtime evidence lives in [wincompat-aros](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/kuser-evidence.json).
+
 ## Ownership
 
 - Wine host backend, loader, exception, server and desktop integration patches

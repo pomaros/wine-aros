@@ -1,0 +1,215 @@
+From 71d34b31a035eda54c109055ef4544598ca515ff Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 04:00:07 +0100
+Subject: [PATCH] Publish live Windows user shared data with atomic clock
+ fields
+
+---
+ dlls/ntdll/aros/kuser.c              | 58 +++++++++++++++++++++++++
+ dlls/ntdll/aros/kuser.h              | 29 +++++++++++++
+ dlls/ntdll/aros/tests/kuser-layout.c | 21 ++++++++++
+ dlls/ntdll/aros/tests/kuser.c        | 63 ++++++++++++++++++++++++++++
+ 4 files changed, 171 insertions(+)
+ create mode 100644 dlls/ntdll/aros/kuser.c
+ create mode 100644 dlls/ntdll/aros/kuser.h
+ create mode 100644 dlls/ntdll/aros/tests/kuser-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/kuser.c
+
+diff --git a/dlls/ntdll/aros/kuser.c b/dlls/ntdll/aros/kuser.c
+new file mode 100644
+index 00000000..c94005b9
+--- /dev/null
++++ b/dlls/ntdll/aros/kuser.c
+@@ -0,0 +1,58 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "kuser.h"
++#include <string.h>
++static void put32(unsigned char *p,uint32_t value)
++{for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(value>>(8*i));}
++static uint32_t get32(const unsigned char *p)
++{uint32_t v=0;for(unsigned i=0;i<4;++i)v|=(uint32_t)p[i]<<(8*i);return v;}
++static void put64(unsigned char *p,uint64_t value)
++{put32(p,(uint32_t)value);put32(p+4,(uint32_t)(value>>32));}
++static void clocks(unsigned char *p,uint64_t us,uint64_t utc)
++{
++    uint64_t interrupt=us*10,ticks=us/1000;
++    put64(p+8,interrupt);put32(p+0x10,(uint32_t)(interrupt>>32));
++    put64(p+0x14,utc);put32(p+0x1c,(uint32_t)(utc>>32));
++    put64(p+0x320,ticks);put32(p+0x328,(uint32_t)(ticks>>32));put32(p,(uint32_t)ticks);
++}
++int wine_aros_kuser_init(struct wine_aros_kuser *s,const struct wine_aros_kuser_ops *ops,
++    uint32_t cpus,uint64_t affinity,uint32_t pages,uint64_t us,uint64_t utc)
++{
++    if(!s || s->initialized || s->failed || !ops || !ops->write || !cpus || cpus>64 || !affinity || !pages ||
++       us>INT64_MAX/10 || utc>INT64_MAX)return 0;
++    unsigned count=0;for(uint64_t mask=affinity;mask;mask>>=1)count+=(unsigned)(mask&1);if(count!=cpus)return 0;
++    memset(s->bytes,0,sizeof(s->bytes));s->ops=*ops;
++    put32(s->bytes+4,1u<<24);
++    /* Only native ARM64 images are qualified; CPU feature hints default off
++     * until their actual OS enablement has a separately audited provider. */
++    put32(s->bytes+0x2c,0xaa64aa64u);
++    static const char root[]="C:\\windows";
++    for(size_t i=0;i<sizeof(root)-1;++i)s->bytes[0x30+i*2]=(unsigned char)root[i];
++    put32(s->bytes+0x260,19045);put32(s->bytes+0x264,1);s->bytes[0x268]=1;s->bytes[0x26a]=12;
++    put32(s->bytes+0x26c,10);put32(s->bytes+0x2d0,0x100);s->bytes[0x2d5]=2;
++    put32(s->bytes+0x2e8,pages);put64(s->bytes+0x300,10000000);put32(s->bytes+0x308,1);
++    put32(s->bytes+0x3a8,(uint32_t)affinity);put32(s->bytes+0x3c0,cpus);s->bytes[0x3c4]=1;
++    s->bytes[0x36a]=(unsigned char)cpus;
++    clocks(s->bytes,us,utc);
++    if(!s->ops.write(s->ops.opaque,0,s->bytes,sizeof(s->bytes))){s->failed=1;return 0;}
++    s->last_us=us;s->initialized=1;return 1;
++}
++static int write_word(struct wine_aros_kuser *s,size_t offset,const void *word)
++{if(!s->ops.write(s->ops.opaque,offset,word,8)){s->failed=1;return 0;}return 1;}
++static int write_pair(struct wine_aros_kuser *s,size_t offset,uint32_t low,uint32_t high)
++{_Alignas(8) unsigned char word[8];put32(word,low);put32(word+4,high);return write_word(s,offset,word);}
++int wine_aros_kuser_update(struct wine_aros_kuser *s,uint64_t us,uint64_t utc)
++{
++    if(!s || !s->initialized || s->failed || us<s->last_us || us>INT64_MAX/10 || utc>INT64_MAX || s->updates==UINT64_MAX)return 0;
++    if(us/1000==s->last_us/1000)return 1;
++    _Alignas(8) unsigned char next[WINE_AROS_KUSER_SIZE];memcpy(next,s->bytes,sizeof(next));clocks(next,us,utc);
++    /* KSYSTEM_TIME readers compare High1/Low/High2. Preserve adjacent fields
++     * while publishing High2 first, an atomic Low, then High1. SystemTime's
++     * unaligned12-byte layout needs paired8-byte writes, not a byte copy. */
++    if(!write_pair(s,0x10,get32(next+0x10),get32(s->bytes+0x14)) ||
++       !write_word(s,8,next+8) ||
++       !write_pair(s,0x18,get32(s->bytes+0x18),get32(next+0x1c)) ||
++       !write_word(s,0x10,next+0x10) || !write_word(s,0x18,next+0x18) ||
++       !write_word(s,0x328,next+0x328) || !write_word(s,0x320,next+0x320) || !write_word(s,0,next))return 0;
++    memcpy(s->bytes,next,sizeof(next));s->last_us=us;++s->updates;return 1;
++}
+diff --git a/dlls/ntdll/aros/kuser.h b/dlls/ntdll/aros/kuser.h
+new file mode 100644
+index 00000000..4e20017d
+--- /dev/null
++++ b/dlls/ntdll/aros/kuser.h
+@@ -0,0 +1,29 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_KUSER_H
++#define WINE_AROS_KUSER_H
++#include <stdint.h>
++#include <stddef.h>
++#define WINE_AROS_KUSER_BASE UINT64_C(0x7ffe0000)
++#define WINE_AROS_KUSER_SIZE 4096u
++struct wine_aros_kuser_ops {
++    void *opaque;
++    /* Init's whole-page copy precedes mapping. Live writes are aligned8-byte
++     * transfers and must be atomic, ordered and fully fenced to guest readers. */
++    int (*write)(void *,size_t,const void *,size_t);
++};
++struct wine_aros_kuser {
++    struct wine_aros_kuser_ops ops;
++    uint64_t last_us,updates;
++    unsigned initialized,failed;
++    _Alignas(8) unsigned char bytes[WINE_AROS_KUSER_SIZE];
++};
++/* Deterministic Wine11 win10 profile, actual native CPU/page metadata and
++ * clock values. Interrupt/ticks share the existing architectural-us origin;
++ * UTC is checked Windows100ns since1601. Initialize before any guest mapping. */
++int wine_aros_kuser_init(struct wine_aros_kuser *,const struct wine_aros_kuser_ops *,
++    uint32_t cpus,uint64_t affinity,uint32_t physical_pages,uint64_t us,uint64_t utc);
++/* Publish at most once per millisecond. Invalid clocks change no bytes;
++ * a partial native write latches failure and requires process fail-stop. */
++int wine_aros_kuser_update(struct wine_aros_kuser *,uint64_t us,uint64_t utc);
++#endif
+diff --git a/dlls/ntdll/aros/tests/kuser-layout.c b/dlls/ntdll/aros/tests/kuser-layout.c
+new file mode 100644
+index 00000000..3ebb11af
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/kuser-layout.c
+@@ -0,0 +1,21 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#define WIN32_NO_STATUS
++#include <stddef.h>
++#include <stdarg.h>
++#include <windef.h>
++#include <winbase.h>
++#include <winternl.h>
++#include <ddk/wdm.h>
++#include "../kuser.h"
++_Static_assert(sizeof(KUSER_SHARED_DATA)==0x738 && sizeof(KSYSTEM_TIME)==12,"KUSER extent");
++_Static_assert(offsetof(KUSER_SHARED_DATA,InterruptTime)==8 && offsetof(KUSER_SHARED_DATA,SystemTime)==0x14 && offsetof(KUSER_SHARED_DATA,TimeZoneBias)==0x20,"time triples");
++_Static_assert(offsetof(KUSER_SHARED_DATA,TickCount)==0x320 && offsetof(KUSER_SHARED_DATA,TickCountMultiplier)==4 && offsetof(KUSER_SHARED_DATA,TickCountLowDeprecated)==0,"tick layout");
++_Static_assert(offsetof(KUSER_SHARED_DATA,ImageNumberLow)==0x2c && offsetof(KUSER_SHARED_DATA,NtSystemRoot)==0x30,"root/image");
++_Static_assert(offsetof(KUSER_SHARED_DATA,NtBuildNumber)==0x260 && offsetof(KUSER_SHARED_DATA,NtProductType)==0x264 && offsetof(KUSER_SHARED_DATA,ProductTypeIsValid)==0x268,"version profile");
++_Static_assert(offsetof(KUSER_SHARED_DATA,NativeProcessorArchitecture)==0x26a && offsetof(KUSER_SHARED_DATA,NtMajorVersion)==0x26c && offsetof(KUSER_SHARED_DATA,NtMinorVersion)==0x270,"architecture/version");
++_Static_assert(offsetof(KUSER_SHARED_DATA,SuiteMask)==0x2d0 && offsetof(KUSER_SHARED_DATA,NXSupportPolicy)==0x2d5 && offsetof(KUSER_SHARED_DATA,NumberOfPhysicalPages)==0x2e8,"profile fields");
++_Static_assert(offsetof(KUSER_SHARED_DATA,QpcFrequency)==0x300 && offsetof(KUSER_SHARED_DATA,SystemCall)==0x308 && offsetof(KUSER_SHARED_DATA,UnparkedProcessorCount)==0x36a,"QPC/CPUs");
++_Static_assert(offsetof(KUSER_SHARED_DATA,ActiveProcessorAffinity)==0x3a8 && offsetof(KUSER_SHARED_DATA,ActiveProcessorCount)==0x3c0 && offsetof(KUSER_SHARED_DATA,ActiveGroupCount)==0x3c4 && offsetof(KUSER_SHARED_DATA,QpcData)==0x3c6,"CPU groups/QPC policy");
++_Static_assert(PROCESSOR_ARCHITECTURE_ARM64==12 && IMAGE_FILE_MACHINE_ARM64==0xaa64 && VER_SUITE_SINGLEUSERTS==0x100 && NX_SUPPORT_POLICY_OPTIN==2,"profile constants");
+diff --git a/dlls/ntdll/aros/tests/kuser.c b/dlls/ntdll/aros/tests/kuser.c
+new file mode 100644
+index 00000000..7cad56c7
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/kuser.c
+@@ -0,0 +1,63 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../kuser.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static unsigned char shared[4096];static unsigned writes,fail_at;
++static uint64_t old_values[3],new_values[3];
++static uint32_t get32(const unsigned char *p)
++{uint32_t v=0;for(unsigned i=0;i<4;++i)v|=(uint32_t)p[i]<<(8*i);return v;}
++static uint64_t value(unsigned offset)
++{return get32(shared+offset)|((uint64_t)get32(shared+offset+4)<<32);}
++static int write_bytes(void *opaque,size_t offset,const void *bytes,size_t length)
++{
++    (void)opaque;assert(offset<=sizeof(shared) && length<=sizeof(shared)-offset);
++    assert(length==4096 || (length==8 && !(offset&7) && !((uintptr_t)bytes&7)));
++    if(++writes==fail_at)return 0;memcpy(shared+offset,bytes,length);
++    if(length==8) {
++        const unsigned offsets[]={8,0x14,0x320};
++        for(unsigned i=0;i<3;++i)if(get32(shared+offsets[i]+4)==get32(shared+offsets[i]+8)) {
++            uint64_t v=value(offsets[i]);assert(v==old_values[i] || v==new_values[i]);
++        }
++        assert(get32(shared+4)==1u<<24 && get32(shared+0x260)==19045);
++    }
++    return 1;
++}
++static void expected(uint64_t before_us,uint64_t before_utc,uint64_t us,uint64_t utc)
++{
++    old_values[0]=before_us*10;old_values[1]=before_utc;old_values[2]=before_us/1000;
++    new_values[0]=us*10;new_values[1]=utc;new_values[2]=us/1000;
++}
++int main(void)
++{
++    struct wine_aros_kuser s={0};const struct wine_aros_kuser_ops ops={NULL,write_bytes};
++    uint64_t us=UINT64_C(4294967294993),utc=UINT64_C(0x01da1234fffffff0);
++    assert(!wine_aros_kuser_init(&s,&ops,0,3,4096,us,utc) && !writes);
++    assert(!wine_aros_kuser_init(&s,&ops,1,3,4096,us,utc) && !writes);
++    assert(wine_aros_kuser_init(&s,&ops,2,3,4096,us,utc) && writes==1 && !s.updates);
++    assert(get32(shared+0x26c)==10 && get32(shared+0x270)==0 && get32(shared+0x3c0)==2 && get32(shared+0x3a8)==3);
++    assert(shared[0x26a]==12 && shared[0x268]==1 && shared[0x3c4]==1 && !shared[0x3c6]);
++    assert(value(0x320)==4294967294 && value(0x14)==utc && value(8)==us*10);
++    assert(!memcmp(shared+0x30,"C\0:\0\\\0w\0i\0n\0d\0o\0w\0s\0\0\0",22));
++    unsigned char before[4096];memcpy(before,shared,sizeof(before));
++    assert(!wine_aros_kuser_init(&s,&ops,2,3,4096,us,utc));
++    assert(!wine_aros_kuser_update(&s,us-1,utc) && !wine_aros_kuser_update(&s,us,UINT64_MAX));
++    assert(!memcmp(before,shared,sizeof(before)) && writes==1);
++    assert(wine_aros_kuser_update(&s,us+1,utc+10) && writes==1);
++    expected(us,utc,us+2007,utc+50000);
++    assert(wine_aros_kuser_update(&s,us+2007,utc+50000) && writes==9 && s.updates==1);
++    assert(value(0x320)==4294967297 && value(0x14)==utc+50000 && value(8)==(us+2007)*10 && get32(shared)==1);
++    expected(us+2007,utc+50000,us+4007,utc-50000);
++    assert(wine_aros_kuser_update(&s,us+4007,utc-50000) && writes==17 && s.updates==2);
++    puts("PASS KUSER: native metadata, ms cadence, tick64/UTC rollover and rollback; every accepted intermediate triplet is old or new");
++    for(unsigned failure=1;failure<=8;++failure) {
++        s=(struct wine_aros_kuser){0};writes=fail_at=0;assert(wine_aros_kuser_init(&s,&ops,2,3,4096,us,utc));
++        expected(us,utc,us+2007,utc+50000);fail_at=writes+failure;
++        assert(!wine_aros_kuser_update(&s,us+2007,utc+50000) && s.failed && !s.updates);
++        unsigned last=writes;assert(!wine_aros_kuser_update(&s,us+4007,utc+70000) && writes==last);
++    }
++    s=(struct wine_aros_kuser){0};writes=0;fail_at=1;
++    assert(!wine_aros_kuser_init(&s,&ops,2,3,4096,us,utc) && s.failed && !s.initialized);
++    puts("PASS KUSER: invalid samples preserve bytes; initial and eight publication failures latch fail-stop without retry writes");
++}
+-- 
+2.54.0 (Apple Git-157)
+
