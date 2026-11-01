@@ -377,3 +377,16 @@ defers to a pending opaque sibling. The HWND filter applies after global
 selection, preserving parent-before-child ordering. Selection consumes only an
 internal-paint hint, republishes derived owner counts and retains real update
 regions for request163/BeginPaint validation. No C recursion is used.
+
+## Hardware cursor position publication
+
+The trusted desktop producer publishes signed pixel coordinates and a wrapping
+32-bit millisecond timestamp through `wine_aros_desktop_cursor_position`. The
+shared desktop owns the cursor; callers receive copied snapshots. Updating the
+position preserves clip bounds, flags, keyboard bytes and keyboard generation.
+The coordinator serializes this operation with other desktop publications.
+
+A failed shared publication poisons the desktop and shared owner, including an
+initial write refusal. Readers and later updates fail; the stopped-client
+teardown drains retained desktop references. This primitive does not implement
+clipping, target selection, pointer message production or physical delivery.

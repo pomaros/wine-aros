@@ -1030,3 +1030,12 @@ AROS compile pass. Read/create/I-O regressions pass. Full97 replay tree equal;
 actual Windows directory/file/missing-path checks and W-CON PASS under AROS/QEMU.
 Native provider/runtime evidence belongs to wincompat-aros. No upstream submission
 or complete GUI lifecycle claim.
+
+## AROS desktop cursor producer
+
+Patch0098 adds native-owned cursor position publication and failure/preservation
+checks against the locked Wine11.0 source. John Knipper, LGPL-2.1-or-later; no
+external source body imported, no external upstream submission. HOST sanitized
+desktop and queue regressions, Windows layout checks, AROS object compilation
+and full98-patch replay pass. Physical mouse delivery remains unqualified;
+[program evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/mouse-cursor-evidence.json).

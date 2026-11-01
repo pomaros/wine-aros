@@ -1,0 +1,98 @@
+From dff3a9769fd6cbd88cfc8db35628c6d27de0abb0 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 12:02:32 +0100
+Subject: [PATCH] ntdll: publish owned AROS desktop cursor positions
+
+---
+ dlls/ntdll/aros/server_desktop.c       | 10 +++++++
+ dlls/ntdll/aros/server_desktop.h       |  3 +++
+ dlls/ntdll/aros/tests/server_desktop.c | 36 +++++++++++++++++++++++++-
+ 3 files changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index 487e71c9..39152b19 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -51,6 +51,16 @@ static uint32_t get(const unsigned char *p){uint32_t n=0;for(unsigned i=0;i<4;++
+ static void put(unsigned char *p,uint32_t n){for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(n>>(8*i));}
+ static uint64_t get64(const unsigned char *p){return get(p)|(uint64_t)get(p+4)<<32;}
+ static void put64(unsigned char *p,uint64_t n){for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(8*i));}
++uint32_t wine_aros_desktop_cursor_position(struct wine_aros_desktop *d,int32_t x,int32_t y,uint32_t time)
++{
++    if(!d || !d->owner || d->owner->failed || d->owner->shared->poisoned)return INVALID;
++    unsigned char data[DESKTOP_BYTES];memcpy(data,d->payload,sizeof(data));
++    put(data+4,(uint32_t)x);put(data+8,(uint32_t)y);put(data+12,time);
++    if(!wine_aros_shared_update(d->owner->shared,d->slot,data,sizeof(data))) {
++        d->owner->failed=1;d->owner->shared->poisoned=1;return 0xc0000001u;
++    }
++    memcpy(d->payload,data,sizeof(data));return 0;
++}
+ int wine_aros_desktop_keyboard_alt(struct wine_aros_desktop *d,int value)
+ {int old=d->alt_pressed;if(value>=0)d->alt_pressed=!!value;return old;}
+ int wine_aros_desktop_keyboard(struct wine_aros_desktop *d,unsigned char out[264])
+diff --git a/dlls/ntdll/aros/server_desktop.h b/dlls/ntdll/aros/server_desktop.h
+index 63986de9..e47e191f 100644
+--- a/dlls/ntdll/aros/server_desktop.h
++++ b/dlls/ntdll/aros/server_desktop.h
+@@ -73,6 +73,9 @@ int wine_aros_windows_forget(struct wine_aros_desktops *,uint64_t);
+ uint32_t wine_aros_desktop_current(struct wine_aros_desktops *,uint64_t channel,struct wine_aros_desktop **);
+ /* Snapshot the native-owned shared_cursor wire payload (28 bytes). */
+ int wine_aros_desktop_cursor(struct wine_aros_desktop *,unsigned char out[28]);
++/* Trusted producer supplies desktop pixel coordinates and wrapping millisecond
++ * timestamp. Preserve clip/keyboard/flags; publication failure stops clients. */
++uint32_t wine_aros_desktop_cursor_position(struct wine_aros_desktop *,int32_t x,int32_t y,uint32_t time);
+ int wine_aros_desktop_retain(struct wine_aros_desktop *);
+ void wine_aros_desktop_release(struct wine_aros_desktop *);
+ /* Call before registry retirement. False is a native invariant/publication failure. */
+diff --git a/dlls/ntdll/aros/tests/server_desktop.c b/dlls/ntdll/aros/tests/server_desktop.c
+index 63099cc2..2bf54ac9 100644
+--- a/dlls/ntdll/aros/tests/server_desktop.c
++++ b/dlls/ntdll/aros/tests/server_desktop.c
+@@ -722,9 +722,43 @@ static void update_region_checks(void)
+     f.paint_fail=0;finish(&f,0);
+     puts("PASS update regions: NC/erase/client validation, ancestor order/subtraction, continuation/clip rules, no-region/short/empty replies, delayed erase, overflow preservation and fail-stop");
+ }
++static void cursor_position_checks(void)
++{
++    for(unsigned failure=0;failure<=4;++failure) {
++        struct fixture f;init(&f);unsigned char reply[640],before[304],cursor[28],keys[264];
++        uint32_t handle=create(&f,"Cursor",reply);
++        assert(!rpc(&f,0,11,183,handle,0,0,0,NULL,reply));uint64_t offset=get64(reply+16);
++        struct wine_aros_desktop *desktop=NULL;
++        assert(!wine_aros_desktop_current(&f.desktops,11,&desktop));
++        unsigned char pattern[256];for(unsigned i=0;i<256;++i)pattern[i]=(unsigned char)i;
++        assert(!wine_aros_desktop_keyboard_set(desktop,pattern,sizeof(pattern)));
++        memcpy(before,memory+offset+16,sizeof(before));
++        assert(wine_aros_desktop_cursor_position(NULL,1,2,3)==0xc000000du);
++        assert(!memcmp(before,memory+offset+16,sizeof(before)));
++        if(failure)fail_at=writes+failure;
++        uint32_t status=wine_aros_desktop_cursor_position(desktop,INT32_MIN,INT32_MAX,UINT32_MAX);
++        if(failure) {
++            assert(status==0xc0000001u && f.desktops.failed && f.shared.poisoned);
++            unsigned char untouched[28];memset(untouched,0xa5,sizeof(untouched));
++            assert(!wine_aros_desktop_cursor(desktop,untouched));
++            for(unsigned i=0;i<sizeof(untouched);++i)assert(untouched[i]==0xa5);
++            assert(wine_aros_desktop_cursor_position(desktop,1,2,3)==0xc000000du);
++        } else {
++            assert(!status && wine_aros_desktop_cursor(desktop,cursor));
++            assert(get(cursor)==0x80000000u && get(cursor+4)==0x7fffffffu && get(cursor+8)==UINT32_MAX);
++            assert(!memcmp(before,memory+offset+16,4));
++            assert(!memcmp(before+16,memory+offset+32,sizeof(before)-16));
++            assert(!memcmp(cursor+12,before+16,16));
++            assert(wine_aros_desktop_keyboard(desktop,keys) && !memcmp(keys,pattern,256));
++            assert(!wine_aros_desktop_cursor_position(desktop,-17,23,0));
++            assert(wine_aros_desktop_cursor(desktop,cursor) && get(cursor)==(uint32_t)-17 && get(cursor+4)==23 && !get(cursor+8));
++        }
++        fail_at=0;wine_aros_desktop_release(desktop);finish(&f,!failure);
++    }
++}
+ int main(int argc,char **argv)
+ {
+-    assert(argc==2);nls_path=argv[1];root_checks();monitor_checks();window_checks();window_failure_checks();visible_checks();placement_checks();hierarchy_checks();text_checks();parent_checks();redraw_checks();layered_checks();update_region_checks();
++    assert(argc==2);nls_path=argv[1];cursor_position_checks();root_checks();monitor_checks();window_checks();window_failure_checks();visible_checks();placement_checks();hierarchy_checks();text_checks();parent_checks();redraw_checks();layered_checks();update_region_checks();
+     struct fixture f;init(&f);unsigned char reply[640];
+     assert(!rpc(&f,0,11,182,2,0,0,0,NULL,reply) && !get(reply+24));
+     assert(rpc(&f,0,11,182,999,0,0,0,NULL,reply)==0xc000000bu);
+-- 
+2.54.0 (Apple Git-157)
+

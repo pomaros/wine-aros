@@ -3,6 +3,16 @@
 
 # Journal
 
+## 2026-11-01 — Owned desktop cursor producer
+
+Candidate dff3a97 /patch98 publishes signed cursor coordinates and wrapping
+millisecond time while preserving every other desktop field. Sanitized HOST
+checks include signed extrema, timestamp wrap, keyboard/generation preservation,
+invalid owner and all four shared-writer failures with poisoned-reader refusal
+and drained teardown. Desktop/queue regressions and AROS compilation pass.
+Full98 replay tree equal; isolated replay clone removed. No mouse message or
+physical delivery execution claimed. Next typed mouse records and routing.
+
 ## 2026-11-01 — Native roots and Windows path metadata
 
 Candidate6f4a073 /97patches adds valid cached native-root WND_DESKTOP recognition
