@@ -126,3 +126,14 @@ a caret retains its extent; same-window replacement retains its origin; hide
 counts clamp at zero. Destroying the caret window clears state before retirement.
 Publication failures poison the provider; coordinate/count overflow preserves
 prior state. These requests do not implement rendering or blink timers.
+
+## Focus and active window
+
+Requests193/194 normalize a live window identity and require the current input's
+thread owner. Focus and active HWNDs occupy separate readonly shared fields;
+zero clears either and successful replies contain the previous full handle.
+Window retirement clears matching input references. Activation remembers the
+selected HWND on its owner chain; window-info last_active falls back to the
+queried window after a recorded popup's destruction. Publication errors poison
+the provider. Foreground selection, input attachment and hardware event delivery
+are separate from these operations; no focus messages are fabricated here.

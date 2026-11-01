@@ -929,3 +929,11 @@ DIB creation, copied dirty pixel uploads, clip ownership and token destruction,
 using pinned Wine window_surface lifetime contracts. No external patch imported
 or upstream submission. Native copied storage and public-buffer presentation are
 independent MIT code in wincompat-aros; static FreeType provenance is unchanged.
+
+## Input focus and activation
+
+Patch0090 is John Knipper's LGPL-2.1-or-later native adaptation of pinned Wine
+server/queue.c focus/active input ownership and server/window.c last-active popup
+history. Host tests retain shared-publication failure and typed window lifetime
+contracts. No external patch imported or upstream submission. Independent
+Windows fixture/Native routing are MIT in wincompat-aros.
