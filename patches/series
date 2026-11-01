@@ -98,3 +98,4 @@
 0097-ntdll-aros-query-file-attributes.patch
 0098-ntdll-aros-cursor-position.patch
 0099-ntdll-aros-mouse-hardware.patch
+0100-win32u-aros-native-pointer.patch

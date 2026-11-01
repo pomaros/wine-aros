@@ -161,3 +161,12 @@ passed to AROS graphics. The opaque top-down BI_RGB profile rejects shape bitmap
 composition. Generic Wine releases bitmap objects before backend destruction,
 which retires only the token and owned clip array. See the integration's
 SOFTWARE-SURFACES.md and surface-evidence.json for limits and runtime results.
+
+The native pointer consumer translates event kinds3/4 into genuine internal
+INPUT_MOUSE move and left/right/middle button flags. The transport supplies
+signed desktop pixel coordinates; it does not use public SendInput normalized
+coordinates. Buttons use pinned Intuition input codes and their release bit.
+Unsupported kinds/codes remain unacknowledged and raise a status; readiness is
+acknowledged only after successful Wine hardware-message admission. Native
+subscriptions and source ownership belong to wincompat-aros. Cross-window
+deactivation and capture transitions require their own qualification.

@@ -1,0 +1,55 @@
+From 5044428cce0479f4557298aa42c1c4ba40e8bdba Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 12:07:22 +0100
+Subject: [PATCH] win32u: translate native AROS pointer movement and buttons
+
+---
+ dlls/win32u/aros/input.h | 13 +++++++++++++
+ dlls/win32u/driver.c     |  9 +++++++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/dlls/win32u/aros/input.h b/dlls/win32u/aros/input.h
+index d66ca025..fa5249e5 100644
+--- a/dlls/win32u/aros/input.h
++++ b/dlls/win32u/aros/input.h
+@@ -31,4 +31,17 @@ static int aros_raw_key(unsigned raw,unsigned *scan,unsigned *flags)
+     *flags=((value&0xff00)==0xe000 || code==0x61?1u:0u)|(raw&0x80?2u:0u);
+     return 1;
+ }
++/* Intuition SELECT/MENU/MIDDLE button codes and make/break bit. Internal
++ * Wine absolute mouse input uses desktop pixels, not SendInput normalization. */
++static inline int aros_mouse_flags(unsigned kind,unsigned code,unsigned *flags)
++{
++    unsigned result=0x8001u;
++    if(kind==4) {
++        unsigned button=code&0x7f;
++        if(code>255 || button<0x68 || button>0x6a)return 0;
++        static const unsigned down[]={2,8,32},up[]={4,16,64};
++        result|=(code&0x80?up:down)[button-0x68];
++    } else if(kind!=3)return 0;
++    *flags=result;return 1;
++}
+ #endif
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index a9040b6d..92c08bb7 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1150,6 +1150,15 @@ static BOOL aros_ProcessEvents( DWORD mask )
+         {
+             if (!set_foreground_window( hwnd, FALSE, TRUE )) { status = STATUS_UNSUCCESSFUL;break; }
+         }
++        else if (kind == 3 || kind == 4)
++        {
++            INPUT input = {0};unsigned flags;
++            if (!aros_mouse_flags( kind, code, &flags )) { status = STATUS_NOT_SUPPORTED;break; }
++            input.type = INPUT_MOUSE;
++            input.mi.dx = (INT32)packet[5];input.mi.dy = (INT32)(packet[5] >> 32);
++            input.mi.dwFlags = flags;input.mi.time = (DWORD)(packet[6] / 1000);
++            if ((status = send_hardware_message( hwnd, 0, &input, 0 ))) break;
++        }
+         else if (kind == 5)
+         {
+             INPUT input = {0};unsigned scan, flags;
+-- 
+2.54.0 (Apple Git-157)
+

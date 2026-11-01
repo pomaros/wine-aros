@@ -1049,3 +1049,12 @@ upstream queue/input structures guide semantics without importing an external
 source body. Sanitized HOST checks include24 publication failures and mixed
 keyboard/mouse records; pinned layouts, AROS objects and full99 replay pass.
 Physical driver delivery remains a separate gate. No upstream submission.
+
+## AROS native pointer consumer
+
+Patch0100 connects the Wine driver to copied Native movement/button events.
+John Knipper, LGPL-2.1-or-later; source conventions from pinned Wine11.0, with
+button constants checked against the selected AROS SDK. HOST sanitized mapping,
+Windows syntax, complete Win32u objects/link and full100-patch replay pass.
+Actual QEMU EDIT mouse/key/lifecycle evidence is maintained by wincompat-aros.
+No upstream submission.

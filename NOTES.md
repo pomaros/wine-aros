@@ -3,6 +3,19 @@
 
 # Journal
 
+## 2026-11-01 — Physical mouse reaches genuine Windows EDIT
+
+Candidate5044428 /patch100 translates Native movement and left/right/middle
+button make/break events into internal Wine mouse input. HOST mapping binds
+actual AROS SDK button constants, rejects unsupported codes unchanged, and
+preserves keyboard checks. Full Win32u objects/link and100-patch replay pass.
+Actual AROS/QEMU pointer profile observes9 EDIT moves,2left-down,2left-up and
+2focus-equal-on-release observations; Home+A yields aWine on AROS. All20Windows
+hardware records accepted, none discarded.153600source/display pixels match.
+Alt-F4 and independently reread54byte output pass with zero domain/Native
+resources. W-CON with the new DLL also passes its component diagnostic.
+Cross-window deactivation, capture setter/drag and broader W-APP remain separate.
+
 ## 2026-11-01 — Legacy mouse hardware queue and keyboard regression
 
 Candidate00d67d0 /patch99 adds ordered move/button hardware records with genuine
