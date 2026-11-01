@@ -1,0 +1,277 @@
+From 054283306d6387a634723d1c098977c3896a493e Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 01:31:39 +0100
+Subject: [PATCH] ntdll: Query native AROS window hierarchy and point-hit
+ candidates.
+
+---
+ dlls/ntdll/aros/server_desktop.c              | 120 +++++++++++++++++-
+ dlls/ntdll/aros/tests/server-desktop-layout.c |   7 +
+ dlls/ntdll/aros/tests/server_desktop.c        |  65 +++++++++-
+ 3 files changed, 187 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index a5d01a9..d642948 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -20,7 +20,7 @@ struct wine_aros_root_window {
+     struct wine_aros_desktop *desktop;
+     struct wine_aros_class *class;
+     uint64_t channel,instance,window_id,user_data;
+-    uint32_t tid,ex_style,dpi,paint_flags,monitor_dpi;
++    uint32_t tid,ex_style,dpi,paint_flags,monitor_dpi,atom;
+     struct wine_aros_window_rect window_rect,client_rect,visible_rect,surface_rect,valid_rect;
+     struct wine_aros_region clip,update;unsigned has_clip;
+     int32_t is_unicode;unsigned linked,layered;
+@@ -108,7 +108,7 @@ static uint32_t new_root(struct wine_aros_desktop *d,uint32_t atom,uint32_t tid,
+     unsigned char payload[24]={0};put64(payload,view.id);put64(payload+8,view.offset);put(payload+16,0x12);
+     if(!status)status=wine_aros_shared_alloc(s->shared,payload,sizeof(payload),&w->slot);
+     if(!status) {
+-        w->desktop=d;w->dpi=0x12;w->is_unicode=1;w->monitor_dpi=96;w->pid=(uint32_t)s->threads->process_id;
++        w->desktop=d;w->atom=view.atom;w->dpi=0x12;w->is_unicode=1;w->monitor_dpi=96;w->pid=(uint32_t)s->threads->process_id;
+         status=wine_aros_user_alloc(s->users,w,w->slot,1,w->pid,tid,&w->handle);
+         if(!status) {
+             w->style=message?0x86000000u:0x96000000u;
+@@ -375,7 +375,7 @@ static uint32_t create_window(struct wine_aros_desktops *s,uint64_t channel,
+     if(status)return status;
+     struct wine_aros_root_window *w=calloc(1,sizeof(*w));
+     if(!w){wine_aros_class_release(s->classes,class);return NO_MEMORY;}
+-    w->is_unicode=1;w->monitor_dpi=96;w->class=class;w->parent=parent;w->owner=owner;w->channel=channel;w->tid=(uint32_t)caller->tid;
++    w->is_unicode=1;w->monitor_dpi=96;w->atom=view.atom;w->class=class;w->parent=parent;w->owner=owner;w->channel=channel;w->tid=(uint32_t)caller->tid;
+     w->pid=(uint32_t)s->threads->process_id;w->style=get(req+44);w->ex_style=get(req+48);w->instance=get64(req+32);
+     w->dpi=parent!=d->top?parent->dpi:((get(req+40)&15)==2?0x12:get(req+40));
+     w->extra_size=view.win_extra;
+@@ -840,19 +840,131 @@ static uint32_t set_window_position(struct wine_aros_desktops *s,const unsigned
+ rollback:for(size_t i=0;i<n;++i)*stages[i].window=stages[i].saved;
+ done:for(size_t i=0;i<n;++i)wine_aros_region_destroy(&stages[i].update);free(stages);return status;
+ }
++static unsigned window_dpi(struct wine_aros_root_window *w)
++{
++    struct wine_aros_root_window *top=w;while(top->parent && top->parent!=w->desktop->top)top=top->parent;
++    unsigned dpi=(w->dpi&15)==2?top->monitor_dpi:(w->dpi>>8)&0x1ff;return dpi?dpi:top->monitor_dpi;
++}
++static uint32_t scale_point(struct wine_aros_root_window *w,int64_t *x,int64_t *y,unsigned from,unsigned to)
++{
++    struct wine_aros_root_window *top=w;while(top->parent && top->parent!=w->desktop->top)top=top->parent;
++    if(!from)from=top->monitor_dpi;if(!to)to=top->monitor_dpi;if(!from || !to)return INVALID;
++    int64_t values[]={*x,*y};
++    for(unsigned i=0;i<2;++i){if(values[i]<INT32_MIN || values[i]>INT32_MAX)return 0xc0000095u;
++        if(from!=to){values[i]*=to;values[i]+=values[i]>=0?from/2:-(int64_t)(from/2);values[i]/=(int64_t)from;}
++        if(values[i]<INT32_MIN || values[i]>INT32_MAX)return 0xc0000095u;}
++    *x=values[0];*y=values[1];return 0;
++}
++static int point_in_rectangle(const struct wine_aros_window_rect *r,int64_t x,int64_t y)
++{return x>=r->left && x<r->right && y>=r->top && y<r->bottom;}
++static uint32_t point_in_window(struct wine_aros_root_window *w,int64_t *x,int64_t *y,unsigned dpi,int *hit)
++{
++    *hit=0;if(!(w->style&0x10000000) || (w->style&0xc8000000u)==0x48000000 || (w->ex_style&0x80020)==0x80020)return 0;
++    uint32_t status=scale_point(w,x,y,dpi,window_dpi(w));if(status)return status;
++    if(!point_in_rectangle(&w->visible_rect,*x,*y))return 0;
++    if(w->has_clip){int inside=0;for(size_t i=0;i<w->clip.count;++i)
++            if(point_in_rectangle(w->clip.rects+i,*x-w->window_rect.left,*y-w->window_rect.top)){inside=1;break;}
++        if(!inside)return 0;}
++    *hit=1;return 0;
++}
++struct point_frame {struct wine_aros_root_window *window,*next;int64_t x,y;};
++static uint32_t point_windows(struct wine_aros_desktops *s,struct wine_aros_root_window *top,int32_t x,int32_t y,unsigned dpi,uint32_t *handles,size_t *count,size_t capacity)
++{
++    int64_t px=x,py=y;uint32_t status=0;int hit=0;
++    if(top!=top->desktop->top && top->parent && top->parent!=top->desktop->top) {
++        status=scale_point(top->parent,&px,&py,dpi,window_dpi(top->parent));if(status)return status;
++        int64_t ox,oy;screen_offset(top->parent,top->desktop->top,&ox,&oy);px-=ox;py-=oy;dpi=window_dpi(top->parent);
++    }
++    status=point_in_window(top,&px,&py,dpi,&hit);if(status || !hit)return status;
++    struct point_frame *stack=calloc(capacity,sizeof(*stack));if(!stack)return NO_MEMORY;size_t depth=1;
++    stack[0]=(struct point_frame){top,top->children,px,py};
++    while(depth) {
++        struct point_frame *frame=stack+depth-1;struct wine_aros_root_window *w=frame->window;
++        int children=!(w->style&0x28000000) && point_in_rectangle(&w->client_rect,frame->x,frame->y);
++        if(children && frame->next) {
++            struct wine_aros_root_window *child=frame->next;frame->next=child->sibling;
++            px=frame->x;py=frame->y;if(w!=w->desktop->top){px-=w->client_rect.left;py-=w->client_rect.top;}
++            status=point_in_window(child,&px,&py,window_dpi(w),&hit);if(status)break;if(!hit)continue;
++            if(depth>=capacity){status=NO_MEMORY;break;}stack[depth++]=(struct point_frame){child,child->children,px,py};continue;
++        }
++        if(*count>=capacity){status=NO_MEMORY;break;}handles[(*count)++]=w->handle;--depth;
++    }
++    free(stack);(void)s;return status;
++}
++static void append_handle(struct wine_aros_root_window *w,uint32_t tid,uint32_t atom,uint32_t *handles,size_t *count)
++{if((!tid || w->tid==tid) && (!atom || w->atom==atom))handles[(*count)++]=w->handle;}
++static void descendants(struct wine_aros_root_window *root,uint32_t tid,uint32_t *handles,size_t *count)
++{
++    struct wine_aros_root_window *w=root->children;
++    while(w){append_handle(w,tid,0,handles,count);if(w->children){w=w->children;continue;}
++        while(w!=root && !w->sibling)w=w->parent;
++        if(w==root)break;w=w->sibling;}
++}
++static uint32_t hierarchy(struct wine_aros_desktops *s,struct wine_aros_desktop_binding *caller,unsigned op,
++    const unsigned char *req,size_t size,unsigned char *reply,size_t capacity,size_t *extra)
++{
++    if(op!=152 && size!=64)return INVALID;
++    size_t limit=s->window_count+s->root_count+1,count=0;uint32_t status=0;
++    struct wine_aros_root_window *w=NULL;uint32_t id=get(req+12);
++    if(op==150 || op==153 || op==154) {w=known_window(s,id);if(!w)return 0xc0010578u;}
++    if(op==154) {
++        if(w->parent) {
++            put(reply+8,w->parent->handle);put(reply+12,w->owner?w->owner->handle:0);
++            if(w->linked){put(reply+16,w->sibling?w->sibling->handle:0);put(reply+20,w->previous?w->previous->handle:0);}
++            struct wine_aros_root_window *last=w->parent->children;put(reply+24,last?last->handle:0);while(last && last->sibling)last=last->sibling;put(reply+28,last?last->handle:0);
++        }
++        struct wine_aros_root_window *last=w->children;put(reply+32,last?last->handle:0);while(last && last->sibling)last=last->sibling;put(reply+36,last?last->handle:0);return 0;
++    }
++    uint32_t *data=calloc(limit,sizeof(*data));if(!data)return NO_MEMORY;
++    struct desktop_handle *current=handle(s,caller->handle);
++    if(op==150)for(w=w->parent;w;w=w->parent)data[count++]=w->handle;
++    else if(op==153)status=point_windows(s,w,(int32_t)get(req+16),(int32_t)get(req+20),get(req+24),data,&count,limit);
++    else if(op==151) {
++        uint32_t tid=get(req+20);if(get(req+16) && !(w=known_window(s,get(req+16)))){status=BAD_HANDLE;goto done;}
++        if(tid && !wine_aros_thread_by_id(s->threads,tid)){status=BAD_HANDLE;goto done;}
++        struct desktop_handle *dh=NULL;if(id){dh=handle(s,id);if(!dh){status=BAD_HANDLE;goto done;}if(!(dh->access&1)){status=DENIED;goto done;}}
++        if(dh) {if(!get(req+24) && dh->desktop->top)for(w=dh->desktop->top->children;w;w=w->sibling)append_handle(w,tid,0,data,&count);}
++        else if(!w) {if(!current){status=BAD_HANDLE;goto done;}if(current->desktop->top)for(w=current->desktop->top->children;w;w=w->sibling)append_handle(w,tid,0,data,&count);}
++        else if(get(req+24))descendants(w,tid,data,&count);
++        else if(w==w->desktop->top){append_handle(w,tid,0,data,&count);if(w->desktop->message)append_handle(w->desktop->message,tid,0,data,&count);}
++        else for(;w;w=w->sibling)append_handle(w,tid,0,data,&count);
++    } else if(op==152) {
++        uint32_t atom=get(req+20);struct wine_aros_root_window *parent=NULL;
++        if(!atom && size>64){status=wine_aros_user_atom(s->classes->atoms,req+64,(unsigned)(size-64),0,&atom);if(status)goto done;}
++        if(id && !(parent=known_window(s,id))){status=0xc0010578u;goto done;}
++        if(get(req+16)) {
++            if(!parent){if(!current){status=BAD_HANDLE;goto done;}parent=current->desktop->top;}
++            w=known_window(s,get(req+16));if(!w){status=0xc0010578u;goto done;}
++            if(w->parent!=parent)goto done;w=w->sibling;if(!w)goto done;
++        } else if(parent){w=parent->children;if(!w)goto done;}
++        if(w)for(;w;w=w->sibling)append_handle(w,0,atom,data,&count);
++        else {
++            if(!current){status=BAD_HANDLE;goto done;}
++            struct wine_aros_root_window *roots[]={current->desktop->top,current->desktop->message};
++            for(unsigned i=0;i<2;++i)if(roots[i])for(w=roots[i]->children;w;w=w->sibling)append_handle(w,0,atom,data,&count);
++        }
++    }
++    if(status)goto done;
++    put(reply+8,(uint32_t)count);
++    if((op==151 || op==152) && count>(capacity-64)/4){status=0xc0000023u;goto done;}
++    *extra=count*4;if(*extra>capacity-64)*extra=capacity-64;
++    for(size_t i=0;i<*extra;++i)reply[64+i]=(unsigned char)(data[i/4]>>(8*(i%4)));
++done:free(data);return status;
++}
+ uint32_t wine_aros_desktops_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,unsigned char *reply,size_t capacity,size_t *written)
+ {
+     struct wine_aros_desktops *s=opaque;
+     if(!s || !s->stations || s->failed || s->shared->poisoned || !channel || !req || !reply || !written || size<64 || capacity<64 || size-64>518 ||
+        get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
+     uint32_t op=get(req),status=0;size_t extra=0;
+-    if(op!=142 && op!=143 && op!=144 && op!=155 && op!=156 && op!=160 && op!=161 && (op<146 || op>148) && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
++    if(op!=142 && op!=143 && op!=144 && (op<150 || op>154) && op!=155 && op!=156 && op!=160 && op!=161 && (op<146 || op>148) && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
+     memset(reply,0,64);
+     struct wine_aros_thread *thread=wine_aros_thread_by_channel(s->threads,channel);
+     if(!thread)status=0xc000000bu;
+     struct wine_aros_desktop_binding *caller=NULL;
+     if(!status)status=binding(s,wine_aros_thread_id(thread),&caller);
+     if(status)goto done;
++    if(op>=150 && op<=154){status=hierarchy(s,caller,op,req,size,reply,capacity,&extra);goto done;}
+     if(op==155){status=set_window_position(s,req,size,reply);goto done;}
+     if(op==161){status=size==64?get_window_region(s,req,reply,capacity,&extra):INVALID;goto done;}
+     if(op==160){status=size==64?get_visible_region(s,req,reply,capacity,&extra):INVALID;goto done;}
+diff --git a/dlls/ntdll/aros/tests/server-desktop-layout.c b/dlls/ntdll/aros/tests/server-desktop-layout.c
+index fbecbc6..c2ead08 100644
+--- a/dlls/ntdll/aros/tests/server-desktop-layout.c
++++ b/dlls/ntdll/aros/tests/server-desktop-layout.c
+@@ -62,3 +62,10 @@ _Static_assert(offsetof(struct set_window_pos_request,swp_flags)==12 && offsetof
+ _Static_assert(offsetof(struct set_window_pos_request,handle)==20 && offsetof(struct set_window_pos_request,previous)==24 && offsetof(struct set_window_pos_request,window)==28 && offsetof(struct set_window_pos_request,client)==44,"placement geometry");
+ _Static_assert(offsetof(struct set_window_pos_reply,new_style)==8 && offsetof(struct set_window_pos_reply,new_ex_style)==12 && offsetof(struct set_window_pos_reply,surface_win)==16,"placement result");
+ _Static_assert(SWP_NOZORDER==4 && SWP_NOREDRAW==8 && SWP_FRAMECHANGED==32 && SWP_SHOWWINDOW==64 && SWP_HIDEWINDOW==128 && QS_PAINT==32,"position and paint bits");
++
++_Static_assert(REQ_get_window_parents==150 && REQ_get_window_list==151 && REQ_get_class_windows==152 && REQ_get_window_children_from_point==153 && REQ_get_window_tree==154,"hierarchy opcodes");
++_Static_assert(offsetof(struct get_window_parents_request,handle)==12 && offsetof(struct get_window_parents_reply,count)==8,"parents fields");
++_Static_assert(offsetof(struct get_window_list_request,desktop)==12 && offsetof(struct get_window_list_request,handle)==16 && offsetof(struct get_window_list_request,tid)==20 && offsetof(struct get_window_list_request,children)==24,"list fields");
++_Static_assert(offsetof(struct get_class_windows_request,parent)==12 && offsetof(struct get_class_windows_request,child)==16 && offsetof(struct get_class_windows_request,atom)==20,"class-list fields");
++_Static_assert(offsetof(struct get_window_children_from_point_request,parent)==12 && offsetof(struct get_window_children_from_point_request,x)==16 && offsetof(struct get_window_children_from_point_request,y)==20 && offsetof(struct get_window_children_from_point_request,dpi)==24,"point fields");
++_Static_assert(offsetof(struct get_window_tree_reply,parent)==8 && offsetof(struct get_window_tree_reply,owner)==12 && offsetof(struct get_window_tree_reply,next_sibling)==16 && offsetof(struct get_window_tree_reply,prev_sibling)==20 && offsetof(struct get_window_tree_reply,first_sibling)==24 && offsetof(struct get_window_tree_reply,last_sibling)==28 && offsetof(struct get_window_tree_reply,first_child)==32 && offsetof(struct get_window_tree_reply,last_child)==36,"tree fields");
+diff --git a/dlls/ntdll/aros/tests/server_desktop.c b/dlls/ntdll/aros/tests/server_desktop.c
+index 88f54cc..ab7fc0a 100644
+--- a/dlls/ntdll/aros/tests/server_desktop.c
++++ b/dlls/ntdll/aros/tests/server_desktop.c
+@@ -335,6 +335,69 @@ static void placement_checks(void)
+     assert(placement_rpc(&f,main,0,0x40,1,wr,wr,reply) && f.shared.poisoned && f.desktops.failed);finish(&f,0);
+     puts("PASS placement: hidden/show/move/resize/hide, preserved paint ownership, rollback, RTL child anchors and publication fail-stop");
+ }
++static uint32_t hierarchy_rpc(struct fixture *f,unsigned op,uint32_t a,uint32_t b,uint32_t c,uint32_t d,size_t cap,const char *name,unsigned char reply[640])
++{
++    unsigned char req[640]={0};size_t bytes=name?strlen(name)*2:0,written=0;put(req,op);put(req+4,(uint32_t)bytes);put(req+8,(uint32_t)(cap-64));put(req+12,a);put(req+16,b);put(req+20,c);put(req+24,d);
++    for(size_t i=0;i<bytes/2;++i)req[64+2*i]=(unsigned char)name[i];
++    assert(!wine_aros_desktops_execute(&f->desktops,11,req,64+bytes,reply,cap,&written));assert(written==64+get(reply+4));return get(reply);
++}
++static void handles_are(const unsigned char *reply,unsigned count,const uint32_t *values,unsigned copied)
++{
++    assert(get(reply+8)==count && get(reply+4)==copied*4);
++    for(unsigned i=0;i<copied;++i)assert(get(reply+64+4*i)==values[i]);
++}
++static void hierarchy_checks(void)
++{
++    struct fixture f;init(&f);register_roots(&f);f.desktops.prepare_window_input=fixture_prepare_input;
++    unsigned char reply[640];uint32_t desktop=create(&f,"Default",reply);
++    assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,reply));assert(!rpc(&f,0,11,144,1,0,0,0,NULL,reply));uint32_t root=get(reply+8),message=get(reply+12);
++    assert(!window_request(&f,11,root,0,0x8001,0x10000000,reply));uint32_t main=get(reply+8);
++    assert(!window_request(&f,11,main,0,0x8001,0x54000000,reply));uint32_t a=get(reply+8);
++    assert(!window_request(&f,11,main,0,0x8001,0x54000000,reply));uint32_t b=get(reply+8);
++    assert(!window_request(&f,11,a,0,0x8001,0x50000000,reply));uint32_t grand=get(reply+8);
++    assert(!window_request(&f,22,root,0,0x8001,0,reply));uint32_t worker=get(reply+8);
++    assert(!wine_aros_window_link(&f.desktops,main,0) && !wine_aros_window_link(&f.desktops,a,0) && !wine_aros_window_link(&f.desktops,b,0) && !wine_aros_window_link(&f.desktops,grand,0) && !wine_aros_window_link(&f.desktops,worker,0));
++    assert(!window_request(&f,11,root,main,0x8001,0,reply));uint32_t unlinked=get(reply+8);
++    assert(!hierarchy_rpc(&f,154,unlinked,0,0,0,640,NULL,reply) && get(reply+8)==root && get(reply+12)==main && !get(reply+16) && !get(reply+20) && get(reply+24)==worker && get(reply+28)==main);
++    assert(!hierarchy_rpc(&f,154,main,0,0,0,640,NULL,reply) && get(reply+20)==worker && get(reply+32)==b && get(reply+36)==a);
++    uint32_t parents[]={a,main,root},desc[]={b,a,grand},tops[]={worker,main},roots[]={root,message};
++    assert(!hierarchy_rpc(&f,150,grand,0,0,0,640,NULL,reply));handles_are(reply,3,parents,3);
++    assert(!hierarchy_rpc(&f,150,grand,0,0,0,68,NULL,reply));handles_are(reply,3,parents,1);
++    assert(!hierarchy_rpc(&f,150,grand,0,0,0,65,NULL,reply) && get(reply+4)==1 && reply[64]==(a&255));
++    assert(!hierarchy_rpc(&f,151,0,main,0,1,640,NULL,reply));handles_are(reply,3,desc,3);
++    assert(hierarchy_rpc(&f,151,0,main,0,1,68,NULL,reply)==0xc0000023u && get(reply+8)==3 && !get(reply+4));
++    assert(!hierarchy_rpc(&f,151,0,0,0,0,640,NULL,reply));handles_are(reply,2,tops,2);
++    assert(!hierarchy_rpc(&f,151,desktop,main,0,1,640,NULL,reply));handles_are(reply,0,NULL,0);
++    assert(!hierarchy_rpc(&f,151,0,0,2,0,640,NULL,reply));handles_are(reply,1,&worker,1);
++    assert(!hierarchy_rpc(&f,151,0,root,0,0,640,NULL,reply));handles_are(reply,2,roots,2);
++    assert(hierarchy_rpc(&f,151,0,0,999,0,640,NULL,reply)==0xc0000008u);
++    assert(!rpc(&f,0,11,178,0,0,2,0x40,"Default",reply));uint32_t no_read=get(reply+8);
++    assert(hierarchy_rpc(&f,151,no_read,0,0,0,640,NULL,reply)==0xc0000022u);assert(!wine_aros_handle_close(&f.handles,no_read));
++    assert(!hierarchy_rpc(&f,152,main,0,0x8001,0,640,NULL,reply));uint32_t direct[]={b,a};handles_are(reply,2,direct,2);
++    assert(!hierarchy_rpc(&f,152,main,b,0x8001,0,640,NULL,reply));handles_are(reply,1,&a,1);
++    assert(hierarchy_rpc(&f,152,main,0,0x8001,0,68,NULL,reply)==0xc0000023u && get(reply+8)==2 && !get(reply+4));
++    assert(hierarchy_rpc(&f,152,main,0,0,0,640,"MissingClass",reply)==0xc0000034u);
++    static const unsigned char message_name[]={'M',0,'e',0,'s',0,'s',0,'a',0,'g',0,'e',0};uint32_t message_atom=0;
++    assert(!wine_aros_user_atom(&f.atoms,message_name,sizeof(message_name),0,&message_atom));
++    assert(!window_request(&f,11,root,0,message_atom,0,reply));uint32_t named=get(reply+8);assert(!wine_aros_window_link(&f.desktops,named,0));
++    assert(!hierarchy_rpc(&f,152,root,0,0,0,640,"mEsSaGe",reply));handles_are(reply,1,&named,1);
++    struct wine_aros_window_rect desktop_rect={0,0,1024,768},mr={100,100,400,300},ar={10,10,110,110},br={20,20,120,120},gr={5,5,35,35};
++    assert(!wine_aros_window_geometry(&f.desktops,root,&desktop_rect,&desktop_rect,96));assert(!wine_aros_window_geometry(&f.desktops,main,&mr,&mr,96));
++    assert(!wine_aros_window_geometry(&f.desktops,a,&ar,&ar,96));assert(!wine_aros_window_geometry(&f.desktops,b,&br,&br,96));assert(!wine_aros_window_geometry(&f.desktops,grand,&gr,&gr,96));
++    uint32_t hits[]={b,grand,a,main,root};assert(!hierarchy_rpc(&f,153,root,125,125,96,640,NULL,reply));handles_are(reply,5,hits,5);
++    assert(!hierarchy_rpc(&f,153,root,125,125,96,68,NULL,reply));handles_are(reply,5,hits,1);
++    assert(!metadata_rpc(&f,148,a,-16,0,0x5c000000,reply));assert(!hierarchy_rpc(&f,153,root,125,125,96,640,NULL,reply));uint32_t skipped[]={b,main,root};handles_are(reply,3,skipped,3);
++    assert(!metadata_rpc(&f,148,a,-16,0,0x74000000,reply));assert(!hierarchy_rpc(&f,153,root,125,125,96,640,NULL,reply));uint32_t minimized[]={b,a,main,root};handles_are(reply,4,minimized,4);
++    assert(!metadata_rpc(&f,148,a,-16,0,0x54000000,reply));assert(!metadata_rpc(&f,148,a,-20,0,0x20,reply));
++    assert(!hierarchy_rpc(&f,153,root,125,125,96,640,NULL,reply));handles_are(reply,5,hits,5);
++    assert(!metadata_rpc(&f,148,a,-20,0,0x80020,reply));assert(!hierarchy_rpc(&f,153,root,125,125,96,640,NULL,reply));handles_are(reply,3,skipped,3);
++    assert(!metadata_rpc(&f,148,a,-20,0,0,reply));struct wine_aros_window_rect shape={0,0,5,5};assert(!wine_aros_window_clip(&f.desktops,a,&shape,1,1));
++    assert(!hierarchy_rpc(&f,153,root,125,125,96,640,NULL,reply));handles_are(reply,3,skipped,3);assert(!wine_aros_window_clip(&f.desktops,a,NULL,0,0));
++    mr=(struct wine_aros_window_rect){-100,-100,100,100};assert(!wine_aros_window_geometry(&f.desktops,main,&mr,&mr,96));
++    assert(!hierarchy_rpc(&f,153,main,(uint32_t)-112,(uint32_t)-112,144,640,NULL,reply));handles_are(reply,4,hits,4);
++    assert(hierarchy_rpc(&f,154,0,0,0,0,640,NULL,reply)==0xc0010578u);
++    finish(&f,1);puts("PASS hierarchy: parents/tree, linked lists, thread/rights/class filters, short replies and postorder point hits with DPI/shape/style rules");
++}
+ static void root_checks(void)
+ {
+     struct fixture f;init(&f);register_roots(&f);unsigned char reply[640];
+@@ -430,7 +493,7 @@ static void monitor_checks(void)
+ }
+ int main(int argc,char **argv)
+ {
+-    assert(argc==2);nls_path=argv[1];root_checks();monitor_checks();window_checks();window_failure_checks();visible_checks();placement_checks();
++    assert(argc==2);nls_path=argv[1];root_checks();monitor_checks();window_checks();window_failure_checks();visible_checks();placement_checks();hierarchy_checks();
+     struct fixture f;init(&f);unsigned char reply[640];
+     assert(!rpc(&f,0,11,182,2,0,0,0,NULL,reply) && !get(reply+24));
+     assert(rpc(&f,0,11,182,999,0,0,0,NULL,reply)==0xc000000bu);
+-- 
+2.54.0 (Apple Git-157)
+

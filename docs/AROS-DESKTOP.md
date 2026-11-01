@@ -238,3 +238,34 @@ wait-event readiness and publication fail-stop. Actual Windows fixture issues
 placements, checks screen rectangles and reads real QS_PAINT shared state through
 show/hide. Native presentation and paint-message delivery require subsequent
 providers and acceptance beyond placement/queue ownership.
+
+## Hierarchy and point queries
+
+Requests150–154 enumerate parents, window lists, class-filtered siblings,
+point-hit candidates and fixed tree metadata. Parent links exist before a window
+is linked; ordinary enumeration follows the real linked child/sibling order.
+Tree queries retain that distinction: an unlinked window reports its parent and
+owner but has no previous/next sibling. Recursive lists use preorder and point
+candidates use descendants-before-parent order, without native stack recursion.
+A query beginning at an unlinked sibling has no fabricated linked successors.
+
+List filters use actual native thread identities and explicit desktop handles
+require READOBJECTS. Class filters use retained base atoms and real Unicode NLS
+lookup, including start-after-child behavior. Lists151/152 report the true count
+and BUFFER_TOO_SMALL without partial handles when capacity is insufficient.
+Parents150 and point candidates153 instead return the available byte prefix and
+retain the complete count. Fixed tree fields always contain full USER handles.
+
+Point queries convert requested screen DPI to the starting window's parent and
+then traverse child coordinates with each window's DPI context. Half-open visible
+bounds, custom shapes, pure disabled child exclusion, minimized/disabled descent
+rules and combined layered/transparent exclusion follow Wine. A transparent-only
+window remains a hit candidate. Signed64 scaling and checked32-bit coordinates
+avoid wrap for off-screen inputs. The traversal stages its full result before
+copying replies and changes no window state.
+
+HOST checks include nested postorder hits, negative DPI coordinates, named-class
+folding, thread/desktop rights, linked/unlinked metadata, custom/style exclusions
+and both short-buffer contracts. Windows fixture reads real parent/tree/list/
+class/point responses after nonzero placement and repeats point search at144 DPI.
+These results are hierarchy data, not physical pointer delivery or presentation.

@@ -774,3 +774,13 @@ uses staged rollback and conservative desktop invalidation rather than copying
 Wine's minimal exposure implementation. It may repaint extra valid pixels;
 software profile, pending ownership and future message delivery stay explicit.
 No external patch imported and no upstream submission.
+
+
+## Hierarchy and point-hit enumeration
+
+Patch0074 is John Knipper's LGPL-2.1-or-later native backend extension. Contracts
+inspected in pinned server/window.c handlers150–154, list/class filtering,
+all_windows_from_point and recursive point helpers, plus protocol layouts.
+Traversal uses independent iterative native walks and checked DPI arithmetic;
+no external patch copied or upstream submission. Root/class atoms are cached
+from the real retained class view; no invented window handles or hit candidates.
