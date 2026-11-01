@@ -24,12 +24,19 @@ also passes physical copy/delete/paste and normal rundown through WineProcess.
 [Asynchronous Windows-to-Native publication](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-native-publication-evidence.json)
 also passes an independent unit0 reread after the Windows producer exits.
 The [transactional Native import and origin guard](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-import-evidence.json)
-passes Native component tests. [Actual Native-to-Windows EDIT refresh](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-inbound-evidence.json) passes physical paste with one import and no export feedback. Cross-instance sharing remains open. The provider contract is supplied by wincompat-aros, not duplicated
+passes Native component tests. [Actual Native-to-Windows EDIT refresh](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-inbound-evidence.json) passes physical paste with one import and no export feedback. Actual paired Windows transfer, canonical ownership and old-owner notification pass their bounded runtime gate. The provider contract is supplied by wincompat-aros, not duplicated
 in the Wine source tree.
 
 The [actual Windows document gate](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/document-evidence.json) passes physical open/edit/save/reload with exact independent Native byte verification and W-CON regression. It qualifies a bounded fixture, not complete application compatibility.
 
 [Actual Native/Windows focus transitions](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/native-focus-evidence.json) pass physical loss/return and a composite dialogue/document/clipboard workload through the rebuilt Win32u. Two-process focus remains separate.
+
+The [complete source-built technical cohort](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/coherent-runtime-evidence.json)
+passes actual ARM64 console/TLS, paired GUI/dialogue/resize/document/clipboard,
+Native clipboard/focus and pinned translated x64 console under coherent AROS/QEMU.
+Queue119 and the selected SDK also pass sent/queue sanitizer, layout and AROS-object
+checks. Free interactive demo delivery and broader Windows/CPU compatibility
+remain separate from these scripted qualification profiles.
 
 ## Ownership
 

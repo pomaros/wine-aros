@@ -3,6 +3,17 @@
 
 # Journal
 
+## 2026-11-01 — Queue119 passes complete source-built AROS runtime cohort
+
+The Native integration at wincompat-arosd98bdb6 executes against canonical core
+537e7f8f with a complete SMP SDK/distribution and declared512MiB reservation.
+Actual ARM64 W-CON/TLS, paired dialogue/resize/redraw/document/clipboard, Native
+focus/clipboard and unmodified pinned Box64EC x64 console pass coherent QEMU
+supervisors with zero owned resources. Selected-source sent/queue HOST sanitizer,
+layout and AROS-object checks pass separately. [Evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/coherent-runtime-evidence.json).
+No additional Wine patch, translator modification, public pin or upstream change.
+A free demo outside mandatory fixture assertions is the remaining delivery step.
+
 ## 2026-11-01 — Copied synchronous transport and owned queue provider
 
 Patches117/118 add scalar MSG_OTHER_PROCESS wire adaptation, independent

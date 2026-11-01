@@ -4,7 +4,7 @@
 # Wine downstream workflow
 
 1. Read the wincompat-aros plan and roadmap. Select the pinned upstream commit
-   from upstream.lock.json and the exact core/SDK cohort selected by W1.
+   from upstream.lock.json and the exact core/SDK cohort selected by W-AUD.
 2. Clone Wine separately. For the initial baseline:
 
    ```sh
