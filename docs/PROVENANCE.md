@@ -960,3 +960,15 @@ ERROR_INVALID_WINDOW_HANDLE. The admitted service owns one Windows process;
 cross-process foreground permission policy is outside this profile. HOST tests
 include independent threads/desktops, migration/retirement and six publication
 failures. Runtime evidence belongs to wincompat-aros; no upstream submission.
+
+## Keyboard state ownership (patch93)
+
+Wine-specific backend by John Knipper, LGPL-2.1-or-later, against the locked
+Wine11.0 base. Pinned semantic references: server/queue.c sync_input_keystate,
+get_key_state190, set_key_state191, create_thread_input and dlls/win32u/input.c
+NtUserSetKeyboardState/GetAsyncKeyState. Separate copied desktop state and
+per-input state preserve partial writes, per-byte desktop synchronization and
+last-pressed-bit clearing. The backend preserves the shared keystate lock and
+serial layouts; genuine hardware production/consumption is separate. HOST10
+sanitizer groups, Windows layouts and AROS compilation qualify the mechanism;
+actual Windows evidence is owned by wincompat-aros. No upstream submission.

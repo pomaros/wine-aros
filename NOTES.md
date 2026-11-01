@@ -3,6 +3,19 @@
 
 # Journal
 
+## 2026-11-01 — Native keyboard state services
+
+Candidate3a3b2d5 /patch93 provides190/191, per-input comparison snapshots and
+desktop state/generation, preserving partial writes and last-pressed clearing.
+HOST10 sanitizer groups/layout/AROS compile passes with local/thread/desktop
+isolation, synchronization and six compound publication failures. Actual Windows
+wire calls plus genuine Win32u NtUserSetKeyboardState pass under coherent AROS
+with W-CON and clean process rundown. Full93 replay tree equal. Integration and
+editor evidence live in wincompat-aros. Compile failures caught a missing helper
+declaration order and mistaken numeric opcode; pinned layout assertion caught
+the latter before runtime. Final opcode190/191 is compiler checked. No hardware
+121/124 or translated/native key delivery claim; no upstream submission.
+
 ## 2026-11-01 — Desktop foreground input provider
 
 Candidate1ba1865 /patch92 implements192 and188/tid0 selection by retained desktop
