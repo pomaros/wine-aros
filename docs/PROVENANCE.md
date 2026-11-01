@@ -1241,3 +1241,24 @@ Actual x64 workers exit and stdout is written; initial runtime observation faile
 reading a stack past its mapped end during termination capture. Corrected
 bounded stack capture and final runtime verdict are tracked independently in
 wincompat-aros. No guest success is inferred from compilation or that failed run.
+
+
+## Native global thread identity admission (patch114)
+
+Original LGPL-2.1-or-later Wine backend work, John Knipper, against locked
+Wine11.0; private downstream, no upstream submission. Native providers allocate
+Windows TIDs explicitly rather than each process starting its own counter at1.
+The registry validates the supplied identity/minimum and retains failure-atomic
+outputs, handle rights, creation/resume/join and retained object semantics.
+All backend consumers/tests change together; no legacy allocator branch remains.
+
+Source7249cbf1 passes HOST sanitizer/layout/dispatcher/AROS-object gates for
+thread, wait, exit, TLS, desktop and queues. Tests include distinct interleaved
+IDs1001/1002 across process registries and refusal of zero/reused/oversize IDs.
+Full114-patch replay matches tree97750a7808aff8e0f46b5ad0ead079d75d52427e.
+Actual x64 regression passes with PID8195/TID8196, unchanged pinned translator/PE,
+verified stdout/file, two joined workers, exit0 and zero resources. Actual pair
+GUI passes with distinct TEB PIDs/TIDs, independent documents and survivor;
+advanced ARM64 W-CON passes with73 TLS clears and zero pending/deferred work.
+These are component diagnostics, not coherent-distribution acceptance.
+Runtime receipts live in wincompat-aros/docs/desktop/thread-identity-evidence.json.

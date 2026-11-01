@@ -127,3 +127,20 @@ the optional ULONG ReturnLength is initialized only after its numeric range is
 validated, even on a later error. Invalid callers, stale/type-mismatched handles,
 invalid ranges and aliased outputs are refused. This is a thread-specific
 provider, not general object-type/name/security information support.
+
+
+## Native global thread identifiers
+
+The Native provider supplies the nonzero32-bit Windows TID to thread_prepare.
+The registry admits only IDs at or above its next admissible minimum; successful
+preparation advances that minimum beyond the supplied ID. Sparse global IDs
+are valid. Reused/backward, zero and wider-than32-bit values are refused. The
+provider never rolls back its global allocation after an admission failure.
+Registry/handle outputs remain failure-atomic, and creation/resume/join ownership
+is unchanged. No fallback process-local allocator exists in the backend.
+
+Production PID and TID allocation uses the same globally serialized Native boot
+sequence. Main/child TEB client IDs, thread queries and USER owner metadata use
+the supplied TID; Native domain channels remain separate scoped execution keys.
+Host fixtures supply explicit deterministic IDs, including interleaved IDs from
+a shared sequence across two registries, to check the provider boundary.

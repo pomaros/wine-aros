@@ -1,0 +1,321 @@
+From 7249cbf15223ab5c6a83957cc250caf6ddb125b5 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 17:53:23 +0100
+Subject: [PATCH] ntdll: admit globally allocated Native thread identities
+
+---
+ dlls/ntdll/aros/tests/exit.c           |  6 +--
+ dlls/ntdll/aros/tests/server_desktop.c |  4 +-
+ dlls/ntdll/aros/tests/thread.c         | 61 +++++++++++++++++---------
+ dlls/ntdll/aros/tests/tls.c            |  2 +-
+ dlls/ntdll/aros/tests/wait.c           |  4 +-
+ dlls/ntdll/aros/thread.c               |  8 ++--
+ dlls/ntdll/aros/thread.h               |  9 ++--
+ 7 files changed, 58 insertions(+), 36 deletions(-)
+
+diff --git a/dlls/ntdll/aros/tests/exit.c b/dlls/ntdll/aros/tests/exit.c
+index b579235f..7a1e6522 100644
+--- a/dlls/ntdll/aros/tests/exit.c
++++ b/dlls/ntdll/aros/tests/exit.c
+@@ -12,12 +12,12 @@ int main(void)
+     struct wine_aros_thread *main_thread,*child;uint64_t h,c,p[32];
+     assert(wine_aros_threads_init(&threads,&handles,1) && wine_aros_exit_init(&e,&threads));
+     assert(!wine_aros_exit_init(&e,&threads));
+-    assert(!wine_aros_thread_prepare(&threads,0x1fffff,1,&main_thread,&h));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,0x1fffff,1,&main_thread,&h));
+     assert(wine_aros_thread_bind(&threads,main_thread,10,0x201000000));
+     call(&e,99,0,0,p);assert(p[0]==0xc0000008u && !e.started);
+     call(&e,10,12,0,p);assert(p[0]==0xc00000bbu && !e.started);
+     call(&e,10,0,UINT64_MAX,p);assert(p[0]==0xc000000du && !e.started);
+-    assert(!wine_aros_thread_prepare(&threads,0x1fffff,1,&child,&c));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,0x1fffff,1,&child,&c));
+     call(&e,10,0,0,p);assert(p[0]==0xc00000bbu && !e.started);
+     assert(wine_aros_thread_bind(&threads,child,11,0x201020000));
+     assert(!wine_aros_handle_close(&handles,c));
+@@ -37,7 +37,7 @@ int main(void)
+     assert(wine_aros_threads_destroy(&threads) && !handles.objects);
+     puts("PASS process exit phases: caller retained for DLL detach, idempotent first phase, fixed status and no retirement before native join");
+     struct wine_aros_exit direct={0};assert(wine_aros_exit_init(&direct,&threads));
+-    assert(!wine_aros_thread_prepare(&threads,0,0,&main_thread,&h));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,0,0,&main_thread,&h));
+     assert(wine_aros_thread_bind(&threads,main_thread,12,0x201030000));
+     call(&direct,12,UINT64_MAX,42,p);assert(!p[0] && p[1]==42 && p[2]==1 && !direct.first_phase && direct.final_phase);
+     assert(wine_aros_thread_finish(&threads,main_thread,42) && wine_aros_threads_destroy(&threads));
+diff --git a/dlls/ntdll/aros/tests/server_desktop.c b/dlls/ntdll/aros/tests/server_desktop.c
+index 2bf54ac9..70b0b962 100644
+--- a/dlls/ntdll/aros/tests/server_desktop.c
++++ b/dlls/ntdll/aros/tests/server_desktop.c
+@@ -48,8 +48,8 @@ static void init(struct fixture *f)
+     assert(wine_aros_winstations_init(&f->stations,&f->ns,&f->atoms));
+     assert(wine_aros_shared_init(&f->shared,memory,write_shared,sizeof(memory)));
+     assert(wine_aros_threads_init(&f->threads,&f->handles,1));uint64_t ignored=0;
+-    assert(!wine_aros_thread_prepare(&f->threads,0x1fffff,0,&f->main,&ignored));
+-    assert(!wine_aros_thread_prepare(&f->threads,0x1fffff,1,&f->worker,&f->worker_handle));
++    assert(!wine_aros_thread_prepare(&f->threads,f->threads.next_id,0x1fffff,0,&f->main,&ignored));
++    assert(!wine_aros_thread_prepare(&f->threads,f->threads.next_id,0x1fffff,1,&f->worker,&f->worker_handle));
+     assert(wine_aros_thread_bind(&f->threads,f->main,11,0x10000) && wine_aros_thread_bind(&f->threads,f->worker,22,0x20000));
+     assert(wine_aros_desktops_init(&f->desktops,&f->stations,&f->shared,&f->threads));
+     assert(wine_aros_users_init(&f->users,&f->shared));
+diff --git a/dlls/ntdll/aros/tests/thread.c b/dlls/ntdll/aros/tests/thread.c
+index e573610f..a018dade 100644
+--- a/dlls/ntdll/aros/tests/thread.c
++++ b/dlls/ntdll/aros/tests/thread.c
+@@ -53,7 +53,7 @@ static void transport(void)
+     struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
+     struct wine_aros_thread *thread;uint64_t handle;
+     assert(wine_aros_threads_init(&threads,&handles,1));
+-    assert(!wine_aros_thread_prepare(&threads,ALL,1,&thread,&handle));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,1,&thread,&handle));
+     assert(wine_aros_thread_bind(&threads,thread,17,0x201020000));
+     struct resume_state state={17,1,0};struct wine_aros_thread_ops ops={&state,resume};
+     uint64_t p[32]={3,0x52,1,0,handle,0x1000};
+@@ -68,7 +68,7 @@ static void transport(void)
+     memset(p,0,256);p[0]=3;p[1]=0x52;p[2]=1;p[4]=handle;
+     wine_aros_thread_resume_dispatch(&threads,&ops,(void *)p);assert(p[0]==0xc000004bu && state.calls==3);
+     assert(wine_aros_threads_destroy(&threads));
+-    assert(!wine_aros_thread_prepare(&threads,QUERY,1,&thread,&handle));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,QUERY,1,&thread,&handle));
+     assert(wine_aros_thread_bind(&threads,thread,17,0x201020000));
+     memset(p,0,256);p[0]=3;p[1]=0x52;p[2]=1;p[4]=handle;
+     wine_aros_thread_resume_dispatch(&threads,&ops,(void *)p);assert(p[0]==0xc0000022u && state.calls==3);
+@@ -81,23 +81,23 @@ static void query_last(void)
+     struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
+     struct wine_aros_thread *main_thread,*child;uint64_t main_handle,handle;
+     assert(wine_aros_threads_init(&threads,&handles,1));
+-    assert(!wine_aros_thread_prepare(&threads,ALL,0,&main_thread,&main_handle));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,0,&main_thread,&main_handle));
+     assert(wine_aros_thread_bind(&threads,main_thread,10,0x201000000));
+     uint64_t request[32]={3,0x25,1,0,UINT64_MAX-1,12,0x1000,4,0x2000},p[32];
+ #define QUERY_LAST() do {memcpy(p,request,256);wine_aros_thread_query_dispatch(&threads,10,(void *)p);} while(0)
+     QUERY_LAST();assert(!p[0] && p[1]==4 && p[2]==4 && p[3]==1 && !p[31]);
+-    assert(!wine_aros_thread_prepare(&threads,QUERY,1,&child,&handle));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,QUERY,1,&child,&handle));
+     QUERY_LAST();assert(!p[0] && !p[3]); /* Pending native startup counts. */
+     assert(wine_aros_thread_bind(&threads,child,11,0x201020000));
+     request[4]=handle;QUERY_LAST();assert(!p[0] && !p[3]);
+     assert(wine_aros_thread_finish(&threads,child,0));
+     QUERY_LAST();assert(!p[0] && p[3]==1); /* Wine queries the owning process count, even through a retained exit. */
+     request[4]=UINT64_MAX-1;QUERY_LAST();assert(!p[0] && p[3]==1);
+-    assert(!wine_aros_thread_prepare(&threads,0x800,1,&child,&handle));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,0x800,1,&child,&handle));
+     assert(wine_aros_thread_bind(&threads,child,13,0x201040000));
+     request[4]=handle;QUERY_LAST();assert(!p[0] && !p[3]);
+     assert(wine_aros_thread_finish(&threads,child,0));
+-    assert(!wine_aros_thread_prepare(&threads,SYNC,1,&child,&handle));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,SYNC,1,&child,&handle));
+     assert(wine_aros_thread_bind(&threads,child,12,0x201030000));
+     request[4]=handle;QUERY_LAST();assert(p[0]==0xc0000022u && !p[1] && !p[2]);
+     assert(!wine_aros_handle_close(&handles,handle));
+@@ -121,7 +121,7 @@ static void terminate_self(void)
+     struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
+     struct wine_aros_thread *thread,*held;uint64_t handle;
+     assert(wine_aros_threads_init(&threads,&handles,1));
+-    assert(!wine_aros_thread_prepare(&threads,ALL,1,&thread,&handle));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,1,&thread,&handle));
+     assert(wine_aros_thread_bind(&threads,thread,17,0x201000000));
+     assert(!wine_aros_thread_acquire(&threads,handle,SYNC,&held));
+     const uint32_t codes[]={0,259,0xffffffffu};
+@@ -154,7 +154,7 @@ static void query_basic(void)
+     struct wine_aros_handles handles={0};struct wine_aros_threads threads={0},foreign={0};
+     struct wine_aros_thread *main_thread,*child;uint64_t main_handle,handle;
+     assert(wine_aros_threads_init(&threads,&handles,1));
+-    assert(!wine_aros_thread_prepare(&threads,ALL,0,&main_thread,&main_handle));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,0,&main_thread,&main_handle));
+     assert(!wine_aros_thread_set_schedule(&threads,main_thread,3,8,8));
+     assert(wine_aros_thread_bind(&threads,main_thread,10,0x201000000));
+     uint64_t request[32]={3,0x25,1,0,UINT64_MAX-1,0,0x1000,48,0x2000},p[32];
+@@ -167,7 +167,7 @@ static void query_basic(void)
+     assert(wine_aros_thread_set_schedule(&threads,main_thread,3,8,8));
+     assert(!wine_aros_thread_set_schedule(&threads,main_thread,1,9,9));
+     QUERY_BASIC();assert(!p[0] && p[1]==48 && p[2]==48 && p[3]==259 && p[4]==0x201000000 && p[5]==1 && p[6]==1 && p[7]==3 && p[8]==0x800000008 && !p[9]);
+-    assert(!wine_aros_thread_prepare(&threads,0x800,1,&child,&handle));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,0x800,1,&child,&handle));
+     assert(wine_aros_thread_bind(&threads,child,11,0x201020000));
+     assert(wine_aros_thread_set_schedule(&threads,child,2,10,9));
+     assert(wine_aros_thread_finish(&threads,child,42));
+@@ -194,9 +194,9 @@ static void query_object_basic(void)
+     struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
+     struct wine_aros_thread *main=NULL,*child=NULL;uint64_t ignored=99,handle=0,p[32],q[32];
+     assert(wine_aros_threads_init(&threads,&handles,1));
+-    assert(!wine_aros_thread_prepare(&threads,ALL,0,&main,&ignored) && !ignored);
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,0,&main,&ignored) && !ignored);
+     assert(wine_aros_thread_bind(&threads,main,10,0x201000000));
+-    assert(!wine_aros_thread_prepare(&threads,QUERY,1,&child,&handle));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,QUERY,1,&child,&handle));
+     assert(wine_aros_thread_bind(&threads,child,11,0x201020000));
+     uint64_t request[32]={3,0x10,1,0,UINT64_MAX-1,0,0x1000,56,0x2000};
+ #define OBJECT_QUERY() do {memcpy(p,request,256);wine_aros_thread_object_query_dispatch(&threads,10,(void *)p);} while(0)
+@@ -217,12 +217,31 @@ static void query_object_basic(void)
+     assert(wine_aros_thread_finish(&threads,main,0) && wine_aros_threads_destroy(&threads) && !handles.objects);
+ #undef OBJECT_QUERY
+ }
++static void native_thread_identities(void)
++{
++    struct wine_aros_handles a_handles={0},b_handles={0};
++    struct wine_aros_threads a={0},b={0};struct wine_aros_thread *at=NULL,*bt=NULL,*unchanged=NULL;
++    uint64_t ah=0,bh=0,sentinel=77;
++    assert(wine_aros_threads_init(&a,&a_handles,101) && wine_aros_threads_init(&b,&b_handles,102));
++    assert(!wine_aros_thread_prepare(&a,1001,ALL,1,&at,&ah));
++    assert(!wine_aros_thread_prepare(&b,1002,ALL,1,&bt,&bh));
++    assert(wine_aros_thread_id(at)==1001 && wine_aros_thread_id(bt)==1002);
++    assert(a.next_id==1002 && b.next_id==1003);
++    assert(wine_aros_thread_prepare(&a,1001,ALL,1,&unchanged,&sentinel)==0xc0000017u && !unchanged && sentinel==77);
++    assert(wine_aros_thread_prepare(&a,0,ALL,1,&unchanged,&sentinel)==0xc0000017u);
++    assert(wine_aros_thread_prepare(&a,UINT64_C(0x100000000),ALL,1,&unchanged,&sentinel)==0xc0000017u);
++    assert(wine_aros_thread_bind(&a,at,11,0x201000000) && wine_aros_thread_bind(&b,bt,12,0x201020000));
++    assert(wine_aros_thread_by_id(&a,1001)==at && !wine_aros_thread_by_id(&a,1002));
++    struct wine_aros_thread_info info;assert(wine_aros_thread_snapshot(at,&info) && info.process_id==101 && info.thread_id==1001);
++    assert(wine_aros_thread_finish(&a,at,0) && wine_aros_thread_finish(&b,bt,0));
++    assert(wine_aros_threads_destroy(&a) && wine_aros_threads_destroy(&b) && !a_handles.objects && !b_handles.objects);
++}
+ int main(void)
+ {
+     transport();
+     query_last();
+     terminate_self();
+-    query_basic();query_object_basic();
++    query_basic();query_object_basic();native_thread_identities();
+     struct wine_aros_handles handles={0},foreign_handles={0};
+     struct wine_aros_threads threads={0},foreign={0};
+     struct wine_aros_events events={0};
+@@ -232,12 +251,12 @@ int main(void)
+     assert(wine_aros_events_init(&events,&handles));
+     struct wine_aros_thread *main_thread=NULL,*first=NULL,*second=NULL,*held=NULL;
+     uint64_t main_handle=99,h1=0,h2=0;
+-    assert(!wine_aros_thread_prepare(&threads,ALL,0,&main_thread,&main_handle));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,0,&main_thread,&main_handle));
+     assert(!main_handle && wine_aros_thread_id(main_thread)==1 && threads.live_count==1);
+     assert(!wine_aros_thread_is_last(&threads,main_thread));
+     assert(wine_aros_thread_bind(&threads,main_thread,10,0x201000000));
+     assert(wine_aros_thread_is_last(&threads,main_thread));
+-    assert(!wine_aros_thread_prepare(&threads,ALL,1,&first,&h1) && h1);
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,1,&first,&h1) && h1);
+     assert(!wine_aros_thread_is_last(&threads,main_thread));
+     struct wine_aros_thread *sentinel=main_thread;
+     assert(wine_aros_thread_acquire(&threads,h1,SYNC,&sentinel)==0xc0000008u && sentinel==main_thread);
+@@ -271,7 +290,7 @@ int main(void)
+     wine_aros_thread_release(held);
+     puts("PASS thread lifecycle: pending isolation, unique channel/TEB, close preserves execution, live membership and retained exit");
+ 
+-    assert(!wine_aros_thread_prepare(&threads,QUERY,1,&second,&h2) && h2!=h1);
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,QUERY,1,&second,&h2) && h2!=h1);
+     assert(wine_aros_thread_bind(&threads,second,12,0x201030000));
+     assert(wine_aros_thread_acquire(&threads,h2,SYNC,&sentinel)==0xc0000022u && sentinel==main_thread);
+     assert(!wine_aros_thread_acquire(&threads,h2,QUERY,&held));
+@@ -295,21 +314,21 @@ int main(void)
+ 
+     uint64_t next=handles.next,id=threads.next_id,output=77;
+     sentinel=NULL;handles.next=UINT64_MAX;
+-    assert(wine_aros_thread_prepare(&threads,ALL,1,&sentinel,&output)==0xc0000017u);
++    assert(wine_aros_thread_prepare(&threads,threads.next_id,ALL,1,&sentinel,&output)==0xc0000017u);
+     assert(!sentinel && output==77 && !threads.live_count && threads.next_id==id);
+     handles.next=next;
+-    assert(wine_aros_thread_prepare(&threads,0xffffffff,1,&sentinel,&output)==0xc0000022u);
+-    assert(wine_aros_thread_prepare(&threads,ALL,2,&sentinel,&output)==0xc000000du);
++    assert(wine_aros_thread_prepare(&threads,threads.next_id,0xffffffff,1,&sentinel,&output)==0xc0000022u);
++    assert(wine_aros_thread_prepare(&threads,threads.next_id,ALL,2,&sentinel,&output)==0xc000000du);
+     threads.next_id=(uint64_t)UINT32_MAX+1;
+-    assert(wine_aros_thread_prepare(&threads,ALL,1,&sentinel,&output)==0xc0000017u);
++    assert(wine_aros_thread_prepare(&threads,threads.next_id,ALL,1,&sentinel,&output)==0xc0000017u);
+     threads.next_id=id;
+-    assert(!wine_aros_thread_prepare(&threads,ALL,1,&first,&h1));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,1,&first,&h1));
+     assert(h1!=h2 && wine_aros_thread_id(first)==id);
+     assert(!wine_aros_thread_finish(&threads,first,0));
+     assert(!wine_aros_thread_abort(&foreign,first));
+     assert(wine_aros_thread_abort(&threads,first) && !threads.live_count);
+     assert(!wine_aros_handle_get(&handles,h1,WINE_AROS_THREAD));
+-    assert(!wine_aros_thread_prepare(&threads,ALL,1,&first,&h2) && h2!=h1);
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,1,&first,&h2) && h2!=h1);
+     /* A prematurely closed pending handle does not invalidate rollback. */
+     assert(!wine_aros_handle_close(&handles,h2));
+     assert(wine_aros_thread_abort(&threads,first));
+diff --git a/dlls/ntdll/aros/tests/tls.c b/dlls/ntdll/aros/tests/tls.c
+index 0166222c..772ec5ee 100644
+--- a/dlls/ntdll/aros/tests/tls.c
++++ b/dlls/ntdll/aros/tests/tls.c
+@@ -26,7 +26,7 @@ int main(void)
+     struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
+     struct wine_aros_thread *objects[N];uint64_t handle;
+     assert(wine_aros_threads_init(&threads,&handles,1));
+-    for(unsigned i=0;i<N;++i){assert(!wine_aros_thread_prepare(&threads,0,0,objects+i,&handle));assert(wine_aros_thread_bind(&threads,objects[i],i+1,0x201000000ULL+65536*i));active[i+1]=1;}
++    for(unsigned i=0;i<N;++i){assert(!wine_aros_thread_prepare(&threads,threads.next_id,0,0,objects+i,&handle));assert(wine_aros_thread_bind(&threads,objects[i],i+1,0x201000000ULL+65536*i));active[i+1]=1;}
+     struct wine_aros_tls s={.threads=&threads,.ops={NULL,0x200010000,0x200020000,suspend_peer,resume_peer,state,clock_now}};
+     uint64_t p[32];
+     for(unsigned bad=0;bad<7;++bad){request(p,0,0,0);switch(bad){case 0:p[4]=0;break;case 1:p[5]=9;break;case 2:p[6]=0;break;case 3:p[7]=3;break;case 4:p[8]=1088;break;case 5:p[8]=UINT64_MAX;break;case 6:p[6]=UINT64_MAX-2;break;}wine_aros_tls_dispatch(&s,1,(void *)p);assert(p[0] && !p[1] && !s.head && !suspends);}
+diff --git a/dlls/ntdll/aros/tests/wait.c b/dlls/ntdll/aros/tests/wait.c
+index 684f467d..840d32ec 100644
+--- a/dlls/ntdll/aros/tests/wait.c
++++ b/dlls/ntdll/aros/tests/wait.c
+@@ -64,8 +64,8 @@ int main(void)
+  assert(!wine_aros_event_acquire(&events,automatic,&ref) && !wine_aros_event_ready(ref));wine_aros_event_release(ref);
+  clock.wake_ok=1;assert(wine_aros_waits_poll(&waits) && clock.wakes==calls+1);collect(&waits,10,a,0);
+  struct wine_aros_thread *t1,*t2;
+- assert(!wine_aros_thread_prepare(&threads,0x1fffff,1,&t1,&pair[0]));assert(wine_aros_thread_bind(&threads,t1,11,0x201020000));
+- assert(!wine_aros_thread_prepare(&threads,0x1fffff,1,&t2,&pair[1]));assert(wine_aros_thread_bind(&threads,t2,12,0x201030000));
++ assert(!wine_aros_thread_prepare(&threads,threads.next_id,0x1fffff,1,&t1,&pair[0]));assert(wine_aros_thread_bind(&threads,t1,11,0x201020000));
++ assert(!wine_aros_thread_prepare(&threads,threads.next_id,0x1fffff,1,&t2,&pair[1]));assert(wine_aros_thread_bind(&threads,t2,12,0x201030000));
+  a=begin(&waits,10,pair,2,1,0,0,0x103);
+  assert(!wine_aros_handle_close(&handles,pair[0]) && !wine_aros_handle_close(&handles,pair[1]));
+  assert(wine_aros_thread_finish(&threads,t1,0));collect(&waits,10,a,0x103);
+diff --git a/dlls/ntdll/aros/thread.c b/dlls/ntdll/aros/thread.c
+index 412e0302..fee4ca13 100644
+--- a/dlls/ntdll/aros/thread.c
++++ b/dlls/ntdll/aros/thread.c
+@@ -27,22 +27,22 @@ int wine_aros_threads_init(struct wine_aros_threads *threads,struct wine_aros_ha
+ void wine_aros_thread_release(struct wine_aros_thread *thread)
+ {if(thread && !--thread->references)free(thread);}
+ static void release_handle(void *p) {wine_aros_thread_release(p);}
+-uint32_t wine_aros_thread_prepare(struct wine_aros_threads *threads,uint32_t access,int public_handle,
++uint32_t wine_aros_thread_prepare(struct wine_aros_threads *threads,uint64_t identity,uint32_t access,int public_handle,
+     struct wine_aros_thread **out,uint64_t *handle)
+ {
+     if(!threads || !threads->handles || !out || !handle || (public_handle!=0 && public_handle!=1))return INVALID_PARAMETER;
+     if(access&~THREAD_ALL_ACCESS)return ACCESS_DENIED;
+-    if(!threads->next_id || threads->next_id>UINT32_MAX || threads->live_count==SIZE_MAX)return NO_MEMORY;
++    if(!identity || identity<threads->next_id || identity>UINT32_MAX || threads->live_count==SIZE_MAX)return NO_MEMORY;
+     struct wine_aros_thread *thread=calloc(1,sizeof(*thread));if(!thread)return NO_MEMORY;
+     thread->references=1;thread->owner=threads;thread->access=access;
+-    thread->info.process_id=threads->process_id;thread->info.thread_id=threads->next_id;
++    thread->info.process_id=threads->process_id;thread->info.thread_id=identity;
+     thread->info.exit_status=STILL_ACTIVE;
+     if(public_handle) {
+         thread->handle=wine_aros_handle_add(threads->handles,WINE_AROS_THREAD,thread,release_handle);
+         if(!thread->handle) {free(thread);return NO_MEMORY;}
+         ++thread->references;
+     }
+-    ++threads->next_id;++threads->live_count;
++    threads->next_id=identity+1;++threads->live_count;
+     thread->next=threads->live;threads->live=thread;
+     *handle=thread->handle;*out=thread;return 0;
+ }
+diff --git a/dlls/ntdll/aros/thread.h b/dlls/ntdll/aros/thread.h
+index 9823d75b..d5d58a93 100644
+--- a/dlls/ntdll/aros/thread.h
++++ b/dlls/ntdll/aros/thread.h
+@@ -8,7 +8,7 @@ struct wine_aros_thread;
+ struct wine_aros_threads {
+     struct wine_aros_handles *handles;
+     struct wine_aros_thread *live;
+-    uint64_t process_id,next_id;
++    uint64_t process_id,next_id; /* minimum admissible Native-allocated TID */
+     size_t live_count;
+ };
+ struct wine_aros_thread_info {
+@@ -22,8 +22,11 @@ struct wine_aros_thread_info {
+ int wine_aros_threads_init(struct wine_aros_threads *,struct wine_aros_handles *,uint64_t process_id);
+ /* Reserve metadata and optionally a handle before native creation. Output
+  * thread is borrowed from the registry. Pending handles cannot be acquired.
+- * First thread may omit a public handle. IDs are never reused. */
+-uint32_t wine_aros_thread_prepare(struct wine_aros_threads *,uint32_t access,int public_handle,
++ * First thread may omit a public handle. The trusted Native provider allocates
++ * a globally unique nonzero32-bit ID; this registry rejects backward/reused IDs.
++ * Failed admission leaves registry state unchanged; Native allocation is never
++ * rolled back or reused by the provider. */
++uint32_t wine_aros_thread_prepare(struct wine_aros_threads *,uint64_t native_thread_id,uint32_t access,int public_handle,
+     struct wine_aros_thread **,uint64_t *handle);
+ uint64_t wine_aros_thread_id(const struct wine_aros_thread *);
+ /* Bind only after the native controller has established actual channel/TEB
+-- 
+2.54.0 (Apple Git-157)
+
