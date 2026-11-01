@@ -119,3 +119,4 @@
 0118-ntdll-aros-owned-sent-queue-provider.patch
 0119-ntdll-aros-trusted-queue-activity-snapshots.patch
 0120-win32u-aros-native-window-position-intent.patch
+0121-ntdll-aros-exception-dispatch.patch
