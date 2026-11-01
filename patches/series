@@ -79,3 +79,4 @@
 0078-win32u-aros-static-freetype.patch
 0079-ntdll-aros-readonly-file-sections.patch
 0080-ntdll-aros-font-directory-open.patch
+0081-ntdll-aros-window-redraw.patch

@@ -851,3 +851,13 @@ lookup/access/type checks and does not implement directory enumeration. The
 original MIT memory-font probe/controller cleanup/bitmap extractor live in
 wincompat-aros; no font binary or third-party implementation copied here.
 No upstream submission.
+
+
+## Native redraw ownership
+
+Patch0081 is John Knipper's LGPL-2.1-or-later native desktop/queue adaptation
+of pinned Wine server/window.c redraw semantics. It uses the existing native
+canonical region algebra, bounded staged traversal and owned queue publication.
+Wine request layouts and flag values are checked against pinned headers. No
+external patch imported; no upstream submission. Independent Windows fixture
+and controller routing live in wincompat-aros under their existing MIT notices.

@@ -301,3 +301,22 @@ parent pointer. Orphan status propagates through ancestors for reparent/new-chil
 admission and cannot be reversed. Recursive destruction follows owned parent
 relations even when the window is no longer linked in Z order. Rectangles and
 owner stay unchanged by this server operation, as in pinned Wine.
+
+
+## Redraw transactions
+
+Request165 applies client-relative invalidate/validate regions to window-relative
+pending paint ownership. Whole-client/frame clipping includes visible ancestors;
+child propagation follows clipping/minimize/child flags, RTL input mirroring and
+parent-to-child DPI conversion. Internal, nonclient, erase and delayed-erase
+flags follow pinned Wine precedence. UPDATENOW/ERASENOW synchronization belongs
+to the frontend.
+
+A bounded iterative traversal stages owned input/update regions for the entire
+affected subtree. Allocation and coordinate errors precede mutation; successful
+staging commits all owners before queue publication. Publication failure poisons
+the session. A new region or internal owner reasserts QS_PAINT even if another
+owner disappears in the same transaction and the aggregate count is unchanged.
+The wire admits at most4096 rectangles; hidden-window requests are successful
+no-ops before region parsing, matching Wine. This service does not deliver
+WM_PAINT or present a native window.
