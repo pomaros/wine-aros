@@ -36,6 +36,7 @@ try:
  spec=wine/'dlls/win32u/win32u.spec';r['inputs'][str(spec)]=sha(spec)
  run([winebuild,'--def','--target=aarch64-windows','-E',spec,'-o',out/'win32u.def'],'exports.log')
  libs=[tools/'dlls'/name/'aarch64-windows'/('lib'+name+'.a') for name in ['ntdll','ucrtbase','kernel32']]
+ libs += [Path(f) for f in manifest.get('static_libraries',{})]
  for f in libs:r['inputs'][str(f)]=sha(f)
  link=run([a.linker,'/dll','/entry:DllMain','/nodefaultlib','/machine:arm64','/dynamicbase','/nxcompat','/timestamp:0','/opt:ref','/def:'+str(out/'win32u.def'),'/out:'+str(out/'win32u.dll'),*objs,*sorted(transport),*libs],'link.log')
  r['link_warnings']=link.stderr.count('warning:')

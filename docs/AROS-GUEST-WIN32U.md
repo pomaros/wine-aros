@@ -110,3 +110,32 @@ and overflow refusal. The DLL load/unload probe is explicit and separate; the
 [process-wide TLS service](AROS-TLS.md) handles ordinary and expansion slots with
 loader-lock ownership, acknowledged peer suspension and mapping leases. The
 load/unload gate is distinct from GUI initialization.
+
+
+## Static FreeType backend
+
+`tools/build-guest-freetype.py` builds the pinned unmodified FreeType2.14.3 as
+Windows ARM64 static code, records consumed headers/sources and validates every
+C object as COFF-ARM64. It retains FTL notices in the source inventory; binary
+packaging must carry the FreeType Team attribution. External optional compression
+and shaping dependencies are disabled in this initial recipe. COFF timestamps
+are recorded, so a successful recipe is not a bit-for-bit archive claim.
+
+```sh
+python3 tools/build-guest-freetype.py --wine ../Build/w-gui-win32u-source \
+  --freetype ../references/freetype-wincompat --out ../Build/freetype-pe-fresh
+python3 tools/build-guest-win32u-module.py --wine ../Build/w-gui-win32u-source \
+  --generated-include ../Build/w-con-wine-tools/include \
+  --widl ../Build/w-con-wine-tools/tools/widl/widl \
+  --freetype-source ../references/freetype-wincompat \
+  --freetype-build ../Build/freetype-pe-fresh/build \
+  --out ../Build/win32u-freetype-fresh
+```
+
+The module receipt binds the archive and FreeType headers. The existing linker
+consumes those recorded static libraries automatically. Guest FreeType binds
+actual FT functions directly, without dlopen or Unix fd/mmap imports. File-backed
+fonts use NT open/section/map/unmap/close ownership; engine code does not fake
+missing native services. Font registration from memory uses the same genuine
+FreeType engine. Raw file section support, font deployment and real metric/glyph
+qualification are separate runtime gates.

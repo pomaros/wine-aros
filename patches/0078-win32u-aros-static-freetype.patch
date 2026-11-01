@@ -1,0 +1,243 @@
+From 3faced2dd67191fa0087700ef9a8be2f58e73ff0 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 02:13:09 +0100
+Subject: [PATCH] win32u: bind static FreeType and NT font mapping in guest
+ profile
+
+---
+ dlls/win32u/freetype.c | 80 +++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 76 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+index 978766a..510961b 100644
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -29,7 +29,8 @@
+ 
+ #include <stdarg.h>
+ #include <stdlib.h>
+-#ifdef SONAME_LIBFREETYPE
++#include <assert.h>
++#if defined(SONAME_LIBFREETYPE) && !defined(WINE_AROS_GUEST)
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <fcntl.h>
+@@ -88,7 +89,9 @@ static FT_Version_t FT_Version;
+ static DWORD FT_SimpleVersion;
+ #define FT_VERSION_VALUE(major, minor, patch) (((major) << 16) | ((minor) << 8) | (patch))
+ 
++#ifndef WINE_AROS_GUEST
+ static void *ft_handle = NULL;
++#endif
+ 
+ #define MAKE_FUNCPTR(f) static typeof(f) * p##f = NULL
+ MAKE_FUNCPTR(FT_Done_Face);
+@@ -219,8 +222,10 @@ struct font_mapping
+ {
+     struct list entry;
+     int         refcount;
++#ifndef WINE_AROS_GUEST
+     dev_t       dev;
+     ino_t       ino;
++#endif
+     void       *data;
+     size_t      size;
+ };
+@@ -896,15 +901,21 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
+     const struct ttc_sfnt_v1 *ttc_sfnt_v1;
+     const struct tt_name_v0 *tt_name_v0;
+     struct unix_face *This;
+-    struct stat st;
+     DWORD face_count;
+-    int fd, length;
++    int length;
++#ifndef WINE_AROS_GUEST
++    struct stat st;
++    int fd;
++#endif
+ 
+     TRACE( "unix_name %s, face_index %u, data_ptr %p, data_size %u, flags %#x\n",
+            unix_name, face_index, data_ptr, data_size, flags );
+ 
+     if (unix_name)
+     {
++#ifdef WINE_AROS_GUEST
++        return NULL; /* Guest callers provide NT-mapped bytes below. */
++#else
+         if ((fd = open( unix_name, O_RDONLY )) == -1) return NULL;
+         if (fstat( fd, &st ) == -1)
+         {
+@@ -915,6 +926,7 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
+         data_ptr = mmap( NULL, data_size, PROT_READ, MAP_PRIVATE, fd, 0 );
+         close( fd );
+         if (data_ptr == MAP_FAILED) return NULL;
++#endif
+     }
+ 
+     if (!(This = calloc( 1, sizeof(*This) ))) goto done;
+@@ -1005,7 +1017,9 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
+     }
+ 
+ done:
++#ifndef WINE_AROS_GUEST
+     if (unix_name) munmap( data_ptr, data_size );
++#endif
+     return This;
+ }
+ 
+@@ -1061,7 +1075,7 @@ static INT AddFontToList(const WCHAR *dos_name, const char *unix_name, void *fon
+     WCHAR *filename = NULL;
+ 
+     /* we always load external fonts from files - otherwise we would get a crash in update_reg_entries */
+-    assert(unix_name || !(flags & ADDFONT_EXTERNAL_FONT));
++    assert(unix_name || dos_name || !(flags & ADDFONT_EXTERNAL_FONT));
+ 
+     if (!dos_name && unix_name && !ntdll_get_dos_file_name( unix_name, &filename, FILE_OPEN ))
+         dos_name = filename;
+@@ -1077,8 +1091,20 @@ static INT AddFontToList(const WCHAR *dos_name, const char *unix_name, void *fon
+ /*************************************************************
+  * freetype_add_font
+  */
++#ifdef WINE_AROS_GUEST
++static struct font_mapping *map_font_file( const WCHAR *name );
++static void unmap_font_file( struct font_mapping *mapping );
++#endif
+ static INT freetype_add_font( const WCHAR *file, UINT flags )
+ {
++#ifdef WINE_AROS_GUEST
++    struct font_mapping *mapping = map_font_file( file );
++    int ret;
++    if (!mapping) return 0;
++    ret = AddFontToList( file, NULL, mapping->data, mapping->size, flags );
++    unmap_font_file( mapping );
++    return ret;
++#else
+     int ret = 0;
+     char *unixname = NULL;
+ 
+@@ -1089,6 +1115,7 @@ static INT freetype_add_font( const WCHAR *file, UINT flags )
+         free( unixname );
+     }
+     return ret;
++#endif
+ }
+ 
+ /*************************************************************
+@@ -1457,6 +1484,9 @@ static void load_mac_fonts(void)
+ 
+ static BOOL init_freetype(void)
+ {
++#ifdef WINE_AROS_GUEST
++#define LOAD_FUNCPTR(f) p##f = f;
++#else
+     ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
+     if(!ft_handle) {
+         WINE_MESSAGE(
+@@ -1468,6 +1498,7 @@ static BOOL init_freetype(void)
+     }
+ 
+ #define LOAD_FUNCPTR(f) if((p##f = dlsym(ft_handle, #f)) == NULL){WARN("Can't find symbol %s\n", #f); goto sym_not_found;}
++#endif
+ 
+     LOAD_FUNCPTR(FT_Done_Face)
+     LOAD_FUNCPTR(FT_Get_Char_Index)
+@@ -1506,8 +1537,10 @@ static BOOL init_freetype(void)
+ 
+     if(pFT_Init_FreeType(&library) != 0) {
+         ERR("Can't init FreeType library\n");
++#ifndef WINE_AROS_GUEST
+ 	dlclose(ft_handle);
+         ft_handle = NULL;
++#endif
+ 	return FALSE;
+     }
+     pFT_Library_Version(library,&FT_Version.major,&FT_Version.minor,&FT_Version.patch);
+@@ -1528,6 +1561,7 @@ static BOOL init_freetype(void)
+ 
+     return TRUE;
+ 
++#ifndef WINE_AROS_GUEST
+ sym_not_found:
+     WINE_MESSAGE(
+       "Wine cannot find certain functions that it needs inside the FreeType\n"
+@@ -1537,6 +1571,7 @@ sym_not_found:
+     dlclose(ft_handle);
+     ft_handle = NULL;
+     return FALSE;
++#endif
+ }
+ 
+ /*************************************************************
+@@ -1617,6 +1652,33 @@ static int calc_ppem_for_height(FT_Face ft_face, int height)
+     return ppem;
+ }
+ 
++#ifdef WINE_AROS_GUEST
++static struct font_mapping *map_font_file( const WCHAR *name )
++{
++    UNICODE_STRING path;
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    HANDLE file,section;
++    struct font_mapping *mapping;
++    NTSTATUS status;
++    RtlInitUnicodeString( &path, name );
++    InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    if (NtOpenFile( &file, GENERIC_READ | SYNCHRONIZE, &attr, &io,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT )) return NULL;
++    status = NtCreateSection( &section, SECTION_MAP_READ | SECTION_QUERY, NULL, NULL, PAGE_READONLY, SEC_COMMIT, file );
++    NtClose( file );
++    if (status) return NULL;
++    mapping = calloc( 1, sizeof(*mapping) );
++    if (mapping) {
++        status = NtMapViewOfSection( section, GetCurrentProcess(), &mapping->data, 0, 0, NULL,
++                                     &mapping->size, ViewShare, 0, PAGE_READONLY );
++        if (status) { free( mapping ); mapping = NULL; }
++        else { mapping->refcount = 1; list_add_tail( &mappings_list, &mapping->entry ); }
++    }
++    NtClose( section );
++    return mapping;
++}
++#else
+ static struct font_mapping *map_font_file( const char *name )
+ {
+     struct font_mapping *mapping;
+@@ -1658,12 +1720,18 @@ error:
+     return NULL;
+ }
+ 
++
++#endif
+ static void unmap_font_file( struct font_mapping *mapping )
+ {
+     if (!--mapping->refcount)
+     {
+         list_remove( &mapping->entry );
++#ifdef WINE_AROS_GUEST
++        NtUnmapViewOfSection( GetCurrentProcess(), mapping->data );
++#else
+         munmap( mapping->data, mapping->size );
++#endif
+         free( mapping );
+     }
+ }
+@@ -2063,12 +2131,16 @@ static BOOL freetype_load_font( struct gdi_font *font )
+ 
+     if (font->file[0])
+     {
++#ifdef WINE_AROS_GUEST
++        data->mapping = map_font_file( font->file );
++#else
+         char *filename;
+         if (!ntdll_get_unix_file_name( font->file, &filename, FILE_OPEN ))
+         {
+             data->mapping = map_font_file( filename );
+             free( filename );
+         }
++#endif
+         if (!data->mapping)
+         {
+             WARN("failed to map %s\n", debugstr_w(font->file));
+-- 
+2.54.0 (Apple Git-157)
+

@@ -818,3 +818,15 @@ native images stay explicit pending work. HOST failure injection with LLDB
 identified an existing poisoned-session cleanup retry loop; teardown continues
 releasing ownership while retaining failure. No external patch imported or
 upstream submission.
+
+
+## Static guest FreeType
+
+Patch0078 is John Knipper's LGPL-2.1-or-later Wine-specific static FreeType
+binding and NT file-map adaptation. Existing Wine FreeType parsing/raster logic
+is retained; the separate unmodified FreeType2.14.3 source uses FTL with notices
+and attribution recorded by wincompat-aros. No third-party implementation copied
+into our MIT tools. The recipe builds actual COFF-ARM64 code and the Win32u linker
+records its archive identity. GUI startup reaches real font loading after backend
+initialization; read-share3/raw sections and metric/glyph acceptance are pending.
+No external patch imported or upstream submission.

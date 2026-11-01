@@ -7,8 +7,10 @@ from pathlib import Path
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--wine',type=Path,required=True);p.add_argument('--generated-include',type=Path,required=True)
 p.add_argument('--widl',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
+p.add_argument('--freetype-source',type=Path);p.add_argument('--freetype-build',type=Path)
 p.add_argument('--llvm-bin',type=Path,default=Path('/opt/homebrew/opt/llvm/bin'))
 a=p.parse_args();wine=a.wine.resolve();out=a.out.resolve();generated=a.generated_include.resolve(strict=True)
+if bool(a.freetype_source)!=bool(a.freetype_build):p.error('both FreeType source and build are required')
 if out.exists():p.error('fresh output required')
 if subprocess.check_output(['git','status','--porcelain'],cwd=wine):p.error('commit candidate source first')
 if not (wine/'dlls/win32u/aros/guest_module.c').is_file():p.error('guest implementation entry required')
@@ -17,6 +19,19 @@ def sha(f):return hashlib.sha256(f.read_bytes()).hexdigest()
 def git(x):return subprocess.check_output(['git','rev-parse',x],cwd=wine,text=True).strip()
 r={'result':'FAIL','scope':__doc__,'source_commit':git('HEAD'),'source_tree':git('HEAD^{tree}'),'commands':[],'objects':[],
    'inputs':{str(f.resolve()):sha(f) for f in [Path(__file__),clang,a.widl,wine/'dlls/win32u/Makefile.in']}}
+ft_flags=[]
+r['static_libraries']={}
+if a.freetype_source:
+ ft=a.freetype_source.resolve(strict=True);fb=a.freetype_build.resolve(strict=True);lib=fb/'freetype.lib'
+ if not lib.is_file():p.error('FreeType static library required')
+ if subprocess.check_output(['git','status','--porcelain'],cwd=ft):p.error('clean FreeType source required')
+ r['freetype_commit']=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ft,text=True).strip()
+ r['static_libraries'][str(lib)]=sha(lib);r['inputs'][str(lib)]=sha(lib)
+ for folder in [ft/'include',fb/'include']:
+  for header in folder.rglob('*'):
+   if header.is_file():r['inputs'][str(header)]=sha(header)
+ for notice in [ft/'LICENSE.TXT',ft/'docs/FTL.TXT']:r['inputs'][str(notice)]=sha(notice)
+ ft_flags=['-DSONAME_LIBFREETYPE="static"','-DHAVE_FT2BUILD_H','-I'+str(fb/'include'),'-I'+str(ft/'include')]
 # IDL generation may resolve transitive Wine or previously generated headers.
 for folder in [wine/'include',generated]:
  for f in folder.rglob('*'):
@@ -36,6 +51,7 @@ try:
        '-D__WINESRC__','-D_WIN32U_','-D__WINE_PE_BUILD','-DWINE_AROS_GUEST','-include','stdarg.h',
        '-I'+str(wine/'dlls/win32u/aros/guest'),'-I'+str(headers),'-I'+str(generated),'-I'+str(wine/'include'),
        '-I'+str(wine/'include/msvcrt'),'-I'+str(wine/'dlls/win32u'),'-MD','-MF',str(dep),str(wine/'dlls/win32u'/name),'-o',str(obj)]
+  if name=='freetype.c':cmd[1:1]=ft_flags
   call=run(cmd,stem+'.log');entry={'name':name,'exit':call.returncode}
   if not call.returncode:
    entry['sha256']=sha(obj)
