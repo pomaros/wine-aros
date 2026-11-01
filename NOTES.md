@@ -3,6 +3,18 @@
 
 # Journal
 
+## 2026-11-01 — Actual Native publication reaches Windows EDIT
+
+The original Native coordinator uses patch105 inspection to defer copied
+clipboard calls during asynchronous sampling. An independent Native client
+reads the Windows export then publishes Natif on AROS to unit0. Actual Windows
+ARM64 EDIT receives the replacement through physical Ctrl+V; cache invalidation,
+exports1/imports1, no feedback, joined workers and zero process resources pass
+the strict QEMU diagnostic.153600visible pixels match the captured GDI surface.
+No additional Wine patch or frontend DLL change was required.
+[Evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-inbound-evidence.json).
+Concurrent Windows-instance arbitration and complete W-GUI/x64 remain open.
+
 ## 2026-11-01 — Prepare asynchronous clipboard request deferral
 
 Patch105 exposes nonmutating inspection of complete copied server transactions
