@@ -796,3 +796,13 @@ unit counts and frees storage during window/root teardown. Replacement stages
 allocation before release; a4MiB per-manager quota bounds aggregate storage.
 No external patch imported or upstream submission. This stores titles; glyph
 rendering and native presentation are separate.
+
+
+## Reparent and orphan lifetime
+
+Patch0076 is John Knipper's LGPL-2.1-or-later native backend extension, based on
+contracts inspected in pinned server/window.c set_parent_window, set_parent and
+is_orphan_window and protocol149. Independent native ownership rejects cycles
+and inherited orphan admission; NULL detaches without dropping parent lifetime.
+Cross-thread attach_thread_input remains explicitly unsupported. No external
+patch copied and no upstream submission.

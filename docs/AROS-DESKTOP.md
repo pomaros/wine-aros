@@ -285,3 +285,19 @@ payload; allocation or quota refusal preserves its data and accounting. Window
 and root destruction release text, and successful manager rundown requires a
 zero retained-byte count. This ownership is independent of native glyph rendering
 and presentation.
+
+
+## Parent and orphan lifetime
+
+Request149 validates both USER identities and rejects roots, ancestor orphans
+and parent cycles. Reparent remains within one desktop; differing native input
+threads are explicitly unsupported until input attachment is implemented. A real
+parent change inherits nonroot parent DPI in the shared window payload while
+retaining the class locator, then relinks the window at its new parent's top.
+Publication failure poisons the session before mutating native hierarchy.
+
+A NULL parent unlinks the window and marks it orphaned while retaining its old
+parent pointer. Orphan status propagates through ancestors for reparent/new-child
+admission and cannot be reversed. Recursive destruction follows owned parent
+relations even when the window is no longer linked in Z order. Rectangles and
+owner stay unchanged by this server operation, as in pinned Wine.

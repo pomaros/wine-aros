@@ -74,3 +74,4 @@
 0073-ntdll-aros-window-placement.patch
 0074-ntdll-aros-window-hierarchy.patch
 0075-ntdll-aros-window-text.patch
+0076-ntdll-aros-window-parent.patch
