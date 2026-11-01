@@ -29,6 +29,8 @@ in the Wine source tree.
 
 The [actual Windows document gate](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/document-evidence.json) passes physical open/edit/save/reload with exact independent Native byte verification and W-CON regression. It qualifies a bounded fixture, not complete application compatibility.
 
+[Actual Native/Windows focus transitions](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/native-focus-evidence.json) pass physical loss/return and a composite dialogue/document/clipboard workload through the rebuilt Win32u. Two-process focus remains separate.
+
 ## Ownership
 
 - Wine host backend, loader, exception, server and desktop integration patches

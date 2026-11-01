@@ -1148,3 +1148,19 @@ request profiles remain explicitly unsupported. No kernel or guest PE API
 replacement is introduced. HOST sanitizers, Windows layout checks, AROS objects
 and full106-patch replay pass; actual editor execution has its separate gate
 in wincompat-aros. No external source import or upstream submission.
+
+## Native deactivation
+
+Patch107 adds original John Knipper LGPL-2.1-or-later code. Native event kind2
+relinquishes the domain's foreground selection only when its HWND remains active
+and foreground. A private internal NULL-HWND request clears the caller's own
+selected input; public NULL and another input's clear attempt are refused. Wine
+activation/focus callbacks update application state instead of Native code
+editing Windows focus directly. Native event subscription and proof workloads
+remain original MIT integration in wincompat-aros.
+
+HOST queue sanitizers, pinned layouts, AROS objects, full Win32u objects/link and
+107-patch replay pass. Actual physical focus loss/return and a composite Windows
+dialogue/document/clipboard diagnostic pass QEMU; no two-process focus claim.
+Evidence: wincompat-aros docs/desktop/native-focus-evidence.json. No kernel
+change, external source import or upstream submission.

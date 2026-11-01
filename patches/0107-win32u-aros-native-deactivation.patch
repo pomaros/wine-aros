@@ -1,0 +1,69 @@
+From a8f73ba4a4676ccd66cd8c4119d344c8acf2bad0 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 14:50:48 +0100
+Subject: [PATCH] win32u: relinquish domain foreground on Native deactivation
+
+---
+ dlls/ntdll/aros/server_queue.c       | 10 ++++++++++
+ dlls/ntdll/aros/tests/server_queue.c |  7 +++++++
+ dlls/win32u/driver.c                 |  5 +++++
+ 3 files changed, 22 insertions(+)
+
+diff --git a/dlls/ntdll/aros/server_queue.c b/dlls/ntdll/aros/server_queue.c
+index 4c556205..a9f23ae2 100644
+--- a/dlls/ntdll/aros/server_queue.c
++++ b/dlls/ntdll/aros/server_queue.c
+@@ -570,6 +570,16 @@ restart:;
+ static uint32_t set_foreground(struct wine_aros_queues *s,struct wine_aros_queue *caller,
+                                const unsigned char *req,unsigned char *reply)
+ {
++    /* Native backend relinquishes its own foreground selection when focus
++     * leaves this Windows domain. Public NULL-HWND requests remain refused. */
++    if(!get(req+12) && get(req+16)==1) {
++        struct wine_aros_queue *old=foreground(s,caller->desktop);
++        if(old && old!=caller)return 0xc0000022u;
++        put(reply+8,old?get(old->input_payload+4):0);
++        if(!old)return 0;
++        unsigned char data[INPUT_BYTES];memcpy(data,old->input_payload,sizeof(data));put(data,0);
++        return publish_input(old,data,old->caret_hide,old->caret_state);
++    }
+     struct wine_aros_root_info info;
+     if(!wine_aros_desktop_root_info(s->desktops,get(req+12),&info) || !info.tid ||
+        (info.style&0xc0000000u)==0x40000000u)return 0xc0010578u;
+diff --git a/dlls/ntdll/aros/tests/server_queue.c b/dlls/ntdll/aros/tests/server_queue.c
+index 8c809064..64d11169 100644
+--- a/dlls/ntdll/aros/tests/server_queue.c
++++ b/dlls/ntdll/aros/tests/server_queue.c
+@@ -414,6 +414,13 @@ static void foreground_checks(void)
+         assert(!qr(&q,11,188,0,0,0,out) && get64(out+16)==boff);
+         assert(!qr(&q,11,192,b,0,0,out) && get(out+8)==b && get(out+12)==1 && get(out+16)==1);
+         assert(!qr(&q,11,192,a,0,0,out) && get(out+8)==b && get(out+12)==1 && !get(out+16));
++        assert(qr(&q,11,192,0,0,0,out)==0xc0010578u); /* public NULL remains invalid */
++        assert(qr(&q,22,192,0,1,0,out)==0xc0000022u); /* cannot clear another input */
++        assert(!qr(&q,11,192,0,1,0,out) && get(out+8)==a && !get(out+12) && !get(out+16));
++        assert(!qr(&q,11,188,0,0,0,out) && !get64(out+8));
++        assert(!get(memory+aoff+16) && !get(memory+boff+16));
++        assert(!qr(&q,11,192,0,1,0,out) && !get(out+8)); /* idempotent relinquish */
++        assert(!qr(&q,11,192,a,1,0,out));
+         assert(qr(&q,11,192,root,0,0,out)==0xc0010578u);
+         assert(qr(&q,11,192,0xdead,0,0,out)==0xc0010578u);
+         assert(!window_request(&f,11,a,0,0x8001,0x40000000,out));uint32_t child=get(out+8);
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 92c08bb7..6bfc1f69 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1150,6 +1150,11 @@ static BOOL aros_ProcessEvents( DWORD mask )
+         {
+             if (!set_foreground_window( hwnd, FALSE, TRUE )) { status = STATUS_UNSUCCESSFUL;break; }
+         }
++        else if (kind == 2) /* Native focus left this domain. Ignore stale HWND events. */
++        {
++            if (get_active_window() == hwnd && NtUserGetForegroundWindow() == hwnd &&
++                !set_foreground_window( 0, FALSE, TRUE )) { status = STATUS_UNSUCCESSFUL;break; }
++        }
+         else if (kind == 3 || kind == 4)
+         {
+             INPUT input = {0};unsigned flags;
+-- 
+2.54.0 (Apple Git-157)
+

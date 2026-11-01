@@ -3,6 +3,18 @@
 
 # Journal
 
+## 2026-11-01 — Native focus loss and return execute through Wine
+
+Patch107/a8f73ba handles Native deactivation using Wine activation/focus
+callbacks and caller-qualified foreground relinquishment. HOST queue/layout/
+AROS and full107-patch tree replay pass. Rebuilt Win32u9c7ee02e runs actual
+Windows ARM64 physical clicks into a Native window and back: focus, active and
+foreground become0, then restore identical handles with preserved text.
+Both the focused profile and a composite dialogue/document/clipboard profile
+finish strict QEMU PASS;153600pixels match in each.
+[Evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/native-focus-evidence.json).
+Two simultaneous Windows instances and translated x64 remain open.
+
 ## 2026-11-01 — Windows document open/edit/save/reload passes
 
 Patch106/c8760d5 extends synchronous NtCreateFile admission for read-only
