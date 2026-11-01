@@ -1,0 +1,126 @@
+From 5c00d0758ce05c4db99af21f2082bd7cdfce7759 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 16:22:50 +0100
+Subject: [PATCH] ntdll: admit validated AMD64 image metadata and provision
+ interpreter REG_SZ
+
+---
+ dlls/ntdll/aros/image_info.c     |  4 +++-
+ dlls/ntdll/aros/image_info.h     |  4 ++--
+ dlls/ntdll/aros/registry.c       | 13 +++++++++++++
+ dlls/ntdll/aros/registry.h       |  3 +++
+ dlls/ntdll/aros/tests/registry.c |  8 ++++++++
+ dlls/ntdll/aros/tests/section.c  | 10 ++++++++++
+ 6 files changed, 39 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/aros/image_info.c b/dlls/ntdll/aros/image_info.c
+index 27c540ac..0d8e567d 100644
+--- a/dlls/ntdll/aros/image_info.c
++++ b/dlls/ntdll/aros/image_info.c
+@@ -12,7 +12,9 @@ int wine_aros_image_info_init(struct wine_aros_image_info *out,const void *file,
+     const unsigned char *f=file;struct wine_aros_image_info staged={0};
+     if(!out || !f || size<64 || size>UINT32_MAX || get(f,2)!=0x5a4d)return 0;
+     size_t at=(size_t)get(f+60,4);
+-    if(at>size || size-at<24 || get(f+at,4)!=0x4550 || get(f+at+4,2)!=0xaa64)return 0;
++    if(at>size || size-at<24 || get(f+at,4)!=0x4550)return 0;
++    unsigned machine=(unsigned)get(f+at+4,2);
++    if(machine!=0xaa64 && machine!=0x8664 && machine!=0xa641 && machine!=0xa64e)return 0;
+     unsigned opt=(unsigned)get(f+at+20,2);if(opt<240 || opt>size-at-24)return 0;
+     const unsigned char *o=f+at+24;
+     if(get(o,2)!=0x20b || get(o+108,4)!=16 || get(o+32,4)<4096 || (get(o+32,4)&4095))return 0;
+diff --git a/dlls/ntdll/aros/image_info.h b/dlls/ntdll/aros/image_info.h
+index 88d61ca7..7b1e0740 100644
+--- a/dlls/ntdll/aros/image_info.h
++++ b/dlls/ntdll/aros/image_info.h
+@@ -5,8 +5,8 @@
+ #include <stdint.h>
+ #include <stddef.h>
+ struct wine_aros_image_info { unsigned char bytes[64];unsigned initialized; };
+-/* Snapshot metadata from a native, already validated PE32+ ARM64 file and its
+- * actual published image base. This does not validate sections or map/relocate
++/* Snapshot metadata from a native, already validated PE32+ ARM64/AMD64/EC/X file and its
++ * actual published image base; retain the raw COFF machine tag. This does not validate sections or map/relocate
+  * a PE. Native managed/flat images are unsupported. Failure leaves out intact. */
+ int wine_aros_image_info_init(struct wine_aros_image_info *,const void *file,size_t,uint64_t base);
+ /* Protocol9, NtQueryInformationProcess(ProcessImageInformation), current process
+diff --git a/dlls/ntdll/aros/registry.c b/dlls/ntdll/aros/registry.c
+index 83369831..2a4e383c 100644
+--- a/dlls/ntdll/aros/registry.c
++++ b/dlls/ntdll/aros/registry.c
+@@ -103,6 +103,19 @@ int wine_aros_registry_dword(struct wine_aros_registry *r,const char *path,const
+     unsigned char bytes[4];for(unsigned i=0;i<4;++i)bytes[i]=(unsigned char)(data>>(8*i));
+     uint32_t status=set_value(r,n,v,4,bytes,4);free(v);return !status;
+ }
++int wine_aros_registry_string(struct wine_aros_registry *r,const char *path,const char *name,const char *data)
++{
++    if(!r || !path || !name || !data)return 0;
++    size_t length=strlen(data);if(length>32766)return 0;
++    for(size_t i=0;i<length;++i)if((unsigned char)data[i]>=128)return 0;
++    char *s=copy(path),*v=copy(name);unsigned char *bytes=calloc(length+1,2);
++    if(!s || !v || !bytes) {free(s);free(v);free(bytes);return 0;}
++    struct wine_aros_registry_node *n=find(r,s);free(s);
++    if(!n) {free(v);free(bytes);return 0;}
++    for(size_t i=0;i<length;++i)bytes[i*2]=(unsigned char)data[i];
++    uint32_t status=set_value(r,n,v,1,bytes,(length+1)*2);
++    free(v);free(bytes);return !status;
++}
+ void wine_aros_registry_cancel(struct wine_aros_registry *r,uint64_t channel)
+ {
+     struct wine_aros_registry_query **p=&r->queries,*q;
+diff --git a/dlls/ntdll/aros/registry.h b/dlls/ntdll/aros/registry.h
+index 8686257b..9c0a1eb6 100644
+--- a/dlls/ntdll/aros/registry.h
++++ b/dlls/ntdll/aros/registry.h
+@@ -30,6 +30,9 @@ int wine_aros_registry_key(struct wine_aros_registry *,const char *absolute_name
+  * ancestor rights change. This is not an NT ACL mutation API. */
+ int wine_aros_registry_key_access(struct wine_aros_registry *,const char *key,uint32_t access);
+ int wine_aros_registry_dword(struct wine_aros_registry *,const char *key,const char *value,uint32_t data);
++/* Trusted profile REG_SZ provisioning: ASCII input copied as terminated UTF16LE.
++ * Reject non-ASCII/oversize strings before changing an existing value. */
++int wine_aros_registry_string(struct wine_aros_registry *,const char *key,const char *value,const char *data);
+ void wine_aros_registry_destroy(struct wine_aros_registry *);
+ /* Complete protocol6 name from admitted transport. NtOpenKey, NtOpenKeyEx(normal/open-link options), NtCreateKey(normal/volatile/link creation) and
+  * NtSetValueKey (copied raw bytes), NtDeleteValueKey and NtQueryValueKey(KeyValuePartialInformation).
+diff --git a/dlls/ntdll/aros/tests/registry.c b/dlls/ntdll/aros/tests/registry.c
+index c2ccc87b..9dcd82ca 100644
+--- a/dlls/ntdll/aros/tests/registry.c
++++ b/dlls/ntdll/aros/tests/registry.c
+@@ -81,6 +81,14 @@ static void value_tests(void)
+     assert(wine_aros_registry_init(&r,&handles));assert(wine_aros_registry_key(&r,"\\Registry\\User"));
+     assert(wine_aros_registry_key_access(&r,"\\Registry\\User",0xf003f));
+     uint64_t h[16]={3,0xb0,6,0,0x1000,0x2000000};call(&r,h,"\\Registry\\User",reply);assert(!get(reply));uint64_t key=get(reply+8);
++    assert(wine_aros_registry_string(&r,"\\Registry\\User","Interpreter","box64ec.dll"));
++    assert(!wine_aros_registry_string(&r,"\\Registry\\User","Interpreter","bad\xc3\xa9"));
++    assert(!wine_aros_registry_string(&r,"\\Missing","Interpreter","box64ec.dll"));
++    uint64_t query[16]={3,0x17,6,0,key,0,2,0x1000,256,0x20000};
++    call(&r,query,"Interpreter",reply);
++    assert(!get(reply) && reply[36]==1 && reply[40]==24);
++    static const unsigned char interpreter[]={ 'b',0,'o',0,'x',0,'6',0,'4',0,'e',0,'c',0,'.',0,'d',0,'l',0,'l',0,0,0 };
++    assert(!memcmp(reply+44,interpreter,sizeof(interpreter)));
+     for(size_t i=0;i<sizeof(old);++i)old[i]=(unsigned char)(i*37);
+     set(&r,key,"Codepages",1,old,1025,reply);assert(!get(reply));
+     memset(h,0,sizeof(h));h[0]=3;h[1]=0x17;h[2]=6;h[4]=key;h[6]=2;h[7]=0x1000;h[8]=sizeof(out);h[9]=0x20000;
+diff --git a/dlls/ntdll/aros/tests/section.c b/dlls/ntdll/aros/tests/section.c
+index 1e8f5bb5..f1c827df 100644
+--- a/dlls/ntdll/aros/tests/section.c
++++ b/dlls/ntdll/aros/tests/section.c
+@@ -41,6 +41,16 @@ int main(void)
+ {
+     put(image,0x5a4d,2);put(image+60,64,4);put(image+64,0x4550,4);put(image+68,0xaa64,2);put(image+84,240,2);
+     unsigned char *o=image+88;put(o,0x20b,2);put(o+108,16,4);put(o+32,4096,4);put(o+56,4096,4);put(o+16,256,4);
++    struct wine_aros_image_info metadata,prior_metadata;
++    const unsigned machines[]={0xaa64,0x8664,0xa641,0xa64e};
++    for(unsigned i=0;i<sizeof(machines)/sizeof(*machines);++i) {
++        put(image+68,machines[i],2);
++        assert(wine_aros_image_info_init(&metadata,image,sizeof(image),UINT64_C(0x200000000)));
++        assert((metadata.bytes[48]|(unsigned)metadata.bytes[49]<<8)==machines[i]);
++    }
++    prior_metadata=metadata;put(image+68,0x14c,2);
++    assert(!wine_aros_image_info_init(&metadata,image,sizeof(image),UINT64_C(0x200000000)) && !memcmp(&metadata,&prior_metadata,sizeof(metadata)));
++    put(image+68,0xaa64,2);
+     struct wine_aros_handles handles={0};struct wine_aros_files files={0};
+     struct wine_aros_file_ops ops={NULL,open_dir,close_dir,open_file,read_file,close_file,NULL,NULL,NULL,NULL};
+     assert(wine_aros_files_init(&files,&ops,&handles));
+-- 
+2.54.0 (Apple Git-157)
+

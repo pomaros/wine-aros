@@ -1164,3 +1164,22 @@ HOST queue sanitizers, pinned layouts, AROS objects, full Win32u objects/link an
 dialogue/document/clipboard diagnostic pass QEMU; no two-process focus claim.
 Evidence: wincompat-aros docs/desktop/native-focus-evidence.json. No kernel
 change, external source import or upstream submission.
+
+
+## Hybrid startup backend (patches108–110)
+
+Original Wine-backend work by John Knipper, LGPL-2.1-or-later, against the
+locked Wine11.0 base; private downstream, no upstream submission. Patch108
+admits explicitly validated hybrid machine tags and provisions a bounded
+ASCII-to-UTF16 REG_SZ interpreter name. Patch109 separates Native64 registry
+view selection from actual key access rights, refusing absent 32-bit views.
+Patch110 separates interpreted private x64 executable data from Native ARM64
+page access; the kernel W^X policy is unchanged. Box64 sources are unmodified.
+
+HOST sanitizer tests and AROS object compilation pass for reservation, protect
+and image-view ledgers at source4b563131. These are not guest execution evidence.
+The full110-patch isolated-index replay matches tree
+5c8c47787a0c7f386f324249146c3a374b572ed1. Receipts live in the private integration
+repository under artifacts/w-xlt-interpreted-{virtual,protect,view}-qualified
+and artifacts/w-xlt-interpreted-queue-replay. Actual hybrid startup is tracked
+in that repository's roadmap separately from actual Windows x64 execution.

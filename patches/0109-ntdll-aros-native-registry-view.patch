@@ -1,0 +1,60 @@
+From 9b726c2145c9b5fe8f89d9cb552187a9cdbcc275 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 16:31:16 +0100
+Subject: [PATCH] ntdll: separate native registry view selection from key
+ access rights
+
+---
+ dlls/ntdll/aros/registry.c       | 9 +++++++--
+ dlls/ntdll/aros/tests/registry.c | 5 ++++-
+ 2 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/aros/registry.c b/dlls/ntdll/aros/registry.c
+index 2a4e383c..e1587652 100644
+--- a/dlls/ntdll/aros/registry.c
++++ b/dlls/ntdll/aros/registry.c
+@@ -197,6 +197,11 @@ void wine_aros_registry_dispatch_channel(struct wine_aros_registry *r,uint64_t c
+     if(h[1]==0x12 || h[1]==0x1d || h[1]==0xb0) {
+         if(!range(h[4],8)) {status=0xc0000005u;goto done;}
+         if(h[5]>UINT32_MAX)goto done;
++        /* This provider exposes its real native64 view only. View selectors
++         * are not key rights; a requested 32-bit view is explicitly absent. */
++        if((h[5]&0x300)==0x300) {status=0xc000000du;goto done;}
++        if(h[5]&0x200)goto done;
++        uint64_t desired=h[5]&~UINT64_C(0x100);
+         if(h[1]==0xb0 || h[1]==0x1d) {
+             if((h[1]==0xb0 && (h[7]&~UINT64_C(8))) || (h[13]&~UINT64_C(0x140)))goto done;
+         } else if(h[13]&~UINT64_C(0x140))goto done;
+@@ -241,11 +246,11 @@ void wine_aros_registry_dispatch_channel(struct wine_aros_registry *r,uint64_t c
+             }
+         }
+         /* Per-key rights come from the actual provisioned profile. */
+-        if((h[5]&~UINT64_C(0x02000000))&~(uint64_t)n->access) {
++        if((desired&~UINT64_C(0x02000000))&~(uint64_t)n->access) {
+             if(created) {free(n->name);free(n);}status=0xc0000022u;goto done;
+         }
+         struct key *key=malloc(sizeof(*key));if(!key) {if(created) {free(n->name);free(n);}status=0xc0000017u;goto done;}
+-        key->node=n;key->access=(h[5]&0x02000000)?n->access:(uint32_t)h[5];uint64_t id=wine_aros_handle_add(r->handles,WINE_AROS_KEY,key,free);
++        key->node=n;key->access=(desired&0x02000000)?n->access:(uint32_t)desired;uint64_t id=wine_aros_handle_add(r->handles,WINE_AROS_KEY,key,free);
+         if(!id) {free(key);if(created) {free(n->name);free(n);}status=0xc0000017u;goto done;}
+         if(created) {
+             char *last=strrchr(name,'\\');*last=0;
+diff --git a/dlls/ntdll/aros/tests/registry.c b/dlls/ntdll/aros/tests/registry.c
+index 9dcd82ca..ce7bf44b 100644
+--- a/dlls/ntdll/aros/tests/registry.c
++++ b/dlls/ntdll/aros/tests/registry.c
+@@ -80,7 +80,10 @@ static void value_tests(void)
+     struct wine_aros_handles handles={0};struct wine_aros_registry r={0};unsigned char reply[256],old[65534],out[65546];
+     assert(wine_aros_registry_init(&r,&handles));assert(wine_aros_registry_key(&r,"\\Registry\\User"));
+     assert(wine_aros_registry_key_access(&r,"\\Registry\\User",0xf003f));
+-    uint64_t h[16]={3,0xb0,6,0,0x1000,0x2000000};call(&r,h,"\\Registry\\User",reply);assert(!get(reply));uint64_t key=get(reply+8);
++    uint64_t h[16]={3,0xb0,6,0,0x1000,0x2000200};
++    call(&r,h,"\\Registry\\User",reply);assert(get(reply)==0xc00000bbu);
++    h[5]=0x2000300;call(&r,h,"\\Registry\\User",reply);assert(get(reply)==0xc000000du);
++    h[5]=0x2000100;call(&r,h,"\\Registry\\User",reply);assert(!get(reply));uint64_t key=get(reply+8);
+     assert(wine_aros_registry_string(&r,"\\Registry\\User","Interpreter","box64ec.dll"));
+     assert(!wine_aros_registry_string(&r,"\\Registry\\User","Interpreter","bad\xc3\xa9"));
+     assert(!wine_aros_registry_string(&r,"\\Missing","Interpreter","box64ec.dll"));
+-- 
+2.54.0 (Apple Git-157)
+

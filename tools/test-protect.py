@@ -28,7 +28,7 @@ try:
   (out/f'step-{i}.log').write_text(run.stdout+run.stderr)
   result['commands'].append({'argv':cmd,'exit':run.returncode})
   if run.returncode or run.stderr:raise RuntimeError(f'step {i} failed or emitted diagnostics')
-  if i==1 and run.stdout.count('PASS ')!=2:raise RuntimeError('missing workload markers')
+  if i==1 and run.stdout.count('PASS ')!=3:raise RuntimeError('missing workload markers')
  if result['inputs']!={str(f):sha(f) for f in files}:raise RuntimeError('inputs changed')
  result['test_sha256']=sha(out/'test')
  if a.sdk:result['aros_object_sha256']=sha(out/'virtual-aros.o')

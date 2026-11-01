@@ -126,3 +126,14 @@ retirement function own these records alongside PE image records. Queries
 preserve the distinction; attempted writable/executable upgrades fail with
 SECTION_PROTECTION before any native change. NOACCESS/READONLY transitions
 remain supported. [NLS consumer](AROS-NLS.md).
+
+
+## Interpreted x64 memory
+
+The reservation ledger takes an explicit execution mode. Native ARM64 refuses
+PAGE_EXECUTE_READWRITE. The interpreted-x64 mode admits that logical Windows
+protection for private allocations while committing Native pages read/write
+and non-executable. Query and protection rollback retain the logical Windows
+rights. Image registration and image W+X transitions remain refused. Native
+operations receive only no-access, read, read/write or read/execute rights.
+This mode is intended for the pinned interpreter, not an ARM64 JIT.

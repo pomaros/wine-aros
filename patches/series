@@ -106,3 +106,6 @@
 0105-ntdll-aros-server-refresh-inspection.patch
 0106-ntdll-aros-document-file-access.patch
 0107-win32u-aros-native-deactivation.patch
+0108-ntdll-aros-hybrid-profile-metadata.patch
+0109-ntdll-aros-native-registry-view.patch
+0110-ntdll-aros-interpreted-x64-page-access.patch
