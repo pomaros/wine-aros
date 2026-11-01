@@ -3,6 +3,20 @@
 
 # Journal
 
+## 2026-11-01 — Desktop foreground input provider
+
+Candidate1ba1865 /patch92 implements192 and188/tid0 selection by retained desktop
+identity. Ordinary target validation and previous-active/caller-relative flags
+follow pinned Wine. Selection uses live input flags, avoiding a stale separate
+pointer; window destruction retains selection, migration/input retirement clears
+it. One-process profile only; cross-process permission policy not claimed.
+HOST9 sanitizer/layout/AROS compile passes, including two inputs/desktops and six
+publication failures. Full92 replay tree equal. Actual Windows wire/shared-state
+checks and W-CON PASS_COHERENT_AROS; evidence and visual regression are owned by
+wincompat-aros. Earlier Windows attempts exposed fixture assumptions about empty
+foreground and secondary inputs; backend unchanged after HOST qualification.
+Hardware translation/public activation notifications remain separate.
+
 ## 2026-11-01 — Real native USB events wake a Windows Wine waiter
 
 Winea314e78,91 patches adds internal QS_DRIVER readiness and source rearm. Original

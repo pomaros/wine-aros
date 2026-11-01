@@ -90,3 +90,4 @@
 0089-win32u-aros-software-surfaces.patch
 0090-ntdll-aros-focus-and-active.patch
 0091-ntdll-aros-native-driver-readiness.patch
+0092-ntdll-aros-foreground-input.patch

@@ -946,3 +946,17 @@ The HOST fixture binds private QS_DRIVER definitions to server/queue.c and
 win32u/message.c and checks mask/status/paint separation. No external patch or
 upstream submission. Original event FIFO, Intuition ports, Windows probe and
 QMP test supervisor remain MIT in wincompat-aros.
+
+## Desktop foreground input (patch92)
+
+Original Wine-specific backend by John Knipper, LGPL-2.1-or-later, against the
+locked Wine11.0 base. The semantic references are server/queue.c192/188,
+server/window.c make_window_foreground and dlls/win32u/input.c activation. The
+provider selects one input per retained desktop using its foreground shared flag;
+queue retirement and desktop migration cannot leave a separately retained stale
+selector pointer. It preserves previous-active and caller-relative notification
+flags. Ordinary live windows only; threadless roots and pure children fail with
+ERROR_INVALID_WINDOW_HANDLE. The admitted service owns one Windows process;
+cross-process foreground permission policy is outside this profile. HOST tests
+include independent threads/desktops, migration/retirement and six publication
+failures. Runtime evidence belongs to wincompat-aros; no upstream submission.

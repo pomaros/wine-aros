@@ -1,0 +1,171 @@
+From 1ba18654a94f3af7f6d7c8a53d8321ca4c7c03a1 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 05:46:48 +0100
+Subject: [PATCH] ntdll: Select desktop foreground input in the AROS queue
+ provider
+
+---
+ dlls/ntdll/aros/server_queue.c              | 41 ++++++++++++++--
+ dlls/ntdll/aros/tests/server-queue-layout.c |  3 ++
+ dlls/ntdll/aros/tests/server_queue.c        | 53 ++++++++++++++++++++-
+ 3 files changed, 93 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_queue.c b/dlls/ntdll/aros/server_queue.c
+index d42af14f..6919c9b9 100644
+--- a/dlls/ntdll/aros/server_queue.c
++++ b/dlls/ntdll/aros/server_queue.c
+@@ -311,6 +311,40 @@ static uint32_t cursor(struct wine_aros_queues *s,struct wine_aros_queue *q,cons
+     }
+     return 0;
+ }
++/* The admitted runtime owns one Windows process. Foreground inputs are scoped
++ * by retained desktop identity; deriving selection from the published flag
++ * avoids a pointer surviving queue retirement or desktop migration. */
++static struct wine_aros_queue *foreground(struct wine_aros_queues *s,struct wine_aros_desktop *d)
++{
++    for(struct wine_aros_queue *q=s->head;q;q=q->next)
++        if(q->active && q->desktop==d && get(q->input_payload))return q;
++    return NULL;
++}
++static uint32_t set_foreground(struct wine_aros_queues *s,struct wine_aros_queue *caller,
++                               const unsigned char *req,unsigned char *reply)
++{
++    struct wine_aros_root_info info;
++    if(!wine_aros_desktop_root_info(s->desktops,get(req+12),&info) || !info.tid ||
++       (info.style&0xc0000000u)==0x40000000u)return 0xc0010578u;
++    struct wine_aros_thread *t=wine_aros_thread_by_id(s->desktops->threads,info.tid);
++    struct wine_aros_thread_info snapshot;
++    if(!t || !wine_aros_thread_snapshot(t,&snapshot) || snapshot.exited)return 0xc0010578u;
++    struct wine_aros_queue *target=find(s,snapshot.channel),*old=foreground(s,caller->desktop);
++    if(!target || target->desktop!=caller->desktop)return 0xc0010578u;
++    /* There are no foreign processes in this provider. Do not generalize this
++     * to Windows cross-process foreground-lock/user-time permission policy. */
++    if(info.pid!=s->desktops->threads->process_id)return 0xc0000022u;
++    uint32_t previous=old?get(old->input_payload+4):0;
++    put(reply+8,previous);put(reply+12,previous && old!=caller);put(reply+16,target!=caller);
++    if(old==target)return 0;
++    unsigned char data[INPUT_BYTES];uint32_t status;
++    if(old) {
++        memcpy(data,old->input_payload,sizeof(data));put(data,0);
++        status=publish_input(old,data,old->caret_hide,old->caret_state);if(status)return status;
++    }
++    memcpy(data,target->input_payload,sizeof(data));put(data,1);
++    return publish_input(target,data,target->caret_hide,target->caret_state);
++}
+ static uint32_t focus_active(struct wine_aros_queues *s,struct wine_aros_queue *q,uint32_t op,
+                               const unsigned char *req,unsigned char *reply)
+ {
+@@ -377,17 +411,17 @@ uint32_t wine_aros_queues_execute(void *opaque,uint64_t channel,const unsigned c
+     if(!s || !s->desktops || s->failed || store(s)->poisoned || !channel || !req || !reply || !written ||
+        size<64 || size>1024u*1024u || capacity<64 || get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
+     uint32_t op=get(req),status=0;
+-    if(op!=113 && op!=114 && op!=116 && op!=117 && op!=119 && op!=120 && op!=122 && op!=188 && op!=193 && op!=194 && op!=196 && op!=197 && op!=279)return UNSUPPORTED;
++    if(op!=113 && op!=114 && op!=116 && op!=117 && op!=119 && op!=120 && op!=122 && op!=188 && op!=192 && op!=193 && op!=194 && op!=196 && op!=197 && op!=279)return UNSUPPORTED;
+     if(op!=119 && size!=64)return INVALID;
+     memset(reply,0,64);
+     if(!wine_aros_thread_by_channel(s->desktops->threads,channel)){status=0xc000000bu;goto done;}
+     struct wine_aros_queue *q=NULL;
+     if(op==188) {
+         uint32_t tid=get(req+12);
+-        /* No foreground input exists before a real foreground window. Foreign
+-         * thread queries do not create another thread's queue. */
++        /* Foreground queries do not create another thread's input. */
+         if(!tid) {
+             struct wine_aros_desktop *d=NULL;status=wine_aros_desktop_current(s->desktops,channel,&d);
++            if(!status){struct wine_aros_queue *selected=foreground(s,d);if(selected)locator(reply,selected->input);}
+             wine_aros_desktop_release(d);goto done;
+         }
+         struct wine_aros_thread *t=wine_aros_thread_by_id(s->desktops->threads,tid);
+@@ -404,6 +438,7 @@ uint32_t wine_aros_queues_execute(void *opaque,uint64_t channel,const unsigned c
+         status=queue_publish(q,data);if(!status){q->quit=1;q->exit_code=get(req+12);}goto done;
+     }
+     if(op==122){size_t extra=0;status=get_message(q,req,reply,capacity,&extra);put(reply,status);put(reply+4,(uint32_t)extra);*written=64+extra;return 0;}
++    if(op==192){status=set_foreground(s,q,req,reply);goto done;}
+     if(op==193 || op==194){status=focus_active(s,q,op,req,reply);goto done;}
+     if(op==196 || op==197){status=caret(s,q,op,req,reply);goto done;}
+     if(op==279){status=cursor(s,q,req,reply);goto done;}
+diff --git a/dlls/ntdll/aros/tests/server-queue-layout.c b/dlls/ntdll/aros/tests/server-queue-layout.c
+index b32d1484..368e2ffd 100644
+--- a/dlls/ntdll/aros/tests/server-queue-layout.c
++++ b/dlls/ntdll/aros/tests/server-queue-layout.c
+@@ -37,3 +37,6 @@ _Static_assert(offsetof(struct set_focus_window_reply,previous)==8 && offsetof(s
+ _Static_assert(offsetof(input_shm_t,active)==4 && offsetof(input_shm_t,focus)==8 && offsetof(input_shm_t,capture)==12,"input ownership layout");
+ 
+ _Static_assert(offsetof(queue_shm_t,internal_bits)==24,"native driver readiness layout");
++
++_Static_assert(REQ_set_foreground_window==192 && offsetof(struct set_foreground_window_request,handle)==12 && offsetof(struct set_foreground_window_request,internal)==16,"foreground request");
++_Static_assert(offsetof(struct set_foreground_window_reply,previous)==8 && offsetof(struct set_foreground_window_reply,send_msg_old)==12 && offsetof(struct set_foreground_window_reply,send_msg_new)==16 && offsetof(input_shm_t,foreground)==0,"foreground reply/input");
+diff --git a/dlls/ntdll/aros/tests/server_queue.c b/dlls/ntdll/aros/tests/server_queue.c
+index 8db36866..ba9e1272 100644
+--- a/dlls/ntdll/aros/tests/server_queue.c
++++ b/dlls/ntdll/aros/tests/server_queue.c
+@@ -211,6 +211,57 @@ static void focus_active_checks(void)
+     }
+     puts("PASS focus/active: canonical handles, independent state, foreign-thread refusal, owner popup history, destruction cleanup and six publication failures");
+ }
++static void foreground_checks(void)
++{
++    struct fixture f;unsigned char out[640];
++    for(unsigned fault=0;fault<=6;++fault) {
++        init(&f);register_roots(&f);uint32_t desktop=create(&f,"Default",out);
++        assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,out));
++        struct wine_aros_queues q={0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
++        assert(!rpc(&f,0,11,144,1,0,0,0,NULL,out));uint32_t root=get(out+8);
++        assert(!window_request(&f,11,root,0,0x8001,0,out));uint32_t a=get(out+8);
++        assert(!window_request(&f,22,root,0,0x8001,0,out));uint32_t b=get(out+8);
++        assert(!qr(&q,11,188,1,0,0,out));uint64_t aoff=get64(out+16);
++        assert(!qr(&q,11,188,2,0,0,out));uint64_t boff=get64(out+16);
++        assert(!qr(&q,11,188,0,0,0,out) && !get64(out+8));
++        assert(!qr(&q,11,194,a,0,0,out));assert(!qr(&q,22,194,b,0,0,out));
++        assert(!qr(&q,11,192,a&0xffff,0,0,out) && !get(out+8) && !get(out+12) && !get(out+16));
++        assert(get(memory+aoff+16)==1 && !get(memory+boff+16));
++        if(fault) {
++            fail_at=writes+fault;
++            assert(qr(&q,11,192,b,1,0,out)==0xc0000001u && q.failed && f.shared.poisoned);fail_at=0;
++            assert(!wine_aros_queues_destroy(&q));finish(&f,0);continue;
++        }
++        assert(!qr(&q,11,192,b,1,0,out) && get(out+8)==a && !get(out+12) && get(out+16)==1);
++        assert(!get(memory+aoff+16) && get(memory+boff+16)==1);
++        assert(!qr(&q,11,188,0,0,0,out) && get64(out+16)==boff);
++        assert(!qr(&q,11,192,b,0,0,out) && get(out+8)==b && get(out+12)==1 && get(out+16)==1);
++        assert(!qr(&q,11,192,a,0,0,out) && get(out+8)==b && get(out+12)==1 && !get(out+16));
++        assert(qr(&q,11,192,root,0,0,out)==0xc0010578u);
++        assert(qr(&q,11,192,0xdead,0,0,out)==0xc0010578u);
++        assert(!window_request(&f,11,a,0,0x8001,0x40000000,out));uint32_t child=get(out+8);
++        assert(qr(&q,11,192,child,0,0,out)==0xc0010578u);
++        assert(!qr(&q,11,188,0,0,0,out) && get64(out+16)==aoff);
++        assert(!rpc(&f,0,11,143,a,0,0,0,NULL,out));
++        assert(!qr(&q,11,188,0,0,0,out) && get64(out+16)==aoff); /* input remains selected, active cleared */
++        assert(!qr(&q,11,192,b,0,0,out) && !get(out+8) && !get(out+12) && get(out+16)==1);
++        assert(wine_aros_queues_forget(&q,22));
++        assert(!qr(&q,11,188,0,0,0,out) && !get64(out+8));
++        assert(qr(&q,11,192,b,0,0,out)==0xc0010578u);
++        uint32_t other=create(&f,"Other",out);
++        assert(!rpc(&f,0,22,183,other,0,0,0,NULL,out));
++        assert(!rpc(&f,0,22,144,1,0,0,0,NULL,out));uint32_t other_root=get(out+8);
++        assert(!window_request(&f,22,other_root,0,0x8001,0,out));b=get(out+8);
++        assert(qr(&q,11,192,b,1,0,out)==0xc0010578u);
++        assert(!qr(&q,22,192,b,1,0,out));
++        assert(!qr(&q,11,188,0,0,0,out) && !get64(out+8));
++        assert(!rpc(&f,0,22,143,b,0,0,0,NULL,out));
++        assert(!rpc(&f,0,22,183,desktop,0,0,0,NULL,out)); /* migration clears selection */
++        assert(!qr(&q,22,188,0,0,0,out) && !get64(out+8));
++        assert(wine_aros_queues_destroy(&q));finish(&f,1);
++    }
++    puts("PASS foreground: desktop selection, canonical HWND, old/new notification flags, locator, child/root/stale refusal, window/input retirement and six publication failures");
++}
+ static void driver_checks(void)
+ {
+     struct fixture f;init(&f);unsigned char out[640];uint32_t desktop=create(&f,"Default",out);
+@@ -234,7 +285,7 @@ static void driver_checks(void)
+ }
+ int main(int argc,char **argv)
+ {
+-    assert(argc==2);nls_path=argv[1];driver_checks();focus_active_checks();caret_checks();message_checks();paint_delivery_checks();struct fixture f;init(&f);
++    assert(argc==2);nls_path=argv[1];foreground_checks();driver_checks();focus_active_checks();caret_checks();message_checks();paint_delivery_checks();struct fixture f;init(&f);
+     unsigned char out[640];uint32_t a=create(&f,"Default",out);assert(!rpc(&f,0,11,183,a,0,0,0,NULL,out));
+     struct wine_aros_queues q={0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
+     assert(!qr(&q,11,117,0,0,0,out) && !q.live);
+-- 
+2.54.0 (Apple Git-157)
+
