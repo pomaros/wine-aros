@@ -83,9 +83,12 @@ equality. [Mapped-image usage](AROS-VIEWS.md#mapped-file-identity).
 
 ## Synchronous create contract
 
-Protocol4 also marshals NtCreateFile for the console request: access0xc0100080,
-normal attributes0x80, no sharing, FILE_OVERWRITE_IF and synchronous nonalert
-non-directory options0x60. Allocation size, EA and security inputs are unsupported.
+Protocol4 marshals NtCreateFile with normal attributes0x80 and synchronous
+nonalert non-directory options0x60. FILE_OVERWRITE_IF admits access0xc0100080
+(read/write) or0x40100080 (write-only), with no sharing. FILE_OPEN admits
+access0x80100080 (read-only), share1, and uses the existing non-destructive open
+provider, returning FILE_OPENED. Write-only objects reject reads, including
+retained section-data reads, before invoking the Native callback. Allocation size, EA and security inputs are unsupported.
 Stack CreateOptions and EaLength are ULONG: only their low32 bits are read;
 the upper halves of the eight-byte ARM64 slots are unspecified.
 

@@ -1136,3 +1136,15 @@ executed inspection alongside existing cancellation and dispatch cases. AROS
 object compilation passes. Full105-patch replay matches source tree
 f63f7e871731e5765d7165a5e0d977e408a646ec. Receipts live in wincompat-aros
 artifacts/w-clp-refresh-channel/{result,replay}.json. No external submission.
+
+## Synchronous document file access
+
+Patch106 is original John Knipper LGPL-2.1-or-later code. It extends protocol4
+NtCreateFile admission to synchronous read-only FILE_OPEN/share-read and
+write-only FILE_OVERWRITE_IF/no-sharing. Non-destructive opens use the existing
+Native read provider; overwrite reserves handle storage before Native mutation.
+Read capability is retained and write-only data/section reads are denied. Other
+request profiles remain explicitly unsupported. No kernel or guest PE API
+replacement is introduced. HOST sanitizers, Windows layout checks, AROS objects
+and full106-patch replay pass; actual editor execution has its separate gate
+in wincompat-aros. No external source import or upstream submission.

@@ -3,6 +3,20 @@
 
 # Journal
 
+## 2026-11-01 — Windows document open/edit/save/reload passes
+
+Patch106/c8760d5 extends synchronous NtCreateFile admission for read-only
+existing documents and write-only overwrite while retaining access rights.
+HOST create/file-I/O sanitizers, pinned layout and AROS objects pass. Full106
+replay equals treef476bc1408e2272f23cd7ff4e031b716c19f1910. Actual ARM64
+Windows F4/open, physical edit, F5/save, erase and F6/reload pass through genuine
+Wine APIs; Native post-exit reader independently compares all26saved bytes.
+Strict QEMU document and W-CON regressions pass;153600visible pixels match.
+[Evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/document-evidence.json).
+The initial unsupported read-only create request and debugger state are retained.
+No guest PE API replacement, kernel change or new Win32u DLL was needed.
+Concurrent instances and Windows x64 execution remain open.
+
 ## 2026-11-01 — Actual Native publication reaches Windows EDIT
 
 The original Native coordinator uses patch105 inspection to defer copied

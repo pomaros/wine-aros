@@ -1,0 +1,128 @@
+From c8760d5f3a931f911d5036d95e619883dfec96d6 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 14:38:30 +0100
+Subject: [PATCH] ntdll: admit synchronous document opens and write-only
+ overwrites
+
+---
+ dlls/ntdll/aros/file.c              | 18 +++++++++++-------
+ dlls/ntdll/aros/file.h              |  4 +++-
+ dlls/ntdll/aros/tests/create-file.c | 20 +++++++++++++++++++-
+ 3 files changed, 33 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/ntdll/aros/file.c b/dlls/ntdll/aros/file.c
+index 2daa9b9a..066e09d2 100644
+--- a/dlls/ntdll/aros/file.c
++++ b/dlls/ntdll/aros/file.c
+@@ -12,7 +12,7 @@ struct wine_aros_file
+ {
+     struct wine_aros_file_ops ops;
+     uint64_t native,size,position;
+-    unsigned type,references,opened,writable;
++    unsigned type,references,opened,writable,readable;
+ };
+ static uint64_t get(const unsigned char *p,unsigned n)
+ {
+@@ -59,6 +59,7 @@ uint64_t wine_aros_file_size(const struct wine_aros_file *o) {return o->size;}
+ uint32_t wine_aros_file_read(struct wine_aros_file *o,uint64_t offset,void *buffer,size_t length,size_t *read)
+ {
+     if(!o || o->type!=WINE_AROS_FILE || !read || (length && !buffer) || length>UINT64_MAX-offset)return INVALID_PARAMETER;
++    if(!o->readable)return 0xc0000022u;
+     size_t actual=0;uint32_t status=o->ops.read_file(o->ops.opaque,o->native,offset,buffer,length,&actual);
+     if(!status && actual>length)return 0xc0000001u;
+     if(!status)*read=actual;
+@@ -152,10 +153,13 @@ void wine_aros_files_dispatch(struct wine_aros_files *files,unsigned char packet
+         if(!range(words[4],8) || !range(words[7],16)) {status=ACCESS_VIOLATION;goto done;}
+         if(overlap(words[4],8,words[7],16)) {status=INVALID_PARAMETER;goto done;}
+         if(words[12] || words[13]!=0x40 || words[15]!=48)goto done;
+-        unsigned type;int create=words[1]==0x55;
++        unsigned type;int create=words[1]==0x55,overwrite=0;
+         if(create) {
+-            if(words[5]!=0xc0100080 || words[8] || words[9]!=0x80 || words[10] ||
+-               words[11]!=5 || words[3]!=0x60 || !files->ops.overwrite_file)goto done;
++            if(words[8] || words[9]!=0x80 || words[3]!=0x60)goto done;
++            if((words[5]==0xc0100080 || words[5]==0x40100080) && !words[10] &&
++               words[11]==5 && files->ops.overwrite_file)overwrite=1;
++            else if(words[5]!=0x80100080 || words[10]!=1 || words[11]!=1 ||
++                    !files->ops.open_file)goto done;
+             type=WINE_AROS_FILE;
+         }
+         else if(words[8]<=7 &&
+@@ -166,18 +170,18 @@ void wine_aros_files_dispatch(struct wine_aros_files *files,unsigned char packet
+         else goto done;
+         if((status=path(name,words[14],relative)))goto done;
+         if(!(o=calloc(1,sizeof(*o)))) {status=0xc0000017u;goto done;}
+-        o->ops=files->ops;o->type=type;o->references=1;o->writable=create;
++        o->ops=files->ops;o->type=type;o->references=1;o->writable=overwrite;o->readable=!!(words[5]&0x80000000u);
+         /* Reserve table storage before a potentially destructive operation.
+          * The controller serializes dispatch; this handle is not guest-visible
+          * until success. An unopened object's destructor only frees memory. */
+         uint64_t handle=wine_aros_handle_add(files->handles,type,o,destroy_file),information=1;
+         if(!handle) {destroy_file(o);status=0xc0000017u;goto done;}
+-        if(create)status=files->ops.overwrite_file(files->ops.opaque,relative,&o->native,&o->size,&information);
++        if(overwrite)status=files->ops.overwrite_file(files->ops.opaque,relative,&o->native,&o->size,&information);
+         else status=type==WINE_AROS_FILE?files->ops.open_file(files->ops.opaque,relative,&o->native,&o->size):
+                                         files->ops.open_directory(files->ops.opaque,relative,&o->native);
+         if(!status) {
+             o->opened=1;
+-            if(create && (o->size || (information!=2 && information!=3)))status=0xc0000001u;
++            if(overwrite && (o->size || (information!=2 && information!=3)))status=0xc0000001u;
+         }
+         if(status) {wine_aros_handle_close(files->handles,handle);goto done;}
+         put(packet+8,handle,8);put(packet+16,information,8);
+diff --git a/dlls/ntdll/aros/file.h b/dlls/ntdll/aros/file.h
+index ccd43ecf..6e63db21 100644
+--- a/dlls/ntdll/aros/file.h
++++ b/dlls/ntdll/aros/file.h
+@@ -68,7 +68,9 @@ uint32_t wine_aros_file_read(struct wine_aros_file *,uint64_t offset,void *,size
+  * Protocol4 NtCreateFile: words4..11=x0..x7, word3=ULONG CreateOptions;
+  * words12..15 and name as above. AllocationSize must be NULL; EA buffer and
+  * low32 EA length must be zero (checked by guest). The bounded profile accepts
+- * access0xc0100080, attributes0x80, share0, disposition5, options0x60.
++ * access0xc0100080 or0x40100080, attributes0x80, share0, disposition5,
++ * options0x60; read-only OPEN_EXISTING uses access0x80100080, share1,
++ * disposition1 with the same attributes/options. Write-only handles deny reads.
+  * Success reply words0..2=status,handle,provider-supplied create information.
+  * Protocol5 NtQueryVolumeInformationFile: original scalar args; successful
+  * reply word1=8, bytes16..23=FILE_FS_DEVICE_INFORMATION.
+diff --git a/dlls/ntdll/aros/tests/create-file.c b/dlls/ntdll/aros/tests/create-file.c
+index 3ca1e3f1..225d04d7 100644
+--- a/dlls/ntdll/aros/tests/create-file.c
++++ b/dlls/ntdll/aros/tests/create-file.c
+@@ -7,7 +7,7 @@
+ struct provider {unsigned calls,closed;uint32_t status;uint64_t information,size;};
+ static uint32_t directory(void *p,const char *n,uint64_t *h) {(void)p;(void)n;(void)h;assert(0);return 1;}
+ static void close_directory(void *p,uint64_t h) {(void)p;(void)h;assert(0);}
+-static uint32_t open_file(void *p,const char *n,uint64_t *h,uint64_t *s) {(void)p;(void)n;(void)h;(void)s;assert(0);return 1;}
++static uint32_t open_file(void *p,const char *n,uint64_t *h,uint64_t *s) {struct provider *v=p;assert(!strcmp(n,"w-con-roundtrip.txt"));++v->calls;*h=73;*s=17;return 0;}
+ static uint32_t read_file(void *p,uint64_t h,uint64_t o,void *b,size_t n,size_t *r)
+ {(void)p;(void)h;(void)o;(void)b;(void)n;(void)r;assert(0);return 1;}
+ static void close_file(void *p,uint64_t h) {struct provider *v=p;assert(h==73);++v->closed;}
+@@ -50,6 +50,24 @@ int main(void)
+     assert(p[0]==0xc0000033u && v.calls==calls);
+     files.ops.overwrite_file=NULL;request(p);wine_aros_files_dispatch(&files,(void *)p);
+     assert(p[0]==0xc00000bbu && v.calls==calls);files.ops.overwrite_file=overwrite_file;
++    /* OPEN_EXISTING must preserve backing and return FILE_OPENED, whereas a
++     * write-only overwrite must never permit reads or section data access. */
++    request(p);p[5]=0x80100080;p[10]=1;p[11]=1;wine_aros_files_dispatch(&files,(void *)p);
++    assert(!p[0] && p[2]==1);
++    struct wine_aros_file *readref=wine_aros_file_acquire(&files,p[1]);assert(readref && wine_aros_file_size(readref)==17);
++    wine_aros_file_release(readref);assert(!wine_aros_handle_close(&handles,p[1]));
++    request(p);p[5]=0x40100080;wine_aros_files_dispatch(&files,(void *)p);assert(!p[0]);
++    uint64_t writeonly=p[1];struct wine_aros_file *wref=wine_aros_file_acquire(&files,writeonly);
++    char byte;size_t actual=99;
++    assert(wine_aros_file_read(wref,0,&byte,1,&actual)==0xc0000022u && actual==99);
++    wine_aros_file_release(wref);assert(!wine_aros_handle_close(&handles,writeonly));
++    unsigned rejected=v.calls;
++    for(unsigned variant=0;variant<4;++variant) {
++        request(p);p[5]=0x80100080;p[10]=1;p[11]=1;
++        if(variant==0)p[10]=3;else if(variant==1)p[11]=3;else if(variant==2)p[5]|=0x40000000u;else p[3]=0x20;
++        wine_aros_files_dispatch(&files,(void *)p);assert(p[0] && v.calls==rejected && !handles.objects);
++    }
++    calls=v.calls;
+     puts("PASS create contract: exact request, provider create/overwrite information, retained resource, unsupported shapes rejected before mutation");
+     uint64_t next=handles.next;handles.next=UINT64_MAX;request(p);wine_aros_files_dispatch(&files,(void *)p);
+     assert(p[0]==0xc0000017u && v.calls==calls && !handles.objects);handles.next=next;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -27,6 +27,8 @@ The [transactional Native import and origin guard](https://github.com/pomaros/wi
 passes Native component tests. [Actual Native-to-Windows EDIT refresh](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-inbound-evidence.json) passes physical paste with one import and no export feedback. Cross-instance sharing remains open. The provider contract is supplied by wincompat-aros, not duplicated
 in the Wine source tree.
 
+The [actual Windows document gate](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/document-evidence.json) passes physical open/edit/save/reload with exact independent Native byte verification and W-CON regression. It qualifies a bounded fixture, not complete application compatibility.
+
 ## Ownership
 
 - Wine host backend, loader, exception, server and desktop integration patches
