@@ -80,3 +80,15 @@ partial views, with the same bounded arena and no recycling as image views.
 Guest invalid-pointer exception conversion and general file-backed sections
 remain outside this profile. Initial zero reads do not qualify concurrent
 server updates, class allocation or session seqlock semantics.
+
+
+## Writable anonymous shared views
+
+The shared-view callback receives explicit Windows protection and allocation
+flags. Data views admit PAGE_READONLY or PAGE_READWRITE when the handle grants
+the corresponding access. MEM_TOP_DOWN requests use the Native controller's
+descending shared-view address range. Other allocation flags are refused.
+The controller attaches the actual shared backing, commits pages with Native
+read or read/write access, and registers MEM_MAPPED metadata. Writable mappings
+may switch between no-access, read and read/write; executable promotion is
+refused. The readonly session mappings cannot gain write rights.

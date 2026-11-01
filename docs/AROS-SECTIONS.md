@@ -66,3 +66,19 @@ Write/execute promotion is refused by the readonly VM registry. Only whole-file
 views at offset zero are supported; concurrent writer coherence, partial/offset
 views and file extension are separate work. This profile targets immutable font
 and resource data, not general coherent Windows file mappings.
+
+
+## Anonymous committed shared memory
+
+Unnamed pagefile-backed SEC_COMMIT/PAGE_READWRITE sections use an explicit
+Native factory. The copied MaximumSize must be positive and at most64MiB; the
+provider creates zero-filled page-rounded backing. A failure publishes no handle.
+The section owns its creator lease, handles hold independent access grants and
+views retain the section after handle closure. Native unmap acknowledgment
+precedes final backing close. Named creation, executable anonymous sections and
+file-backed coherent writable sections require separate implementations.
+
+Read/write sections accept standard section handle rights; view admission checks
+MAP_READ for readonly and MAP_READ|MAP_WRITE for writable views. Existing session
+sections retain query/read-only rights. BasicInformation reports SEC_COMMIT and
+the true rounded size; ImageInformation refuses data sections.

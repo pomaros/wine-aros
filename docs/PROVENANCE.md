@@ -1183,3 +1183,21 @@ The full110-patch isolated-index replay matches tree
 repository under artifacts/w-xlt-interpreted-{virtual,protect,view}-qualified
 and artifacts/w-xlt-interpreted-queue-replay. Actual hybrid startup is tracked
 in that repository's roadmap separately from actual Windows x64 execution.
+
+
+## Anonymous committed sections (patch111)
+
+Original LGPL-2.1-or-later Wine AROS backend work, John Knipper, against the
+locked Wine11.0 base; private downstream, no upstream submission. The demand
+comes from actual signal_arm64ec.c:create_cross_process_work_list, independently
+observed at its Native NtCreateSection call with size16384, PAGE_READWRITE and
+SEC_COMMIT/file0. The patch supplies an optional Native backing factory,
+per-handle view rights, retained shared lifetime and non-executable mapped VM
+metadata. The original MIT Native provider belongs to wincompat-aros.
+
+HOST sanitizers, Windows layouts and AROS object compilation pass for section,
+view, namespace, virtual and protection checks at source58ffa8fc. Full111-patch
+replay matches treea62c1502d829b1c8052e8f39f134fe6acb790804. Receipts live in
+wincompat-aros artifacts/w-xlt-anonymous-*-qualified and
+artifacts/w-xlt-anonymous-queue-replay. Actual startup and console qualification
+are separate runtime results, not implied by these checks.
