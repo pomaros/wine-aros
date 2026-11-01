@@ -92,3 +92,4 @@
 0091-ntdll-aros-native-driver-readiness.patch
 0092-ntdll-aros-foreground-input.patch
 0093-ntdll-aros-keyboard-state.patch
+0094-ntdll-aros-keyboard-hardware.patch

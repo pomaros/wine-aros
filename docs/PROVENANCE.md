@@ -972,3 +972,21 @@ last-pressed-bit clearing. The backend preserves the shared keystate lock and
 serial layouts; genuine hardware production/consumption is separate. HOST10
 sanitizer groups, Windows layouts and AROS compilation qualify the mechanism;
 actual Windows evidence is owned by wincompat-aros. No upstream submission.
+
+## Legacy keyboard hardware (patch94)
+
+Wine-specific backend by John Knipper, LGPL-2.1-or-later, against pinned Wine11.0.
+Semantic references: server/queue.c queue_keyboard_message, queue_hardware_message,
+find_hardware_message_window, get_hardware_message, release_hardware_message,
+set/clear_queue_bits and keyboard state synchronization. Typed legacy keyboard
+messages preserve source identity,48-byte hardware payload, filtered peek and
+continuation, dynamic focus/active fallback and explicit124 acceptance. Per-input
+key state stays locked until the last queued key is consumed or discarded; desktop state is
+updated on production. Modifier/SYSKEY/Unicode/repeat-bit semantics are preserved.
+Quota4096 and monotonic32-bit IDs bound ownership and prevent identity reuse;
+exhausted identity space fails allocation. HOST11 sanitizer/layout/AROS checks
+include21 compound publication failures and a wrong-node-removal negative control.
+No hook/raw-input registration, server repeat timer, mouse/pointer or input-group
+attachment claim. Native driver consumption and public message dispatch are
+separate integration work. Runtime evidence belongs to wincompat-aros; upstream
+has not been modified or submitted to.

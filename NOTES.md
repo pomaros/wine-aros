@@ -3,6 +3,22 @@
 
 # Journal
 
+## 2026-11-01 — Legacy hardware keyboard server path
+
+Candidate6037dc8 /patch94 implements keyboard121/get122 MSG_HARDWARE/accept124.
+Source/device flags, stable IDs, peek/continuation, dynamic focus/SYSKEY fallback,
+modifier/Unicode/repeat bits, state lock/update and bounded retirement follow the
+pinned server path. HOST11 groups/layout/AROS compile pass, including21 compound
+publication failures. Missing-focus removal uses the exact node, avoiding an
+earlier unassigned-ID0 node; a negative control reproduces the wrong-node bug.
+Actual Windows wire down/up are retained across PM_REMOVE peeks, wake a genuine
+queue wait and update key state on acceptance. Strict AROS run: enqueued2,
+accepted2,discarded0,pending0 and full W-CON/resource PASS. Initial Windows probe
+used the wrong class instance; stopped guest inspected and fixture corrected.
+Full94 replay tree equal. Integration/editor evidence owned by wincompat-aros.
+Native source consumer/scan mapping, mouse, hooks/raw registration and server
+repeat timers remain separate. No upstream submission.
+
 ## 2026-11-01 — Native keyboard state services
 
 Candidate3a3b2d5 /patch93 provides190/191, per-input comparison snapshots and
