@@ -841,3 +841,13 @@ retains immutable whole-file bytes and publishes them as readonly MEM_MAPPED
 views, independently of image validation. Whole-file snapshots are explicitly
 distinct from coherent writer-visible mappings. No external patch imported or
 upstream submission. Original controller data-view code remains in wincompat-aros.
+
+
+## Font directory read admission
+
+Patch0080 is John Knipper's LGPL-2.1-or-later native read-directory profile
+extension for the actual Wine font-loader request. It retains native filesystem
+lookup/access/type checks and does not implement directory enumeration. The
+original MIT memory-font probe/controller cleanup/bitmap extractor live in
+wincompat-aros; no font binary or third-party implementation copied here.
+No upstream submission.

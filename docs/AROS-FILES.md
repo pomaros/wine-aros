@@ -156,3 +156,8 @@ loader's read/write share profile3. Desired access remains GENERIC_READ plus
 SYNCHRONIZE with synchronous/non-directory options. Actual native open/size/read
 and NOT_FOUND results remain authoritative; this does not qualify general
 cross-process Windows sharing enforcement.
+
+Font directory opens additionally admit GENERIC_READ|SYNCHRONIZE, share3/5
+and DIRECTORY|SYNCHRONOUS options with optional OPEN_FOR_BACKUP_INTENT.
+The native filesystem still performs actual lock/examine checks; backup intent
+does not bypass native access. This admits directories, not enumeration.

@@ -1,0 +1,58 @@
+From 438bb24208518c335627a9f4ad14f383cf221bd8 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 02:27:14 +0100
+Subject: [PATCH] ntdll: admit readonly font directory opens through native
+ filesystem
+
+---
+ dlls/ntdll/aros/file.c       | 5 ++++-
+ dlls/ntdll/aros/section.h    | 3 ++-
+ dlls/ntdll/aros/tests/file.c | 2 +-
+ 3 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/aros/file.c b/dlls/ntdll/aros/file.c
+index f30d779..2d58583 100644
+--- a/dlls/ntdll/aros/file.c
++++ b/dlls/ntdll/aros/file.c
+@@ -147,7 +147,10 @@ void wine_aros_files_dispatch(struct wine_aros_files *files,unsigned char packet
+                words[11]!=5 || words[3]!=0x60 || !files->ops.overwrite_file)goto done;
+             type=WINE_AROS_FILE;
+         }
+-        else if(words[5]==0x100020 && words[8]<=7 && words[9]==0x21)type=WINE_AROS_DIRECTORY;
++        else if(words[8]<=7 &&
++                ((words[5]==0x100020 && words[9]==0x21) ||
++                 (words[5]==0x80100000 && (words[8]==3 || words[8]==5) &&
++                  (words[9]==0x21 || words[9]==0x4021))))type=WINE_AROS_DIRECTORY;
+         else if(words[5]==0x80100000 && (words[8]==3 || words[8]==5) && words[9]==0x60 && files->ops.open_file)type=WINE_AROS_FILE;
+         else goto done;
+         if((status=path(name,words[14],relative)))goto done;
+diff --git a/dlls/ntdll/aros/section.h b/dlls/ntdll/aros/section.h
+index 8ed254e..11dd430 100644
+--- a/dlls/ntdll/aros/section.h
++++ b/dlls/ntdll/aros/section.h
+@@ -34,7 +34,8 @@ const void *wine_aros_section_bytes(const struct wine_aros_section *,size_t *);
+ uint64_t wine_aros_section_base(const struct wine_aros_section *);
+ uint64_t wine_aros_section_size(const struct wine_aros_section *);
+ /* Protocol11: NtCreateSection scalar x0..x6 and copied MaximumSize in word12.
+- * Anonymous SEC_IMAGE, existing read-only file only. Reply word1=handle.
++ * Anonymous SEC_IMAGE or whole-file readonly SEC_COMMIT snapshots. No named,
++ * writable, partial or pagefile sections. Reply word1=handle.
+  * NtQuerySection SectionImageInformation: reply word1=SIZE_T length,
+  * word2=bytes copied, bytes24..87=SECTION_IMAGE_INFORMATION.
+  * Numeric guest pointers are never dereferenced by this native service. */
+diff --git a/dlls/ntdll/aros/tests/file.c b/dlls/ntdll/aros/tests/file.c
+index 597359c..2f66ee5 100644
+--- a/dlls/ntdll/aros/tests/file.c
++++ b/dlls/ntdll/aros/tests/file.c
+@@ -41,7 +41,7 @@ int main(void)
+     struct wine_aros_files files={0};struct wine_aros_file_ops ops={&p,open_directory,close_directory,NULL,NULL,NULL,NULL,NULL,NULL};
+     assert(wine_aros_files_init(&files,&ops,&handles));assert(!wine_aros_files_init(&files,&ops,&handles));
+     uint64_t packet[32],first,second;
+-    request(packet,root,7);wine_aros_files_dispatch(&files,(void *)packet);
++    request(packet,root,7);packet[5]=0x80100000;packet[9]=0x4021;wine_aros_files_dispatch(&files,(void *)packet);
+     assert(!packet[0] && packet[1] && packet[2]==1 && p.opened==1);first=packet[1];
+     memset(packet,0,256);packet[0]=3;packet[1]=0x49;packet[2]=5;packet[4]=first;packet[5]=0x2000;packet[6]=0x3000;packet[7]=8;packet[8]=4;
+     wine_aros_files_dispatch(&files,(void *)packet);
+-- 
+2.54.0 (Apple Git-157)
+
