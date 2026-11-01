@@ -122,3 +122,4 @@
 0121-ntdll-aros-exception-dispatch.patch
 0122-ntdll-aros-arm64ec-emulation-reentry.patch
 0123-ntdll-aros-raise-exception.patch
+0124-ntdll-aros-native-processor-features.patch
