@@ -85,3 +85,4 @@
 0084-ntdll-aros-layered-window-info.patch
 0085-ntdll-aros-update-regions-and-paint.patch
 0086-ntdll-aros-kuser-clock.patch
+0087-ntdll-aros-caret-state.patch

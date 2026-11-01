@@ -116,3 +116,13 @@ publication so stale bits cannot overwrite a retired owner. Native hardware,
 timer and synchronous sent-message delivery are outside this profile.
 Actual Windows and HOST results are scoped in
 [the posted-message evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/posted-message-evidence.json).
+
+## Caret ownership
+
+Requests196/197 retain the caret HWND/rectangle in the current input's readonly
+shared object and hide/state in the native queue. An ordinary window must belong
+to this input's thread; input attachment is outside the admitted profile. Moving
+a caret retains its extent; same-window replacement retains its origin; hide
+counts clamp at zero. Destroying the caret window clears state before retirement.
+Publication failures poison the provider; coordinate/count overflow preserves
+prior state. These requests do not implement rendering or blink timers.

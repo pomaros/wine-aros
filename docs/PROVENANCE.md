@@ -906,3 +906,11 @@ MIT in wincompat-aros.
 ## Windows shared user data
 
 Patch0086 is John Knipper's LGPL-2.1-or-later Wine-specific shared-data provider and HOST/layout tests, bound to pinned Wine KUSER_SHARED_DATA definitions and default Windows10 profile. No external patch imported or upstream submission. Independent Native mapping/clock integration and Windows fixture remain MIT in wincompat-aros.
+
+## Thread-input caret state
+
+Patch0087 is John Knipper's LGPL-2.1-or-later native adaptation of pinned Wine
+server/queue.c caret-window/info ownership and state transitions. Bounds-checked
+arithmetic and shared-publication fail-stop follow native provider contracts.
+No external patch imported or upstream submission; independent Windows fixture
+and Native routing remain MIT in wincompat-aros.
