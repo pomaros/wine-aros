@@ -123,3 +123,5 @@
 0122-ntdll-aros-arm64ec-emulation-reentry.patch
 0123-ntdll-aros-raise-exception.patch
 0124-ntdll-aros-native-processor-features.patch
+0125-ntdll-aros-thread-alert-wait.patch
+0126-ntdll-arm64ec-default-x87-control-word.patch

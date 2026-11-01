@@ -1,0 +1,65 @@
+From a028373e82950157dc8f5af2f166a58a6a3fc3d5 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 23:39:21 +0100
+Subject: [PATCH 1/2] ntdll: wait for thread alerts through the AROS wait
+ transport
+
+NtWaitForAlertByThreadId, which Wine's critical sections, SRW locks,
+condition variables and RtlWaitOnAddress use under contention, waits on the
+calling thread's auto-reset alert event published at TEB+0x4110 through the
+ordinary NtWaitForSingleObject transport; a satisfied wait returns
+STATUS_ALERTED and a timeout STATUS_TIMEOUT. NtAlertThreadByThreadId reaches
+the controller, which sets the target's event.
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 08190f57..826074b6 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -68,6 +68,8 @@ __wine_aros_dispatcher:
+     cbz x16, .Laros_callback_return
+     sub x16, x8, #0xcf /* NtRaiseException is handled in the guest. */
+     cbz x16, .Laros_raise
++    sub x16, x8, #0xff /* NtWaitForAlertByThreadId waits on the thread's alert event. */
++    cbz x16, .Laros_alert_wait
+     sub sp, sp, #224
+     stp x9, x30, [sp]
+     stp x19, x20, [sp, #16]
+@@ -1804,3 +1806,32 @@ __wine_aros_dispatcher:
+ 
+ #include "exception_arm64.S"
+ #include "raise_arm64.S"
++
++/* NtWaitForAlertByThreadId(address, timeout): the controller publishes this
++ * thread's auto-reset alert event at TEB+0x4110 and NtAlertThreadByThreadId
++ * sets it. Wait on it as NtWaitForSingleObject(event, FALSE, timeout) through
++ * the ordinary transport; a satisfied wait is STATUS_ALERTED, a timeout stays
++ * STATUS_TIMEOUT. The address argument is only a hint on Windows. */
++.balign 16
++.Laros_alert_wait:
++    ldr x0, [x18, #0x4110]
++    cbz x0, 2f
++    sub sp, sp, #16
++    stp x9, x30, [sp]
++    mov x2, x1
++    mov w1, #0
++    mov x8, #4
++    bl __wine_aros_dispatcher
++    ldp x9, x16, [sp]
++    add sp, sp, #16
++    cbnz w0, 1f
++    mov w0, #0x101                   /* STATUS_ALERTED */
++1:
++    mov x30, x9
++    ret x16
++2:
++    mov w0, #0x0002
++    movk w0, #0xc000, lsl #16        /* STATUS_NOT_IMPLEMENTED: no alert object */
++    mov x16, x30
++    mov x30, x9
++    ret x16
+-- 
+2.54.0 (Apple Git-157)
+

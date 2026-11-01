@@ -1,0 +1,33 @@
+From 1746f27398b3b603778badb23c1e0a85f729f980 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 23:43:32 +0100
+Subject: [PATCH 2/2] ntdll: default the x87 control word in ARM64 to x64
+ context conversion
+
+context_arm_to_x64 zeroed AMD64_ControlWord. After an exception or APC
+resumed x64 code through KiUserEmulationDispatcher, the emulator loaded
+control word 0: single precision and all x87 exceptions unmasked. Use the
+Windows default 0x27f, as capture_context already does.
+---
+ dlls/ntdll/unwind.h | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/dlls/ntdll/unwind.h b/dlls/ntdll/unwind.h
+index faca8a25..a119fac9 100644
+--- a/dlls/ntdll/unwind.h
++++ b/dlls/ntdll/unwind.h
+@@ -180,6 +180,11 @@ static inline void context_arm_to_x64( ARM64EC_NT_CONTEXT *ec_ctx, const ARM64_N
+     ec_ctx->AMD64_SegSs  = 0x2b;
+     ec_ctx->AMD64_EFlags = cpsr_to_eflags( arm_ctx->Cpsr );
+     ec_ctx->AMD64_MxCsr  = ec_ctx->AMD64_MxCsr_copy = fpcsr_to_mxcsr( arm_ctx->Fpcr, arm_ctx->Fpsr );
++    /* The ARM64 context carries no x87 state; use the Windows x64 default
++     * control word (53-bit precision, all exceptions masked) as
++     * capture_context does, rather than 0, which selects 24-bit precision
++     * and unmasks every x87 exception in the emulator. */
++    ec_ctx->AMD64_ControlWord = 0x27f;
+ 
+     ec_ctx->X8    = arm_ctx->X8;
+     ec_ctx->X0    = arm_ctx->X0;
+-- 
+2.54.0 (Apple Git-157)
+
