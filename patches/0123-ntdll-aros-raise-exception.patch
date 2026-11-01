@@ -1,0 +1,188 @@
+From 61457a4781e8dca49c2c5113b946729fa39a63e6 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 22:55:07 +0100
+Subject: [PATCH 2/2] ntdll: raise AROS software exceptions through
+ KiUserExceptionDispatcher
+
+NtRaiseException is handled in the guest transport as Wine's Unix side does
+without a debugger: a first-chance raise restores the given context into
+KiUserExceptionDispatcher with the dispatcher layout below context->Sp, a
+second-chance raise terminates the process with the exception code.
+Context and record are staged below every written area first.
+---
+ dlls/ntdll/aros/dispatch_arm64.S |   3 +
+ dlls/ntdll/aros/raise_arm64.S    | 144 +++++++++++++++++++++++++++++++
+ 2 files changed, 147 insertions(+)
+ create mode 100644 dlls/ntdll/aros/raise_arm64.S
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index fdfb9857..08190f57 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -66,6 +66,8 @@
+ __wine_aros_dispatcher:
+     sub x16, x8, #5 /* NtCallbackReturn, without changing NZCV. */
+     cbz x16, .Laros_callback_return
++    sub x16, x8, #0xcf /* NtRaiseException is handled in the guest. */
++    cbz x16, .Laros_raise
+     sub sp, sp, #224
+     stp x9, x30, [sp]
+     stp x19, x20, [sp, #16]
+@@ -1801,3 +1803,4 @@ __wine_aros_dispatcher:
+     ret x16
+ 
+ #include "exception_arm64.S"
++#include "raise_arm64.S"
+diff --git a/dlls/ntdll/aros/raise_arm64.S b/dlls/ntdll/aros/raise_arm64.S
+new file mode 100644
+index 00000000..bf729b3a
+--- /dev/null
++++ b/dlls/ntdll/aros/raise_arm64.S
+@@ -0,0 +1,144 @@
++/*
++ * AROS restricted-mode ARM64 NtRaiseException.
++ * Copyright 2026 John Knipper
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Included in the immutable bootstrap image; reached from the transport
++ * entry with x8 = 0xcf, x0 = EXCEPTION_RECORD, x1 = ARM64 CONTEXT,
++ * w2 = first chance, x9 = application LR, x30 = thunk return.
++ *
++ * As Wine's Unix NtRaiseException without a debugger: a first-chance raise
++ * restores the context into KiUserExceptionDispatcher (TEB+0x4100) with
++ * the 0x470-byte dispatcher layout below context->Sp; a second-chance raise
++ * terminates the process with the exception code. Context and record are
++ * first staged below every area written, since the caller's copies may lie
++ * just below context->Sp. Invalid pointers return STATUS_INVALID_PARAMETER. */
++.balign 16
++.Laros_raise:
++    cbz x0, .Laros_raise_invalid
++    cbz x1, .Laros_raise_invalid
++    tst x1, #15
++    b.ne .Laros_raise_invalid
++    tst x0, #7
++    b.ne .Laros_raise_invalid
++    cbnz w2, .Laros_raise_first
++    ldr w1, [x0]                     /* ExceptionCode */
++    mov x0, #-1                      /* NtCurrentProcess */
++    mov x8, #0x2c                    /* NtTerminateProcess */
++    b __wine_aros_dispatcher
++.Laros_raise_invalid:
++    mov w0, #0x000d
++    movk w0, #0xc000, lsl #16        /* STATUS_INVALID_PARAMETER */
++    mov x16, x30
++    mov x30, x9
++    ret x16
++.Laros_raise_first:
++    ldr x10, [x1, #0x100]            /* context->Sp */
++    and x10, x10, #-16
++    sub x11, x10, #0x470             /* dispatcher layout */
++    sub x12, x11, #800               /* restore record */
++    mov x13, sp
++    cmp x13, x12
++    csel x13, x13, x12, lo
++    sub x13, x13, #0x430             /* stage: context 0x390, record 0xa0 */
++    and x13, x13, #-16
++    mov sp, x13
++    mov x14, x1
++    mov x15, x13
++    mov x16, #0x39
++1:
++    ldp x6, x7, [x14], #16
++    stp x6, x7, [x15], #16
++    subs x16, x16, #1
++    b.ne 1b
++    mov x14, x0
++    mov x16, #19                     /* 0x98 bytes */
++2:
++    ldr x6, [x14], #8
++    str x6, [x15], #8
++    subs x16, x16, #1
++    b.ne 2b
++    /* Dispatcher layout: CONTEXT, CONTEXT_EX, EXCEPTION_RECORD, sp, pc, redzone. */
++    mov x14, x11
++    mov x16, #71
++3:
++    stp xzr, xzr, [x14], #16
++    subs x16, x16, #1
++    b.ne 3b
++    mov x14, x13
++    mov x15, x11
++    mov x16, #0x39
++4:
++    ldp x6, x7, [x14], #16
++    stp x6, x7, [x15], #16
++    subs x16, x16, #1
++    b.ne 4b
++    add x14, x13, #0x390
++    add x15, x11, #0x3b0
++    mov x16, #19
++5:
++    ldr x6, [x14], #8
++    str x6, [x15], #8
++    subs x16, x16, #1
++    b.ne 5b
++    mov w6, #0x390
++    neg w7, w6
++    str w7, [x11, #0x390]            /* All.Offset */
++    str w7, [x11, #0x398]            /* Legacy.Offset */
++    str w6, [x11, #0x39c]            /* Legacy.Length */
++    mov w7, #0xd0
++    str w7, [x11, #0x3a0]            /* XState.Offset: redzone */
++    add w6, w6, w7
++    str w6, [x11, #0x394]            /* All.Length */
++    ldp x6, x7, [x13, #0x100]
++    str x6, [x11, #0x450]            /* layout sp */
++    str x7, [x11, #0x458]            /* layout pc */
++    /* Restore record: context registers, SP = layout, PC = dispatcher. */
++    add x14, x13, #8
++    mov x15, x12
++    mov x16, #31
++6:
++    ldr x6, [x14], #8
++    str x6, [x15], #8
++    subs x16, x16, #1
++    b.ne 6b
++    str x18, [x12, #144]
++    ldr x6, [x18, #0x4100]           /* KiUserExceptionDispatcher */
++    stp x11, x6, [x12, #248]
++    ldr w6, [x13, #4]
++    and x6, x6, #0xf0000000
++    str x6, [x12, #264]
++    add x14, x13, #0x110
++    add x15, x12, #272
++    mov x16, #64
++7:
++    ldr x6, [x14], #8
++    str x6, [x15], #8
++    subs x16, x16, #1
++    b.ne 7b
++    ldr w6, [x13, #0x310]
++    str x6, [x12, #784]
++    ldr w6, [x13, #0x314]
++    str x6, [x12, #792]
++    add x6, x11, #0x3b0
++    stp x6, x11, [x12]               /* x0 = rec, x1 = context */
++    mov x0, x12
++    mov x1, #800
++    svc #0xa550
++    mov x0, #-12
++    svc #0xa541                      /* refused restore ends this domain */
++    b .
+-- 
+2.54.0 (Apple Git-157)
+

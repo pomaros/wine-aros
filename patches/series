@@ -120,3 +120,5 @@
 0119-ntdll-aros-trusted-queue-activity-snapshots.patch
 0120-win32u-aros-native-window-position-intent.patch
 0121-ntdll-aros-exception-dispatch.patch
+0122-ntdll-aros-arm64ec-emulation-reentry.patch
+0123-ntdll-aros-raise-exception.patch

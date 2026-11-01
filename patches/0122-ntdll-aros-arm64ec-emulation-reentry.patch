@@ -1,0 +1,75 @@
+From 6e1afee4e4cf18a94e59bf8e08544864cdad72ac Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 22:52:46 +0100
+Subject: [PATCH 1/2] ntdll: re-enter the x64 emulator when AROS NtContinue
+ targets non-EC code
+
+Wine's Unix signal_set_full_context redirects an ARM64EC restore whose PC
+is outside the EC code bitmap to KiUserEmulationDispatcher with the full
+context below the target SP. The AROS protocol 14 restore now does the
+same, using the dispatcher address the controller publishes at TEB+0x4108;
+a plain ARM64 process (no EC bitmap) is unchanged.
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 46 ++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 40d5c59f..fdfb9857 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -1111,6 +1111,52 @@ __wine_aros_dispatcher:
+     ldr w11, [x12, #0x314]
+     str x10, [sp, #784]
+     str x11, [sp, #792]
++    /* ARM64EC: a target outside EC code is x64 code. As Wine's Unix
++     * signal_set_full_context does, place the full ARM64 context below the
++     * target SP and enter KiUserEmulationDispatcher (TEB+0x4108), which
++     * reloads the emulator's x64 state from it and resumes simulation. */
++    ldr x10, [x18, #0x60]
++    cbz x10, .Laros_continue_restore
++    ldr x10, [x10, #0x368]           /* PEB->EcCodeBitMap */
++    cbz x10, .Laros_continue_restore
++    ldr x13, [x18, #0x4108]          /* KiUserEmulationDispatcher */
++    cbz x13, .Laros_continue_restore
++    ldr x11, [sp, #256]              /* target PC */
++    lsr x14, x11, #12
++    lsr x15, x14, #6
++    ldr x15, [x10, x15, lsl #3]
++    and x14, x14, #63
++    lsr x15, x15, x14
++    tbnz x15, #0, .Laros_continue_restore
++    ldr x14, [sp, #248]              /* target SP */
++    sub x14, x14, #0x390
++    and x14, x14, #-16
++    /* memmove 0x390 bytes x12 -> x14; the source may overlap below SP. */
++    mov x15, #0x390
++    cmp x14, x12
++    b.hi .Laros_continue_backward
++.Laros_continue_forward:
++    ldp x10, x11, [x12], #16
++    stp x10, x11, [x14], #16
++    subs x15, x15, #16
++    b.ne .Laros_continue_forward
++    sub x14, x14, #0x390
++    b .Laros_continue_emulate
++.Laros_continue_backward:
++    add x12, x12, #0x390
++    add x14, x14, #0x390
++1:
++    ldp x10, x11, [x12, #-16]!
++    stp x10, x11, [x14, #-16]!
++    subs x15, x15, #16
++    b.ne 1b
++.Laros_continue_emulate:
++    mov w10, #0x7
++    movk w10, #0x40, lsl #16         /* CONTEXT_FULL */
++    str w10, [x14]
++    stp x14, x13, [sp, #248]         /* SP = context, PC = dispatcher */
++    str x14, [sp, #0]                /* x0 = context, as the dispatcher's mov x0, sp */
++.Laros_continue_restore:
+     mov x0, sp
+     mov x1, #800
+     svc #0xa550 /* success resumes requested PC, with every selected register */
+-- 
+2.54.0 (Apple Git-157)
+
