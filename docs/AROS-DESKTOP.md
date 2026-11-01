@@ -269,3 +269,19 @@ folding, thread/desktop rights, linked/unlinked metadata, custom/style exclusion
 and both short-buffer contracts. Windows fixture reads real parent/tree/list/
 class/point responses after nonzero placement and repeats point search at144 DPI.
 These results are hierarchy data, not physical pointer delivery or presentation.
+
+
+## Owned window text
+
+Requests157/158 retain an owned UTF16 byte sequence on each real window/root.
+Embedded NUL and surrogate units are data; no terminator is appended. SET floors
+an odd request byte length to complete WCHAR units and zero length clears.
+GET reports the full UTF16 unit count while returning the available byte prefix,
+including odd reply capacities. This matches the pinned server wire contract.
+
+Each request is bounded by the1MiB transport and each desktop manager by4MiB
+aggregate retained text. Replacement allocates/copies before releasing the old
+payload; allocation or quota refusal preserves its data and accounting. Window
+and root destruction release text, and successful manager rundown requires a
+zero retained-byte count. This ownership is independent of native glyph rendering
+and presentation.

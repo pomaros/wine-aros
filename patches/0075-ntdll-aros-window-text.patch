@@ -1,0 +1,168 @@
+From 92d8ac1f45f15d347371eab11141e642842c2e44 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 01:48:01 +0100
+Subject: [PATCH] ntdll: retain native window UTF16 text with bounded ownership
+
+---
+ dlls/ntdll/aros/server_desktop.c              | 25 +++++++++++--
+ dlls/ntdll/aros/server_desktop.h              |  1 +
+ dlls/ntdll/aros/tests/server-desktop-layout.c |  3 ++
+ dlls/ntdll/aros/tests/server_desktop.c        | 37 ++++++++++++++++++-
+ 4 files changed, 62 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index d642948..9e1cd89 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -23,6 +23,7 @@ struct wine_aros_root_window {
+     uint32_t tid,ex_style,dpi,paint_flags,monitor_dpi,atom;
+     struct wine_aros_window_rect window_rect,client_rect,visible_rect,surface_rect,valid_rect;
+     struct wine_aros_region clip,update;unsigned has_clip;
++    unsigned char *text;size_t text_length;
+     int32_t is_unicode;unsigned linked,layered;
+     unsigned char *extra;uint32_t extra_size;
+ };
+@@ -66,6 +67,7 @@ static int free_root(struct wine_aros_desktops *s,struct wine_aros_root_window *
+         s->failed=1;s->shared->poisoned=1;ok=0;
+     }
+     wine_aros_region_destroy(&w->clip);wine_aros_region_destroy(&w->update);
++    s->text_bytes-=w->text_length;free(w->text);
+     wine_aros_properties_destroy(&w->properties,s->classes->atoms);
+     free(w);*ptr=NULL;--s->root_count;return ok;
+ }
+@@ -212,6 +214,7 @@ static int destroy_window_leaf(struct wine_aros_desktops *s,struct wine_aros_roo
+     for(struct wine_aros_root_window *p=s->windows;p;p=p->next)if(p->owner==w)p->owner=NULL;
+     struct wine_aros_root_window **p=&s->windows;while(*p!=w)p=&(*p)->next;*p=w->next;--s->window_count;
+     wine_aros_region_destroy(&w->clip);wine_aros_region_destroy(&w->update);
++    s->text_bytes-=w->text_length;free(w->text);
+     wine_aros_properties_destroy(&w->properties,s->classes->atoms);
+     if(publish_paint(s,w->channel)){s->failed=1;s->shared->poisoned=1;ok=0;}
+     if(!wine_aros_class_release(s->classes,w->class) || !wine_aros_desktop_user(s,w->channel,0)){s->failed=1;ok=0;}
+@@ -270,7 +273,7 @@ int wine_aros_desktops_destroy(struct wine_aros_desktops *s)
+         s->bindings=b->next;free(b);--s->binding_count;}
+     if(s->default_handle && !wine_aros_handle_pin(table(s),s->default_handle,0))return 0;s->default_handle=0;
+     wine_aros_handles_close_type(table(s),WINE_AROS_DESKTOP);
+-    int ok=!s->failed && !s->shared->poisoned && !s->head && !s->live && !s->root_count && !s->window_count && !s->windows;
++    int ok=!s->failed && !s->shared->poisoned && !s->head && !s->live && !s->root_count && !s->window_count && !s->windows && !s->text_bytes;
+     s->stations->publish_monitors=NULL;s->stations->monitor_opaque=NULL;
+     memset(s,0,sizeof(*s));return ok;
+ }
+@@ -951,19 +954,35 @@ static uint32_t hierarchy(struct wine_aros_desktops *s,struct wine_aros_desktop_
+     for(size_t i=0;i<*extra;++i)reply[64+i]=(unsigned char)(data[i/4]>>(8*(i%4)));
+ done:free(data);return status;
+ }
++static uint32_t window_text(struct wine_aros_desktops *s,unsigned op,const unsigned char *req,size_t size,
++    unsigned char *reply,size_t capacity,size_t *extra)
++{
++    struct wine_aros_root_window *w=known_window(s,get(req+12));if(!w)return 0xc0010578u;
++    if(op==157) {
++        if(size!=64)return INVALID;
++        put(reply+8,(uint32_t)(w->text_length/2));*extra=w->text_length<capacity-64?w->text_length:capacity-64;
++        if(*extra)memcpy(reply+64,w->text,*extra);return 0;
++    }
++    size_t length=(size-64)&~(size_t)1;
++    if(length>4u*1024u*1024u-s->text_bytes+w->text_length)return NO_MEMORY;
++    unsigned char *text=NULL;
++    if(length){text=malloc(length);if(!text)return NO_MEMORY;memcpy(text,req+64,length);}
++    s->text_bytes=s->text_bytes-w->text_length+length;free(w->text);w->text=text;w->text_length=length;return 0;
++}
+ uint32_t wine_aros_desktops_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,unsigned char *reply,size_t capacity,size_t *written)
+ {
+     struct wine_aros_desktops *s=opaque;
+-    if(!s || !s->stations || s->failed || s->shared->poisoned || !channel || !req || !reply || !written || size<64 || capacity<64 || size-64>518 ||
++    if(!s || !s->stations || s->failed || s->shared->poisoned || !channel || !req || !reply || !written || size<64 || capacity<64 || size-64>(get(req)==158?1024u*1024u-64u:518u) ||
+        get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
+     uint32_t op=get(req),status=0;size_t extra=0;
+-    if(op!=142 && op!=143 && op!=144 && (op<150 || op>154) && op!=155 && op!=156 && op!=160 && op!=161 && (op<146 || op>148) && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
++    if(op!=142 && op!=143 && op!=144 && (op<150 || op>154) && op!=155 && op!=156 && op!=157 && op!=158 && op!=160 && op!=161 && (op<146 || op>148) && (op<166 || op>169) && (op<177 || op>183) && op!=184)return UNSUPPORTED;
+     memset(reply,0,64);
+     struct wine_aros_thread *thread=wine_aros_thread_by_channel(s->threads,channel);
+     if(!thread)status=0xc000000bu;
+     struct wine_aros_desktop_binding *caller=NULL;
+     if(!status)status=binding(s,wine_aros_thread_id(thread),&caller);
+     if(status)goto done;
++    if(op==157 || op==158){status=window_text(s,op,req,size,reply,capacity,&extra);goto done;}
+     if(op>=150 && op<=154){status=hierarchy(s,caller,op,req,size,reply,capacity,&extra);goto done;}
+     if(op==155){status=set_window_position(s,req,size,reply);goto done;}
+     if(op==161){status=size==64?get_window_region(s,req,reply,capacity,&extra):INVALID;goto done;}
+diff --git a/dlls/ntdll/aros/server_desktop.h b/dlls/ntdll/aros/server_desktop.h
+index 9d668bc..c0cf81d 100644
+--- a/dlls/ntdll/aros/server_desktop.h
++++ b/dlls/ntdll/aros/server_desktop.h
+@@ -37,6 +37,7 @@ struct wine_aros_desktops {
+     struct wine_aros_desktop_binding *bindings;
+     struct wine_aros_users *users;struct wine_aros_classes *classes;unsigned root_count;
+     struct wine_aros_root_window *windows;unsigned window_count;
++    size_t text_bytes;
+     void *switch_opaque;
+     uint32_t (*switch_input)(void *,uint64_t,struct wine_aros_desktop *);
+     uint32_t (*prepare_window_input)(void *,uint64_t);
+diff --git a/dlls/ntdll/aros/tests/server-desktop-layout.c b/dlls/ntdll/aros/tests/server-desktop-layout.c
+index c2ead08..d3d7d12 100644
+--- a/dlls/ntdll/aros/tests/server-desktop-layout.c
++++ b/dlls/ntdll/aros/tests/server-desktop-layout.c
+@@ -69,3 +69,6 @@ _Static_assert(offsetof(struct get_window_list_request,desktop)==12 && offsetof(
+ _Static_assert(offsetof(struct get_class_windows_request,parent)==12 && offsetof(struct get_class_windows_request,child)==16 && offsetof(struct get_class_windows_request,atom)==20,"class-list fields");
+ _Static_assert(offsetof(struct get_window_children_from_point_request,parent)==12 && offsetof(struct get_window_children_from_point_request,x)==16 && offsetof(struct get_window_children_from_point_request,y)==20 && offsetof(struct get_window_children_from_point_request,dpi)==24,"point fields");
+ _Static_assert(offsetof(struct get_window_tree_reply,parent)==8 && offsetof(struct get_window_tree_reply,owner)==12 && offsetof(struct get_window_tree_reply,next_sibling)==16 && offsetof(struct get_window_tree_reply,prev_sibling)==20 && offsetof(struct get_window_tree_reply,first_sibling)==24 && offsetof(struct get_window_tree_reply,last_sibling)==28 && offsetof(struct get_window_tree_reply,first_child)==32 && offsetof(struct get_window_tree_reply,last_child)==36,"tree fields");
++
++_Static_assert(REQ_get_window_text==157 && REQ_set_window_text==158,"text opcodes");
++_Static_assert(offsetof(struct get_window_text_request,handle)==12 && offsetof(struct set_window_text_request,handle)==12 && offsetof(struct get_window_text_reply,length)==8,"text fields");
+diff --git a/dlls/ntdll/aros/tests/server_desktop.c b/dlls/ntdll/aros/tests/server_desktop.c
+index ab7fc0a..3993098 100644
+--- a/dlls/ntdll/aros/tests/server_desktop.c
++++ b/dlls/ntdll/aros/tests/server_desktop.c
+@@ -398,6 +398,41 @@ static void hierarchy_checks(void)
+     assert(hierarchy_rpc(&f,154,0,0,0,0,640,NULL,reply)==0xc0010578u);
+     finish(&f,1);puts("PASS hierarchy: parents/tree, linked lists, thread/rights/class filters, short replies and postorder point hits with DPI/shape/style rules");
+ }
++static uint32_t text_rpc(struct fixture *f,unsigned op,uint32_t window,const unsigned char *data,size_t bytes,size_t capacity,unsigned char *reply)
++{
++    unsigned char *req=calloc(1,64+bytes);assert(req);size_t written=0;
++    put(req,op);put(req+4,(uint32_t)bytes);put(req+8,(uint32_t)(capacity-64));put(req+12,window);if(bytes)memcpy(req+64,data,bytes);
++    assert(!wine_aros_desktops_execute(&f->desktops,11,req,64+bytes,reply,capacity,&written) && written==64+get(reply+4));
++    if(bytes)memset(req+64,0xcc,bytes);free(req);return get(reply);
++}
++static void text_checks(void)
++{
++    struct fixture f;init(&f);register_roots(&f);f.desktops.prepare_window_input=fixture_prepare_input;
++    unsigned char reply[640];uint32_t desktop=create(&f,"Default",reply);
++    assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,reply));assert(!rpc(&f,0,11,144,1,0,0,0,NULL,reply));uint32_t root=get(reply+8);
++    assert(!window_request(&f,11,root,0,0x8001,0,reply));uint32_t window=get(reply+8);
++    unsigned char unicode[]={0x41,0,0,0,0xa9,3,0x3d,0xd8,0x80,0xde};
++    assert(!text_rpc(&f,158,window,unicode,sizeof(unicode),64,reply) && f.desktops.text_bytes==sizeof(unicode));
++    assert(!text_rpc(&f,157,window,NULL,0,640,reply) && get(reply+8)==5 && get(reply+4)==10 && !memcmp(reply+64,unicode,10));
++    assert(!text_rpc(&f,157,window,NULL,0,67,reply) && get(reply+8)==5 && get(reply+4)==3 && !memcmp(reply+64,unicode,3));
++    assert(!text_rpc(&f,157,window,NULL,0,64,reply) && get(reply+8)==5 && !get(reply+4));
++    assert(!text_rpc(&f,158,window,unicode,5,64,reply) && f.desktops.text_bytes==4);
++    assert(!text_rpc(&f,157,window,NULL,0,640,reply) && get(reply+8)==2 && get(reply+4)==4 && !memcmp(reply+64,unicode,4));
++    assert(text_rpc(&f,158,0,unicode,10,64,reply)==0xc0010578u && f.desktops.text_bytes==4);
++    assert(!text_rpc(&f,158,window,NULL,0,64,reply) && !f.desktops.text_bytes);
++    assert(!text_rpc(&f,157,window,NULL,0,640,reply) && !get(reply+8) && !get(reply+4));
++    size_t large=1024u*1024u-64u;unsigned char *payload=malloc(large);assert(payload);memset(payload,0xa5,large);
++    uint32_t windows[5];windows[0]=window;
++    for(unsigned i=1;i<5;++i){assert(!window_request(&f,11,root,0,0x8001,0,reply));windows[i]=get(reply+8);}
++    for(unsigned i=0;i<4;++i)assert(!text_rpc(&f,158,windows[i],payload,large,64,reply));
++    assert(!text_rpc(&f,158,windows[4],unicode,4,64,reply));size_t accounted=f.desktops.text_bytes;
++    assert(text_rpc(&f,158,windows[4],payload,large,64,reply)==0xc0000017u && f.desktops.text_bytes==accounted);
++    assert(!text_rpc(&f,157,windows[4],NULL,0,640,reply) && get(reply+8)==2 && !memcmp(reply+64,unicode,4));
++    assert(!text_rpc(&f,158,windows[0],unicode,4,64,reply));assert(!text_rpc(&f,158,windows[4],payload,large,64,reply));free(payload);
++    assert(!rpc(&f,0,11,143,windows[4],0,0,0,NULL,reply));assert(text_rpc(&f,157,windows[4],NULL,0,640,reply)==0xc0010578u);
++    assert(!text_rpc(&f,158,root,unicode,10,64,reply));finish(&f,1);
++    puts("PASS window text: owned UTF16/NUL/surrogates, byte-prefix reads, odd-tail/clear, quota failure preservation, replacement and rundown");
++}
+ static void root_checks(void)
+ {
+     struct fixture f;init(&f);register_roots(&f);unsigned char reply[640];
+@@ -493,7 +528,7 @@ static void monitor_checks(void)
+ }
+ int main(int argc,char **argv)
+ {
+-    assert(argc==2);nls_path=argv[1];root_checks();monitor_checks();window_checks();window_failure_checks();visible_checks();placement_checks();hierarchy_checks();
++    assert(argc==2);nls_path=argv[1];root_checks();monitor_checks();window_checks();window_failure_checks();visible_checks();placement_checks();hierarchy_checks();text_checks();
+     struct fixture f;init(&f);unsigned char reply[640];
+     assert(!rpc(&f,0,11,182,2,0,0,0,NULL,reply) && !get(reply+24));
+     assert(rpc(&f,0,11,182,999,0,0,0,NULL,reply)==0xc000000bu);
+-- 
+2.54.0 (Apple Git-157)
+

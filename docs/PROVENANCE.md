@@ -784,3 +784,15 @@ all_windows_from_point and recursive point helpers, plus protocol layouts.
 Traversal uses independent iterative native walks and checked DPI arithmetic;
 no external patch copied or upstream submission. Root/class atoms are cached
 from the real retained class view; no invented window handles or hit candidates.
+
+
+## Owned Unicode window text
+
+Patch0075 is John Knipper's LGPL-2.1-or-later native backend extension.
+Contracts inspected in pinned server/window.c get_window_text/set_window_text
+and protocol157/158. Native ownership retains exact UTF16 bytes, including NUL
+and surrogate pairs, floors odd input lengths, returns byte prefixes with full
+unit counts and frees storage during window/root teardown. Replacement stages
+allocation before release; a4MiB per-manager quota bounds aggregate storage.
+No external patch imported or upstream submission. This stores titles; glyph
+rendering and native presentation are separate.
