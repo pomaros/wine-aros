@@ -1,0 +1,141 @@
+From 88387a4bdc9716eb65570b6551ea6bda593efacc Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 06:08:03 +0100
+Subject: [PATCH] win32u: Consume native AROS keyboard events through Wine
+ hardware input
+
+---
+ dlls/win32u/aros/input.h     | 34 ++++++++++++++++++++++++++
+ dlls/win32u/driver.c         | 47 ++++++++++++++++++++++++++++++++++++
+ dlls/win32u/ntuser_private.h |  3 +++
+ 3 files changed, 84 insertions(+)
+ create mode 100644 dlls/win32u/aros/input.h
+
+diff --git a/dlls/win32u/aros/input.h b/dlls/win32u/aros/input.h
+new file mode 100644
+index 00000000..d66ca025
+--- /dev/null
++++ b/dlls/win32u/aros/input.h
+@@ -0,0 +1,34 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_INPUT_H
++#define WINE_AROS_INPUT_H
++/* AROS virtual Amiga physical positions -> PC set1 scancodes. Characters and
++ * virtual keys are deliberately left to Wine's keyboard tables. Pause/media/
++ * wheel and unmapped positions are refused rather than converted to text. */
++static int aros_raw_key(unsigned raw,unsigned *scan,unsigned *flags)
++{
++    static const unsigned short table[128]={
++        [0x00]=0x29,[0x01]=0x02,[0x02]=0x03,[0x03]=0x04,[0x04]=0x05,[0x05]=0x06,[0x06]=0x07,[0x07]=0x08,
++        [0x08]=0x09,[0x09]=0x0a,[0x0a]=0x0b,[0x0b]=0x0c,[0x0c]=0x0d,[0x0d]=0x2b,[0x0f]=0x52,
++        [0x10]=0x10,[0x11]=0x11,[0x12]=0x12,[0x13]=0x13,[0x14]=0x14,[0x15]=0x15,[0x16]=0x16,[0x17]=0x17,
++        [0x18]=0x18,[0x19]=0x19,[0x1a]=0x1a,[0x1b]=0x1b,[0x1d]=0x4f,[0x1e]=0x50,[0x1f]=0x51,
++        [0x20]=0x1e,[0x21]=0x1f,[0x22]=0x20,[0x23]=0x21,[0x24]=0x22,[0x25]=0x23,[0x26]=0x24,[0x27]=0x25,
++        [0x28]=0x26,[0x29]=0x27,[0x2a]=0x28,[0x2b]=0x2b,[0x2d]=0x4b,[0x2e]=0x4c,[0x2f]=0x4d,
++        [0x30]=0x56,[0x31]=0x2c,[0x32]=0x2d,[0x33]=0x2e,[0x34]=0x2f,[0x35]=0x30,[0x36]=0x31,[0x37]=0x32,
++        [0x38]=0x33,[0x39]=0x34,[0x3a]=0x35,[0x3c]=0x53,[0x3d]=0x47,[0x3e]=0x48,[0x3f]=0x49,
++        [0x40]=0x39,[0x41]=0x0e,[0x42]=0x0f,[0x43]=0xe01c,[0x44]=0x1c,[0x45]=0x01,[0x46]=0xe053,[0x47]=0xe052,
++        [0x48]=0xe049,[0x49]=0xe051,[0x4a]=0x4a,[0x4b]=0x57,[0x4c]=0xe048,[0x4d]=0xe050,[0x4e]=0xe04d,[0x4f]=0xe04b,
++        [0x50]=0x3b,[0x51]=0x3c,[0x52]=0x3d,[0x53]=0x3e,[0x54]=0x3f,[0x55]=0x40,[0x56]=0x41,[0x57]=0x42,
++        [0x58]=0x43,[0x59]=0x44,[0x5c]=0xe035,[0x5d]=0x37,[0x5e]=0x4e,
++        [0x60]=0x2a,[0x61]=0x36,[0x62]=0x3a,[0x63]=0x1d,[0x64]=0x38,[0x65]=0xe038,[0x66]=0xe05b,[0x67]=0xe05c,
++        [0x6b]=0x46,[0x6c]=0xe037,[0x6d]=0x45,[0x6f]=0x58,[0x70]=0xe047,[0x71]=0xe04f
++    };
++    unsigned code=raw&0x7f,value;
++    if(raw>255 || !(value=table[code]))return 0;
++    *scan=value;
++    /* Pinned server distinguishes right Shift with EXTENDEDKEY, then removes
++     * its extended bit from the final legacy Shift lparam. */
++    *flags=((value&0xff00)==0xe000 || code==0x61?1u:0u)|(raw&0x80?2u:0u);
++    return 1;
++}
++#endif
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index d0a2dce0..a9040b6d 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1006,6 +1006,7 @@ static BOOL load_desktop_driver( HWND hwnd )
+  */
+ 
+ #ifdef WINE_AROS_GUEST
++#include "aros/input.h"
+ extern unsigned int __wine_aros_server_packet( void *packet );
+ /* Owned software surfaces use copied packets only. No GDI pointer crosses
+  * into Native AROS; a full upload is committed before presentation. */
+@@ -1128,12 +1129,58 @@ static void aros_WindowPosChanged( HWND hwnd, HWND after, HWND owner, UINT flags
+     UINT64 packet[32] = {31, 3, HandleToULong(hwnd)};
+     __wine_aros_server_packet( packet );
+ }
++static BOOL aros_ProcessEvents( DWORD mask )
++{
++    struct user_thread_info *info = get_user_thread_info();
++    UINT64 packet[32];NTSTATUS status = 0;
++    BOOL drained = FALSE;
++    (void)mask;
++    if (info->aros_processing_events) return FALSE;
++    info->aros_processing_events = TRUE;
++    for (unsigned count = 0; count < 1024; ++count)
++    {
++        UINT64 serial, kind, code;
++        HWND hwnd;
++        memset( packet, 0, sizeof(packet) );packet[0] = 31;packet[1] = 10;
++        if ((status = __wine_aros_server_packet( packet ))) break;
++        if (!(serial = packet[1])) { drained = TRUE;break; }
++        hwnd = ULongToHandle( (ULONG)packet[2] );kind = packet[3];code = packet[4] & 0xffffffff;
++        if (packet[2] > 0xffffffff) { status = STATUS_INVALID_PARAMETER;break; }
++        if (kind == 1) /* Native activation; Wine owns activation/focus callbacks. */
++        {
++            if (!set_foreground_window( hwnd, FALSE, TRUE )) { status = STATUS_UNSUCCESSFUL;break; }
++        }
++        else if (kind == 5)
++        {
++            INPUT input = {0};unsigned scan, flags;
++            if (!aros_raw_key( code, &scan, &flags )) { status = STATUS_NOT_SUPPORTED;break; }
++            input.type = INPUT_KEYBOARD;input.ki.wScan = scan;
++            input.ki.dwFlags = KEYEVENTF_SCANCODE | flags;
++            input.ki.time = (DWORD)(packet[6] / 1000);
++            if ((status = send_hardware_message( hwnd, 0, &input, 0 ))) break;
++        }
++        else { status = STATUS_NOT_SUPPORTED;break; }
++        memset( packet, 0, sizeof(packet) );packet[0] = 31;packet[1] = 11;
++        packet[2] = HandleToULong(hwnd);packet[3] = serial;
++        if ((status = __wine_aros_server_packet( packet ))) break;
++    }
++    info->aros_processing_events = FALSE;
++    if (status)
++    {
++        ERR( "Native AROS input delivery failed, status %#lx\n", status );
++        /* A failed handoff must not be acknowledged, silently discarded or
++         * retried as a duplicate Windows key. Leave evidence and fail explicitly. */
++        RtlRaiseStatus( status );
++    }
++    return drained;
++}
+ static const struct user_driver_funcs aros_user_driver =
+ {
+     .pCreateWindow = aros_CreateWindow,
+     .pCreateWindowSurface = aros_CreateWindowSurface,
+     .pDestroyWindow = aros_DestroyWindow,
+     .pWindowPosChanged = aros_WindowPosChanged,
++    .pProcessEvents = aros_ProcessEvents,
+ };
+ #endif
+ 
+diff --git a/dlls/win32u/ntuser_private.h b/dlls/win32u/ntuser_private.h
+index ec6cf02f..9d37e7f6 100644
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -128,6 +128,9 @@ struct user_thread_info
+     DWORD                         clipping_reset;         /* time when clipping was last reset */
+     struct session_thread_data   *session_data;           /* shared session thread data */
+     struct mouse_tracking_info   *mouse_tracking_info;    /* NtUserTrackMouseEvent handling */
++#ifdef WINE_AROS_GUEST
++    BOOL                          aros_processing_events;  /* Native consumer recursion guard */
++#endif
+ };
+ 
+ C_ASSERT( sizeof(struct user_thread_info) <= sizeof(((TEB *)0)->Win32ClientInfo) );
+-- 
+2.54.0 (Apple Git-157)
+

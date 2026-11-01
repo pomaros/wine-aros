@@ -93,3 +93,4 @@
 0092-ntdll-aros-foreground-input.patch
 0093-ntdll-aros-keyboard-state.patch
 0094-ntdll-aros-keyboard-hardware.patch
+0095-win32u-aros-native-keyboard-consumer.patch

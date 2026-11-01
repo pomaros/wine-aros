@@ -3,6 +3,17 @@
 
 # Journal
 
+## 2026-11-01 — Native keyboard consumer reaches EDIT
+
+Candidate88387a4 /patch95 adds pProcessEvents, guarded Native FIFO consumption
+and physical scan mapping. Mapper HOST/Windows syntax, frontend objects/link and
+full95-patch replay tree equality pass. Independent AROS/QEMU observation records
+one real physical A as keydown/up/char and EDIT text "aWine on AROS". Activation
+required genuine Wine ole32/combase/rpcrt4/coml2, previously absent from the image;
+no COM substitute or kernel workaround. Broader input and clean editor lifecycle
+remain outside this proof. Strict W-CON regression with the new frontend PASS_COHERENT_AROS,exit0 and
+zero domain resources; evidence owned by wincompat-aros.
+
 ## 2026-11-01 — Legacy hardware keyboard server path
 
 Candidate6037dc8 /patch94 implements keyboard121/get122 MSG_HARDWARE/accept124.

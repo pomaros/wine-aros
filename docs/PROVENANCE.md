@@ -990,3 +990,17 @@ No hook/raw-input registration, server repeat timer, mouse/pointer or input-grou
 attachment claim. Native driver consumption and public message dispatch are
 separate integration work. Runtime evidence belongs to wincompat-aros; upstream
 has not been modified or submitted to.
+
+## Native keyboard consumer (patch95)
+
+Original Wine-specific backend by John Knipper, LGPL-2.1-or-later, against
+pinned Wine11.0. The physical Amiga raw-position table maps to PC set1 scan
+codes, preserving make/break and extended distinctions; Wine's own keyboard
+tables produce characters. Win32u pProcessEvents drains the copied Native FIFO,
+uses genuine foreground/hardware-message paths, and acknowledges only after
+successful delivery. A per-thread guard prevents reentrant draining. Unsupported
+events fail explicitly. HOST sanitizer/Windows syntax checks cover mapping;
+full95-patch replay compares the entire Git tree. One physical A reaches EDIT
+under AROS/QEMU after genuine imm32 delayed COM dependencies are staged.
+No mouse, deactivation, full keyboard layout or clean GUI lifecycle claim.
+Runtime evidence belongs to wincompat-aros. No upstream submission.

@@ -60,6 +60,8 @@ See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [NT object namespace](docs/AROS-NAMESPACE.md),
 [process image information](docs/AROS-IMAGE-INFO.md), and [journal](NOTES.md).
 
+The [native keyboard mapper check](tools/test-native-keyboard.py) verifies physical scan mapping on HOST and Windows syntax; runtime delivery evidence belongs to wincompat-aros.
+
 ## License
 
 Original standalone tooling and documentation use [MIT](LICENSE).
