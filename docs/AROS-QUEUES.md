@@ -57,3 +57,21 @@ last validation clears readiness. Queue retirement first destroys its thread's
 windows so their paint sources drain while the queue still exists. Queue manager
 lifetime installs/removes the desktop publication callback. This is native source
 ownership and wake signaling, separately from WM_PAINT message construction.
+
+
+## Cursor query and display count
+
+Request279 supports cursor handle queries/updates and signed display-count
+deltas on each independent native input owner. It reads position, clip and
+last-change from the retained desktop's owned shared_cursor payload. Cursor
+handles must resolve as genuine ICON-type USER objects; invalid/wrong-type
+values return ERROR_INVALID_CURSOR_HANDLE. Count overflow returns integer
+overflow without changing state. Desktop input migration resets the input
+payload; process/thread retirement frees the owning shared slot.
+
+Updates stage the entire input payload and publish before committing private
+state. Publication failure poisons the session; stopped-client cleanup continues
+retiring queues despite an earlier desktop publication failure, preserving the
+failed verdict while draining ownership. Position/clip flags are unsupported
+until real hardware-message ownership exists. Native cursor images and
+foreground cursor notification are separate from retained handle/count state.

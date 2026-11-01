@@ -806,3 +806,15 @@ is_orphan_window and protocol149. Independent native ownership rejects cycles
 and inherited orphan admission; NULL detaches without dropping parent lifetime.
 Cross-thread attach_thread_input remains explicitly unsupported. No external
 patch copied and no upstream submission.
+
+
+## Input cursor state
+
+Patch0077 is John Knipper's LGPL-2.1-or-later native backend extension. Contracts
+inspected in pinned server/queue.c set_cursor, update_desktop_cursor_handle and
+shared desktop/input protocol layouts. Independent native payload ownership
+supports query/handle/display-count only; position/clip message production and
+native images stay explicit pending work. HOST failure injection with LLDB
+identified an existing poisoned-session cleanup retry loop; teardown continues
+releasing ownership while retaining failure. No external patch imported or
+upstream submission.
