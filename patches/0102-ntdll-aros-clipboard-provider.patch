@@ -1,0 +1,165 @@
+From 59afac10fe506e2ca875387bbd4935fe313954b2 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 13:14:02 +0100
+Subject: [PATCH] ntdll: adapt immediate clipboard requests to shared Native
+ provider
+
+---
+ dlls/ntdll/aros/server_clipboard.c | 115 +++++++++++++++++++++++++++++
+ dlls/ntdll/aros/server_clipboard.h |  22 ++++++
+ 2 files changed, 137 insertions(+)
+ create mode 100644 dlls/ntdll/aros/server_clipboard.c
+ create mode 100644 dlls/ntdll/aros/server_clipboard.h
+
+diff --git a/dlls/ntdll/aros/server_clipboard.c b/dlls/ntdll/aros/server_clipboard.c
+new file mode 100644
+index 00000000..dc4634bb
+--- /dev/null
++++ b/dlls/ntdll/aros/server_clipboard.c
+@@ -0,0 +1,115 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "server_clipboard.h"
++/* Original MIT provider contract is supplied by wincompat-aros, not a second
++ * per-controller clipboard store. No AROS headers or guest pointers required. */
++#include "service.h"
++#include <string.h>
++#define INVALID 0xc000000du
++#define UNSUPPORTED 0xc00000bbu
++static uint32_t get32(const unsigned char *p)
++{return p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
++static void put32(unsigned char *p,uint32_t n)
++{for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(n>>(8*i));}
++static uint32_t status(uint32_t code)
++{
++    switch(code) {
++    case PC_OK:return 0;
++    case PC_BUSY:return 0xc000001eu;
++    case PC_NOT_OPEN:return 0xc001058au;
++    case PC_NO_MEMORY:return 0xc0000017u;
++    case PC_NOT_FOUND:return 0xc0000034u;
++    case PC_BUFFER_SMALL:return 0x80000005u;
++    case PC_LIMIT:return 0xc0000044u;
++    default:return INVALID;
++    }
++}
++static uint32_t call(struct wine_aros_clipboard *s,struct PomClipRequest *r,uint32_t op)
++{r->size=sizeof(*r);r->operation=op;r->client=s->client;return s->request(s->opaque,r);}
++static uint32_t owner(struct wine_aros_clipboard *s,struct PomClipRequest *r,uint32_t *out)
++{
++    *out=0;
++    return r->owner_window?s->window(s->opaque,r->owner_client,(uint32_t)r->owner_window,out):0;
++}
++int wine_aros_clipboard_init(struct wine_aros_clipboard *s,void *opaque,
++    uint32_t (*request)(void *,struct PomClipRequest *),
++    uint32_t (*window)(void *,uint64_t,uint32_t,uint32_t *))
++{
++    struct PomClipRequest r={0};
++    if(!s || s->client || !request || !window)return 0;
++    r.size=sizeof(r);r.operation=PC_ATTACH;
++    if(request(opaque,&r)!=PC_OK || !r.client)return 0;
++    s->opaque=opaque;s->request=request;s->window=window;s->client=r.client;return 1;
++}
++uint32_t wine_aros_clipboard_destroy(struct wine_aros_clipboard *s)
++{
++    struct PomClipRequest r={0};uint32_t result;
++    if(!s || !s->client || !s->request)return INVALID;
++    result=status(call(s,&r,PC_DETACH));
++    if(!result)memset(s,0,sizeof(*s));
++    return result;
++}
++uint32_t wine_aros_clipboard_execute(void *opaque,uint64_t channel,const unsigned char *req,size_t size,
++    unsigned char *reply,size_t capacity,size_t *written)
++{
++    struct wine_aros_clipboard *s=opaque;
++    struct PomClipRequest r={0};
++    uint32_t op,code=0,win=0;size_t returned=64;
++    if(!s || !s->client || !s->request || !s->window || !channel || !req || !reply || !written ||
++        size<64 || capacity<64 || size-64>UINT32_MAX || capacity-64>UINT32_MAX ||
++        get32(req+4)!=size-64 || get32(req+8)!=capacity-64)return INVALID;
++    op=get32(req);if(op<207 || op>218)return UNSUPPORTED;
++    memset(reply,0,64);r.thread=channel;
++    if(op!=210 && size!=64){code=INVALID;goto done;}
++    switch(op) {
++    case 207:
++        win=get32(req+12);
++        if(win && (code=s->window(s->opaque,s->client,win,&win)))break;
++        /* Resolve owner before changing lock ownership, so a foreign HWND
++         * mapping failure cannot leave behind a successful hidden open. */
++        code=status(call(s,&r,PC_QUERY));if(code)break;
++        code=owner(s,&r,&win);if(code)break;
++        put32(reply+8,win);r.window=get32(req+12);
++        code=status(call(s,&r,PC_OPEN));break;
++    case 208:
++        code=status(call(s,&r,PC_CLOSE));
++        if(!code){code=owner(s,&r,&win);put32(reply+12,win);}break;
++    case 209:
++        code=status(call(s,&r,PC_EMPTY));break;
++    case 210:
++        /* Immediate copied formats only. Locale synthesis, delayed rendering
++         * and conversion are separate work; never manufacture empty success. */
++        if(!get32(req+12)){code=0xc001058au;break;}
++        if(size==64){code=UNSUPPORTED;break;}
++        r.format=get32(req+12);r.bytes=(void *)(req+64);r.length=(uint32_t)(size-64);
++        code=status(call(s,&r,PC_PUT));put32(reply+8,(uint32_t)r.format_sequence);break;
++    case 211:
++        r.format=get32(req+12);r.bytes=reply+64;r.capacity=(uint32_t)(capacity-64);
++        code=status(call(s,&r,PC_GET));
++        put32(reply+16,(uint32_t)r.format_sequence);put32(reply+20,r.length);
++        if(!code || code==0x80000005u) {
++            uint32_t mapped=owner(s,&r,&win);put32(reply+12,win);
++            if(mapped){code=mapped;break;}
++            if(get32(req+20) && get32(req+24)==(uint32_t)r.format_sequence)code=0;
++            else if(!code)returned+=r.length;
++        }
++        break;
++    case 212:
++        r.format=get32(req+12);r.bytes=reply+64;r.capacity=(uint32_t)(capacity-64);
++        code=status(call(s,&r,PC_FORMATS));put32(reply+8,r.length);
++        if(code==0x80000005u)code=0xc0000023u;
++        if(!code && !r.format)returned+=r.length*4;
++        break;
++    case 213:
++        r.format=get32(req+12);code=status(call(s,&r,PC_ENUM));put32(reply+8,r.format);break;
++    case 215:
++        code=status(call(s,&r,PC_QUERY));if(code)break;
++        if(r.open_window)code=s->window(s->opaque,r.open_client,(uint32_t)r.open_window,&win);
++        if(code)break;put32(reply+8,win);
++        code=owner(s,&r,&win);put32(reply+12,win);put32(reply+20,(uint32_t)r.sequence);break;
++    default:
++        code=UNSUPPORTED;
++    }
++ done:
++    put32(reply,code);put32(reply+4,(uint32_t)(returned-64));*written=returned;return 0;
++}
+diff --git a/dlls/ntdll/aros/server_clipboard.h b/dlls/ntdll/aros/server_clipboard.h
+new file mode 100644
+index 00000000..a108b144
+--- /dev/null
++++ b/dlls/ntdll/aros/server_clipboard.h
+@@ -0,0 +1,22 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SERVER_CLIPBOARD_H
++#define WINE_AROS_SERVER_CLIPBOARD_H
++#include <stdint.h>
++#include <stddef.h>
++struct PomClipRequest;
++struct wine_aros_clipboard {
++    void *opaque;
++    uint32_t (*request)(void *, struct PomClipRequest *);
++    /* Qualify every HWND by its service client namespace. Refuse unmapped
++     * foreign owners rather than returning an aliased numeric handle. */
++    uint32_t (*window)(void *, uint64_t, uint32_t, uint32_t *);
++    uint64_t client;
++};
++int wine_aros_clipboard_init(struct wine_aros_clipboard *, void *,
++    uint32_t (*)(void *, struct PomClipRequest *),
++    uint32_t (*)(void *, uint64_t, uint32_t, uint32_t *));
++uint32_t wine_aros_clipboard_destroy(struct wine_aros_clipboard *);
++uint32_t wine_aros_clipboard_execute(void *, uint64_t, const unsigned char *, size_t,
++    unsigned char *, size_t, size_t *);
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

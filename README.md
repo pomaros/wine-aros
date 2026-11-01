@@ -18,6 +18,12 @@ live in wincompat-aros. Read them before adding build or runtime code.
 
 The [shared-clock test tool](tools/test-kuser.py) checks atomic publication on HOST, pinned Windows layout and optional AROS compilation; runtime evidence lives in [wincompat-aros](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/kuser-evidence.json).
 
+The copied [clipboard adapter](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-protocol-evidence.json)
+executes against the Native resident service in a QEMU protocol gate. It is not
+yet wired into the Windows application coordinator; real EDIT copy/paste remains
+unqualified. The provider contract is supplied by wincompat-aros, not duplicated
+in the Wine source tree.
+
 ## Ownership
 
 - Wine host backend, loader, exception, server and desktop integration patches

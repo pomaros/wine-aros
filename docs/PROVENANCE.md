@@ -1068,3 +1068,20 @@ WM_MOUSEMOVE removed by retire_window_messages during actual dialog teardown.
 HOST queue/layout/AROS checks and full101-patch replay pass. Win32u frontend
 sources remain identical to patch100; its DLL is reused with explicit identity.
 No upstream submission.
+
+## Shared Native clipboard adapter
+
+Patch102 adds original John Knipper LGPL-2.1-or-later code against the pinned
+Wine11.0 baseline. `server/clipboard.c` and `dlls/win32u/clipboard.c` supply
+protocol/semantic references; no Wine body is copied into the MIT provider.
+The adapter consumes the separately maintained MIT `service.h` contract from
+wincompat-aros. It owns no per-controller clipboard data. Immediate formats,
+qualified HWND callbacks, thread-bound ownership, bounded copied replies and
+explicit unsupported features are tested by the Native protocol gate.
+
+Full102-patch replay has an identical tree to the candidate. Actual adapter
+execution against the resident AROS library is recorded in
+[the protocol evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-protocol-evidence.json).
+WineProcess wiring, real Windows copy/paste, synthesis, notifications and Native
+clipboard synchronization are separate work. Upstream disposition: private
+PomAROS downstream, not submitted externally.
