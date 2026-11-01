@@ -1039,3 +1039,13 @@ external source body imported, no external upstream submission. HOST sanitized
 desktop and queue regressions, Windows layout checks, AROS object compilation
 and full98-patch replay pass. Physical mouse delivery remains unqualified;
 [program evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/mouse-cursor-evidence.json).
+
+## AROS legacy mouse hardware ownership
+
+Patch0099 extends the existing native queue with owned legacy mouse records,
+source identity, cursor/button publication, filtering, acceptance and target
+destruction cleanup. John Knipper, LGPL-2.1-or-later against locked Wine11.0;
+upstream queue/input structures guide semantics without importing an external
+source body. Sanitized HOST checks include24 publication failures and mixed
+keyboard/mouse records; pinned layouts, AROS objects and full99 replay pass.
+Physical driver delivery remains a separate gate. No upstream submission.

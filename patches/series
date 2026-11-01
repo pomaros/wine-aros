@@ -97,3 +97,4 @@
 0096-win32u-aros-native-desktop-sentinel.patch
 0097-ntdll-aros-query-file-attributes.patch
 0098-ntdll-aros-cursor-position.patch
+0099-ntdll-aros-mouse-hardware.patch

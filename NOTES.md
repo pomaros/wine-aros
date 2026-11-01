@@ -3,6 +3,19 @@
 
 # Journal
 
+## 2026-11-01 — Legacy mouse hardware queue and keyboard regression
+
+Candidate00d67d0 /patch99 adds ordered move/button hardware records with genuine
+mouse source, stable acceptance IDs, distinct queue bits and supplied-window
+targeting instead of keyboard focus. Cursor/button/input/wake publications are
+fail-stop; staged allocation precedes them. Window destruction retires its mouse
+records. HOST sanitized checks cover16 send-publication and8 acceptance failures,
+negative coordinates, extra-info, injected identity, mixed-key/mouse filters and
+destruction drain. Pinned layouts/AROS objects and full99 replay pass. Actual
+W-CON AROS/QEMU regression DIAGNOSTIC_PASS with2joined workers,68stdout bytes,
+exit0 and zero resources. Native mouse driver handoff and application pointer
+proof remain unexecuted; capture setter/wheel/relative/raw/hook paths are separate.
+
 ## 2026-11-01 — Owned desktop cursor producer
 
 Candidate dff3a97 /patch98 publishes signed cursor coordinates and wrapping

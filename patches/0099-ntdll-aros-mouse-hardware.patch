@@ -1,0 +1,294 @@
+From 00d67d08de8494138a44239a43d485e289c7ff85 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 12:04:26 +0100
+Subject: [PATCH] ntdll: own legacy mouse hardware messages in AROS queues
+
+---
+ dlls/ntdll/aros/server_queue.c       | 104 +++++++++++++++++++++------
+ dlls/ntdll/aros/tests/server_queue.c |  54 +++++++++++++-
+ 2 files changed, 134 insertions(+), 24 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_queue.c b/dlls/ntdll/aros/server_queue.c
+index 12735aec..369feeb2 100644
+--- a/dlls/ntdll/aros/server_queue.c
++++ b/dlls/ntdll/aros/server_queue.c
+@@ -16,9 +16,9 @@ struct posted_message {
+     size_t length;
+     unsigned char data[];
+ };
+-struct keyboard_message {
+-    struct keyboard_message *next;
+-    uint32_t win,msg,vkey,lparam,x,y,time,id,flags,origin;
++struct hardware_message {
++    struct hardware_message *next;
++    uint32_t win,msg,vkey,lparam,x,y,time,id,flags,origin,mouse,button,up;
+     uint64_t info;
+ };
+ struct wine_aros_queue {
+@@ -30,13 +30,14 @@ struct wine_aros_queue {
+     uint64_t channel,tid;
+     unsigned refs,active,paint_count,driver_source,driver_ready;
+     struct posted_message *posted,**tail;
+-    struct keyboard_message *keyboard,**keyboard_tail;
++    struct hardware_message *hardware,**hardware_tail;
+     unsigned hotkeys,quit;
+     uint32_t exit_code;
+     int32_t caret_hide,caret_state;
+     unsigned char payload[QUEUE_BYTES],input_payload[INPUT_BYTES],desktop_keys[256];
+ };
+ static void hardware_forget(struct wine_aros_queue *);
++static uint32_t hardware_remove(struct wine_aros_queue *,struct hardware_message *,int);
+ static uint32_t keyboard_sync(struct wine_aros_queue *);
+ static uint32_t hardware_get(struct wine_aros_queue *,const unsigned char *,unsigned char *,size_t,size_t *,unsigned char *,int *);
+ static uint32_t retire_window_messages(void *,uint64_t,uint32_t);
+@@ -80,7 +81,7 @@ static uint32_t create(struct wine_aros_queues *s,uint64_t channel,struct wine_a
+     uint64_t now;uint32_t status=timestamp(s,&now);if(status)return status;
+     q=calloc(1,sizeof(*q));if(!q)return NO_MEMORY;
+     q->owner=s;q->refs=1;q->channel=channel;q->tid=wine_aros_thread_id(t);
+-    q->tail=&q->posted;q->keyboard_tail=&q->keyboard;q->caret_hide=1;
++    q->tail=&q->posted;q->hardware_tail=&q->hardware;q->caret_hide=1;
+     status=wine_aros_desktop_current(s->desktops,channel,&q->desktop);
+     if(!status) {
+         unsigned char keyboard[264];if(!wine_aros_desktop_keyboard(q->desktop,keyboard))status=0xc0000001u;
+@@ -231,6 +232,9 @@ static uint32_t retire_window_messages(void *opaque,uint64_t channel,uint32_t wi
+         if(m->msg==0x312)--q->hotkeys;
+         *link=m->next;if(!*link)q->tail=link;free_posted(q,m);removed=1;
+     }
++    for(struct hardware_message *m=q->hardware,*next;m;m=next) {
++        next=m->next;if(m->mouse && m->win==win){uint32_t status=hardware_remove(q,m,0);if(status)return status;}
++    }
+     if(!removed)return 0;
+     unsigned char data[QUEUE_BYTES];memcpy(data,q->payload,sizeof(data));
+     clear_posted_bits(data,q->posted || q->quit,q->hotkeys);return queue_publish(q,data);
+@@ -297,7 +301,7 @@ static uint32_t get_message(struct wine_aros_queue *q,const unsigned char *req,u
+         put(reply+12,0x12);put64(reply+16,(uint64_t)(int64_t)(int32_t)q->exit_code);put(reply+32,6);
+         put(reply+36,x);put(reply+40,y);put(reply+44,time);if(flags&1)q->quit=0;return 0;
+     }
+-    if(filter&1) {
++    if(filter&7) {
+         int found=0;status=hardware_get(q,req,reply,capacity,extra,data,&found);
+         if(status || found)return status;
+         memcpy(data,q->payload,sizeof(data));
+@@ -376,7 +380,7 @@ static struct wine_aros_queue *foreground(struct wine_aros_queues *s,struct wine
+         if(q->active && q->desktop==d && get(q->input_payload))return q;
+     return NULL;
+ }
+-/* Legacy keyboard hardware only: raw-input registration, hooks, pointer and
++/* Legacy keyboard/mouse hardware: raw-input registration, hooks, wheel and
+  * server repeat timers are separate capabilities. The genuine wire/source
+  * identity and accept path are preserved; nothing is posted as WM_CHAR. */
+ static void key_byte(unsigned char *keys,unsigned key,unsigned down)
+@@ -393,35 +397,86 @@ static void update_keyboard(unsigned char *keys,unsigned key,unsigned up,unsigne
+ }
+ static void hardware_forget(struct wine_aros_queue *q)
+ {
+-    while(q->keyboard){struct keyboard_message *m=q->keyboard;q->keyboard=m->next;free(m);--q->owner->hardware_messages;++q->owner->hardware_discarded;}
+-    q->keyboard_tail=&q->keyboard;
++    while(q->hardware){struct hardware_message *m=q->hardware;q->hardware=m->next;free(m);--q->owner->hardware_messages;++q->owner->hardware_discarded;}
++    q->hardware_tail=&q->hardware;
+ }
+-static uint32_t hardware_remove(struct wine_aros_queue *q,struct keyboard_message *m,int accepted)
++static uint32_t hardware_remove(struct wine_aros_queue *q,struct hardware_message *m,int accepted)
+ {
+-    struct keyboard_message **link=&q->keyboard;while(*link && *link!=m)link=&(*link)->next;
++    struct hardware_message **link=&q->hardware;while(*link && *link!=m)link=&(*link)->next;
+     if(!*link)return 0;
+     uint32_t status;
+-    if(q->keyboard==m && !m->next) {
++    if(q->hardware==m && !m->next) {
+         unsigned char queue[QUEUE_BYTES],input[INPUT_BYTES];memcpy(queue,q->payload,sizeof(queue));
+-        put(queue+12,get(queue+12)&~1u);put(queue+20,get(queue+20)&~1u);
++        put(queue+12,get(queue+12)&~7u);put(queue+20,get(queue+20)&~7u);
+         status=queue_publish(q,queue);if(status)return status;
+         memcpy(input,q->input_payload,sizeof(input));put(input+308,0);
+         status=publish_input(q,input,q->caret_hide,q->caret_state);if(status)return status;
+         status=keyboard_sync(q);if(status)return status;
+     }
+     unsigned char input[INPUT_BYTES];memcpy(input,q->input_payload,sizeof(input));
+-    update_keyboard(input+52,m->vkey,m->msg==0x101 || m->msg==0x105,0);
++    if(!m->mouse || m->button)update_keyboard(input+52,m->mouse?m->button:m->vkey,m->mouse?m->up:(m->msg==0x101 || m->msg==0x105),0);
+     status=publish_input(q,input,q->caret_hide,q->caret_state);if(status)return status;
+-    *link=m->next;if(!*link)q->keyboard_tail=link;free(m);--q->owner->hardware_messages;
++    if(q->hardware!=m || m->next) {
++        unsigned remaining=0;for(struct hardware_message *n=q->hardware;n;n=n->next)if(n!=m)
++            remaining|=n->mouse?(n->msg==0x200?2u:4u):1u;
++        unsigned char data[QUEUE_BYTES];memcpy(data,q->payload,sizeof(data));
++        unsigned old=get(data+12),bits=(old&~7u)|remaining;
++        if(old!=bits){put(data+12,bits);put(data+20,(get(data+20)&~7u)|remaining);status=queue_publish(q,data);if(status)return status;}
++    }
++    *link=m->next;if(!*link)q->hardware_tail=link;free(m);--q->owner->hardware_messages;
+     if(accepted)++q->owner->hardware_accepted;else ++q->owner->hardware_discarded;return 0;
+ }
+ static uint32_t hardware_accept(struct wine_aros_queue *q,uint32_t id)
+ {
+-    struct keyboard_message *m=q->keyboard;while(m && m->id!=id)m=m->next;
++    struct hardware_message *m=q->hardware;while(m && m->id!=id)m=m->next;
+     return m?hardware_remove(q,m,1):0;
+ }
++/* Legacy mouse records share hardware ordering/accept IDs with keys. The
++ * native driver supplies desktop pixels and the actual owning top-level HWND;
++ * Wine performs child hit testing. Unsupported wheel/raw/hook input is refused. */
++static uint32_t mouse_send(struct wine_aros_queues *s,struct wine_aros_queue *caller,const unsigned char *req,unsigned char *reply)
++{
++    unsigned flags=get(req+32),origin=get(req+56),win=get(req+12);
++    if((origin&~1u) || (flags&~0x807fu) || !(flags&0x7f) || get(req+28) || !win)return UNSUPPORTED;
++    if((flags&1) && !(flags&0x8000))return UNSUPPORTED;
++    struct wine_aros_root_info info;struct wine_aros_thread_info ti;
++    if(!wine_aros_desktop_root_info(s->desktops,win,&info) || !info.tid)return BAD_HANDLE;
++    struct wine_aros_thread *thread=wine_aros_thread_by_id(s->desktops->threads,info.tid);
++    if(!thread || !wine_aros_thread_snapshot(thread,&ti) || ti.exited)return BAD_HANDLE;
++    struct wine_aros_queue *target=find(s,ti.channel);
++    if(!target || target->desktop!=caller->desktop)return 0xc0000022u;
++    unsigned char cursor[28],keys[264];
++    if(!wine_aros_desktop_cursor(caller->desktop,cursor) || !wine_aros_desktop_keyboard(caller->desktop,keys))return UNSUPPORTED;
++    memcpy(reply+12,cursor,8);memcpy(reply+20,cursor,8);
++    uint32_t x=flags&1?get(req+20):get(cursor),y=flags&1?get(req+24):get(cursor+4),time=get(req+36);
++    if(!time){uint64_t now=s->clock_us(s->clock_opaque);if(now==UINT64_MAX)return UNSUPPORTED;time=(uint32_t)(now/1000);}
++    static const unsigned messages[]={0x200,0x201,0x202,0x204,0x205,0x207,0x208};
++    static const unsigned buttons[]={0,1,1,2,2,4,4};
++    struct hardware_message *head=NULL,**tail=&head;unsigned count=0,bits=0;
++    for(unsigned i=0;i<7;++i)if(flags&(1u<<i)) {
++        if(s->hardware_messages+count>=4096)goto exhausted;
++        struct hardware_message *m=calloc(1,sizeof(*m));if(!m)goto exhausted;
++        m->mouse=1;m->win=info.handle;m->msg=messages[i];m->button=buttons[i];m->up=i && !(i&1);
++        if(m->button)update_keyboard(keys,m->button,m->up,1);
++        m->vkey=((keys[1]&0x80)?1:0)|((keys[2]&0x80)?2:0)|((keys[0x10]&0x80)?4:0)|((keys[0x11]&0x80)?8:0)|((keys[4]&0x80)?16:0);
++        m->x=x;m->y=y;m->time=time;m->flags=origin?1:0;m->origin=origin?2:1;m->info=get64(req+40);
++        *tail=m;tail=&m->next;++count;bits|=i?4u:2u;
++    }
++    uint32_t status=wine_aros_desktop_cursor_position(caller->desktop,(int32_t)x,(int32_t)y,time);
++    if(!status)status=wine_aros_desktop_keyboard_set(caller->desktop,keys,256);
++    unsigned char input[INPUT_BYTES],queue[QUEUE_BYTES];memcpy(input,target->input_payload,sizeof(input));put(input+308,1);
++    if(!status)status=publish_input(target,input,target->caret_hide,target->caret_state);
++    memcpy(queue,target->payload,sizeof(queue));put(queue+12,get(queue+12)|bits);put(queue+20,get(queue+20)|bits);
++    if(!status)status=queue_publish(target,queue);
++    if(status){if(store(s)->poisoned)s->failed=1;while(head){struct hardware_message *next=head->next;free(head);head=next;}return status;}
++    *target->hardware_tail=head;target->hardware_tail=tail;s->hardware_messages+=count;s->hardware_enqueued+=count;
++    put(reply+20,x);put(reply+24,y);return 0;
++exhausted:
++    while(head){struct hardware_message *next=head->next;free(head);head=next;}return NO_MEMORY;
++}
+ static uint32_t hardware_send(struct wine_aros_queues *s,struct wine_aros_queue *caller,const unsigned char *req,unsigned char *reply)
+ {
++    if(!get(req+16))return mouse_send(s,caller,req,reply);
+     if(get(req+16)!=1 || (get(req+56)&~1u) || (get(req+24)&~7u))return UNSUPPORTED;
+     struct wine_aros_queue *target=NULL;uint32_t win=get(req+12);
+     if(win) {
+@@ -433,7 +488,7 @@ static uint32_t hardware_send(struct wine_aros_queues *s,struct wine_aros_queue
+         if(!target || target->desktop!=caller->desktop)return 0xc0000022u;
+     } else target=foreground(s,caller->desktop);
+     if(s->hardware_messages>=4096)return NO_MEMORY;
+-    struct keyboard_message *m=calloc(1,sizeof(*m));if(!m)return NO_MEMORY;
++    struct hardware_message *m=calloc(1,sizeof(*m));if(!m)return NO_MEMORY;
+     unsigned char keys[264],cursor[28];uint32_t status=0;
+     if(!wine_aros_desktop_keyboard(caller->desktop,keys) || !wine_aros_desktop_cursor(caller->desktop,cursor)){free(m);return UNSUPPORTED;}
+     memcpy(reply+12,cursor,8);memcpy(reply+20,cursor,8);
+@@ -479,16 +534,19 @@ static uint32_t hardware_send(struct wine_aros_queues *s,struct wine_aros_queue
+     status=publish_input(target,input,target->caret_hide,target->caret_state);if(status){free(m);return status;}
+     memcpy(queue,target->payload,sizeof(queue));put(queue+12,get(queue+12)|1);put(queue+20,get(queue+20)|1);
+     status=queue_publish(target,queue);if(status){free(m);return status;}
+-    *target->keyboard_tail=m;target->keyboard_tail=&m->next;++s->hardware_messages;++s->hardware_enqueued;return 0;
++    *target->hardware_tail=m;target->hardware_tail=&m->next;++s->hardware_messages;++s->hardware_enqueued;return 0;
+ }
+ static uint32_t hardware_get(struct wine_aros_queue *q,const unsigned char *req,unsigned char *reply,size_t capacity,size_t *extra,unsigned char *queue,int *found)
+ {
+ restart:;
+-    struct keyboard_message *m=q->keyboard;uint32_t after=get(req+28);
+-    if(after){while(m && m->id!=after)m=m->next;if(m)m=m->next;else m=q->keyboard;}
++    struct hardware_message *m=q->hardware;uint32_t after=get(req+28);
++    if(after){while(m && m->id!=after)m=m->next;if(m)m=m->next;else m=q->hardware;}
+     for(;m;m=m->next) {
+-        uint32_t win=get(q->input_payload+8),msg=m->msg;
+-        if(!win){win=get(q->input_payload+4);if(msg<0x104)msg+=4;}
++        uint32_t win=m->mouse?get(q->input_payload+12):get(q->input_payload+8),msg=m->msg;
++        if(m->mouse){if(!win)win=m->win;struct wine_aros_root_info existing;if(!wine_aros_desktop_root_info(q->owner->desktops,win,&existing))win=0;}
++        else if(!win){win=get(q->input_payload+4);if(msg<0x104)msg+=4;}
++        unsigned filter_bits=get(req+12)>>16,bit=m->mouse?(msg==0x200?2u:4u):1u;
++        if(filter_bits && !(filter_bits&bit))continue;
+         if(!win) {
+             uint32_t status=hardware_remove(q,m,0);if(status)return status;
+             if(queue!=q->payload)memcpy(queue,q->payload,QUEUE_BYTES);
+@@ -504,7 +562,7 @@ restart:;
+         if(!m->id){if(q->owner->next_hardware_id==UINT32_MAX)return NO_MEMORY;m->id=++q->owner->next_hardware_id;}
+         put(reply+8,win);put(reply+12,msg);put64(reply+16,m->vkey);put64(reply+24,m->lparam);
+         put(reply+32,7);put(reply+36,m->x);put(reply+40,m->y);put(reply+44,m->time);
+-        memset(reply+64,0,48);put64(reply+64,m->info);put(reply+80,m->id);put(reply+84,m->flags);put(reply+88,1);put(reply+92,m->origin);
++        memset(reply+64,0,48);put64(reply+64,m->info);put(reply+80,m->id);put(reply+84,m->flags);put(reply+88,m->mouse?2:1);put(reply+92,m->origin);
+         *extra=48;return 0;
+     }
+     return 0;
+diff --git a/dlls/ntdll/aros/tests/server_queue.c b/dlls/ntdll/aros/tests/server_queue.c
+index 00729777..44d7e64a 100644
+--- a/dlls/ntdll/aros/tests/server_queue.c
++++ b/dlls/ntdll/aros/tests/server_queue.c
+@@ -228,6 +228,58 @@ static void take_key(struct wine_aros_queues *q,uint32_t window,uint32_t msg,uin
+     assert(get(out+8)==window && get(out+12)==msg && get64(out+16)==key && get64(out+24)==lp && get(out+84)==hook_flags);
+     assert(!qr(q,11,124,get(out+80),0,0,out));
+ }
++static uint32_t send_mouse(struct wine_aros_queues *q,uint32_t win,int32_t x,int32_t y,unsigned flags,unsigned data,unsigned origin)
++{
++    unsigned char req[64]={0},out[64];size_t written=0;
++    put(req,121);put(req+12,win);put(req+20,(uint32_t)x);put(req+24,(uint32_t)y);put(req+28,data);put(req+32,flags);put(req+36,4321);
++    put_64(req+40,UINT64_C(0xfedcba9876543210));put(req+56,origin);
++    assert(!wine_aros_queues_execute(q,11,req,64,out,64,&written) && written==64);return get(out);
++}
++static void mouse_checks(void)
++{
++    for(unsigned failure=0;failure<=24;++failure) {
++        struct fixture f;init(&f);register_roots(&f);unsigned char out[640];
++        uint32_t desktop=create(&f,"Mouse",out);assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,out));
++        struct wine_aros_queues q={0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
++        assert(!rpc(&f,0,11,144,1,0,0,0,NULL,out));uint32_t root=get(out+8);
++        assert(!window_request(&f,11,root,0,0x8001,0,out));uint32_t main=get(out+8);
++        assert(!window_request(&f,11,main,0,0x8001,0x40000000,out));uint32_t child=get(out+8);
++        assert(!qr(&q,11,193,child,0,0,out));assert(!qr(&q,11,194,main,0,0,out));
++        assert(!qr(&q,11,188,1,0,0,out));uint64_t input=get64(out+16);
++        if(failure && failure<=16) {
++            fail_at=writes+failure;assert(send_mouse(&q,main,-31,47,0x8007,0,0)==0xc0000001u);
++            assert(q.failed && f.shared.poisoned && !q.hardware_messages);fail_at=0;
++            assert(!wine_aros_queues_destroy(&q));finish(&f,0);continue;
++        }
++        assert(send_mouse(&q,main,1,2,1,0,0)==0xc00000bbu);
++        assert(send_mouse(&q,main,1,2,0x8801,0,0)==0xc00000bbu);
++        assert(send_mouse(&q,main,1,2,0x8001,1,0)==0xc00000bbu && !q.hardware_messages);
++        assert(!send_mouse(&q,main,-31,47,0x8007,0,1) && q.hardware_messages==3);
++        if(failure>16) {
++            assert(!get_key(&q,11,0,1,0,0,~0u,48,out));unsigned id=get(out+80);
++            fail_at=writes+failure-16;assert(qr(&q,11,124,id,0,0,out)==0xc0000001u && q.failed && f.shared.poisoned);
++            fail_at=0;assert(!wine_aros_queues_destroy(&q));finish(&f,0);continue;
++        }
++        for(unsigned i=0;i<3;++i) {
++            assert(!get_key(&q,11,0,1,0,0,~0u,48,out));
++            assert(get(out+8)==main && get(out+12)==0x200+i && get(out+36)==(uint32_t)-31 && get(out+40)==47 && get(out+44)==4321);
++            assert(get64(out+16)==(i==1?1u:0u) && !get64(out+24));
++            assert(get(out+88)==2 && get(out+92)==2 && get(out+84)==1 && get64(out+64)==UINT64_C(0xfedcba9876543210));
++            unsigned id=get(out+80);assert(id);assert(!qr(&q,11,124,id,0,0,out));
++            assert(!!(memory[input+16+52+1]&0x80)==(i==1));
++        }
++        assert(!q.hardware_messages && !get(memory+input+16+308));
++        assert(!qr(&q,11,279,0,0,0,out) && get(out+16)==(uint32_t)-31 && get(out+20)==47 && get(out+48)==4321);
++        assert(!send_key(&q,11,main,65,0x1e,0,0));assert(!send_mouse(&q,main,5,6,0x8001,0,0));
++        assert(!get_key(&q,11,0,1|(2u<<16),0,0,~0u,48,out) && get(out+12)==0x200);
++        assert(!qr(&q,11,124,get(out+80),0,0,out) && q.hardware_messages==1);
++        take_key(&q,child,0x100,65,0x1e0001,0);
++        assert(!send_mouse(&q,main,7,8,0x8007,0,0) && q.hardware_messages==3);
++        uint64_t discarded=q.hardware_discarded;
++        assert(!rpc(&f,0,11,143,main,0,0,0,NULL,out) && !q.hardware_messages && q.hardware_discarded==discarded+3);
++        assert(wine_aros_queues_destroy(&q));finish(&f,1);
++    }
++}
+ static void hardware_checks(void)
+ {
+     struct fixture f;unsigned char out[640];
+@@ -410,7 +462,7 @@ static void driver_checks(void)
+ }
+ int main(int argc,char **argv)
+ {
+-    assert(argc==2);nls_path=argv[1];hardware_checks();keyboard_checks();foreground_checks();driver_checks();focus_active_checks();caret_checks();message_checks();paint_delivery_checks();struct fixture f;init(&f);
++    assert(argc==2);nls_path=argv[1];mouse_checks();hardware_checks();keyboard_checks();foreground_checks();driver_checks();focus_active_checks();caret_checks();message_checks();paint_delivery_checks();struct fixture f;init(&f);
+     unsigned char out[640];uint32_t a=create(&f,"Default",out);assert(!rpc(&f,0,11,183,a,0,0,0,NULL,out));
+     struct wine_aros_queues q={0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
+     assert(!qr(&q,11,117,0,0,0,out) && !q.live);
+-- 
+2.54.0 (Apple Git-157)
+

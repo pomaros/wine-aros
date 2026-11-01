@@ -146,3 +146,25 @@ signaled while any internal source is pending, independently of public masks.
 Clearing driver readiness preserves public producers. poll_events/rearm reflects
 a still-ready registered native source instead of a Unix fd. This is driver
 notification, separate from MSG_HARDWARE construction/acceptance and key state.
+
+## Legacy mouse hardware records
+
+Keyboard and mouse share one ordered hardware list and one stable acceptance-ID
+namespace. A mouse producer supplies an actual owning HWND and desktop pixel
+coordinates, using internal absolute-movement semantics. Child hit testing stays
+in Wine. The queue chooses capture when present, otherwise the supplied HWND;
+keyboard focus is not a mouse target. An absent/dead owner or a foreign desktop
+is refused. Untargeted injection, relative motion, wheel, raw-input registration
+and hooks require separate providers.
+
+One producer request stages every admitted move/button record before publishing
+cursor, desktop button state, input lock and queue wake bits. Resource exhaustion
+occurs before publication. Partial publication poisons the session and frees
+staged records. Movement and button queue bits remain distinct from QS_KEY and
+are recomputed when mixed hardware is accepted. Peeking/filtering retains IDs
+and ownership; acceptance updates synchronized button state. Window destruction
+discards its mouse records, queue retirement drains all hardware.
+
+This server mechanism does not qualify the native driver event translation or
+physical pointer delivery. The Windows application and Native producer must be
+exercised together under the supervised QEMU profile.
