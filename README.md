@@ -89,3 +89,9 @@ Original standalone tooling and documentation use [MIT](LICENSE).
 Wine-derived patches retain upstream file licensing, generally LGPL-2.1-or-later;
 this repository's license does not relicense Wine. Record each imported patch's
 origin and license before including it.
+
+The position-v1 patch0120 preserves Wine placement flags and insert-after intent
+for supported Native front/back ordering. A fresh coherent paired GUI passes
+both overlap/uncover cases and zero-resource shutdown, with source-exact selected
+Wine rectangle assertions. Topmost/sibling ordering remains unsupported. Runtime
+and replay identities live in wincompat-aros desktop/wine-subset-evidence.json.

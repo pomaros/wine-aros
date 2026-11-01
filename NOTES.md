@@ -1344,3 +1344,17 @@ HOST packet admission/ledger fixtures and AROS object compilation pass; the
 three-patch series replays to the same tree, and replay worktree is cleaned.
 Full heap/process initialization, invalid-pointer exception conversion and
 file/two-Windows-thread console acceptance remain open.
+
+## Position-v1 native ordering
+
+Patch0120 sends WindowPosChanged flags/insert-after via copied action13/version1.
+Source abfbf7b builds46 objects and links1544exports; DLL SHA256
+b56d6385042f45c0b245d7da5215382cc686e49cc4ad7d36d23cb02284f1440f.
+Base tree matches verified119-patch treeb6a1a9f; applying patch120 through a fresh
+Git index yields source treec190abecb153326268bf2475996c7dfc92af1a00.
+Actual coherent paired GUI PASS218.9s, exact text/button pixels MATCH, both
+uncover comparisons0, six resizes, bidirectional clipboard/documents/sent/survivor
+and clean shutdown. Each instance runs36 source-exact Wine rectangle assertions
+before its GUI entry. Topmost/sibling Native insertion explicitly unsupported.
+Receipts and original failed run remain in wincompat-aros artifacts/w-position-vone-*
+and docs/desktop/wine-subset-evidence.json. No OS core/product pin changes.

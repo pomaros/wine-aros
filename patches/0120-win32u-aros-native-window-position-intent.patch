@@ -1,0 +1,33 @@
+From abfbf7bfd00ae3dc4ede164345c49229d1a1d598 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 20:53:01 +0100
+Subject: [PATCH] win32u: preserve native position flags and insert-after
+ intent
+
+---
+ dlls/win32u/driver.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 6bfc1f69..797d1c98 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1126,8 +1126,13 @@ static void aros_DestroyWindow( HWND hwnd )
+ static void aros_WindowPosChanged( HWND hwnd, HWND after, HWND owner, UINT flags,
+                                   const struct window_rects *rects, struct window_surface *surface )
+ {
+-    UINT64 packet[32] = {31, 3, HandleToULong(hwnd)};
+-    __wine_aros_server_packet( packet );
++    /* Position-v1 preserves Wine's depth intent. Legacy action3 is geometry
++     * only; using a distinct action prevents old peers from raising a window
++     * merely because a rectangle changed. Native code never receives pointers. */
++    UINT64 packet[32] = {31, 13, HandleToULong(hwnd), flags, HandleToULong(after), 1};
++    NTSTATUS status = __wine_aros_server_packet( packet );
++    if (status) WARN( "native position failed hwnd %p after %p flags %#x status %#lx\n",
++                      hwnd, after, flags, status );
+ }
+ static BOOL aros_ProcessEvents( DWORD mask )
+ {
+-- 
+2.54.0 (Apple Git-157)
+

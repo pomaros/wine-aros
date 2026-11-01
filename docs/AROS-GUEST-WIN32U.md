@@ -170,3 +170,11 @@ Unsupported kinds/codes remain unacknowledged and raise a status; readiness is
 acknowledged only after successful Wine hardware-message admission. Native
 subscriptions and source ownership belong to wincompat-aros. Cross-window
 deactivation and capture transitions require their own qualification.
+
+## Native position intent
+
+Patch0120 carries WindowPosChanged flags/insert-after through copied action13,
+version1. The MIT coordinator preserves SWP_NOZORDER and implements supported
+front/back intents. Unsupported topmost/sibling ordering returns an error logged
+by the driver; geometry-only action3 remains unchanged. The source-built GUI
+cohort, runtime results and limitations live in wincompat-aros desktop evidence.
