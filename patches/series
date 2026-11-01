@@ -83,3 +83,4 @@
 0082-win32u-aros-native-window-driver.patch
 0083-ntdll-aros-posted-messages.patch
 0084-ntdll-aros-layered-window-info.patch
+0085-ntdll-aros-update-regions-and-paint.patch

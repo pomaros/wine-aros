@@ -57,8 +57,8 @@ The desktop paint owner publishes QS_PAINT using actual pending region/internal
 paint counts. A count change with remaining owners reasserts changed bits; the
 last validation clears readiness. Queue retirement first destroys its thread's
 windows so their paint sources drain while the queue still exists. Queue manager
-lifetime installs/removes the desktop publication callback. This is native source
-ownership and wake signaling, separately from WM_PAINT message construction.
+lifetime installs/removes the desktop publication callback. WM_PAINT construction reads these native owners after posted/quit messages,
+retaining pending regions until update-region validation.
 
 
 ## Cursor query and display count
@@ -108,8 +108,11 @@ ownership. Counters reach zero before successful manager destruction.
 
 Queue publication precedes normal append/removal. Publication failure latches
 fail-stop before another client resumes; stopped-client cleanup still drains
-entries. A pending paint source is explicitly unsupported by get_message until
-WM_PAINT construction is implemented, rather than being reported idle. Native
-hardware, timer and synchronous sent-message delivery are outside this profile.
+entries. A matching paint request constructs MSG_POSTED/WM_PAINT from the native
+thread/desktop repaint selector. It preserves update regions on peek/removal;
+internal-only hints retire through the producer and clear stale wake state.
+Queue snapshots are committed before selection and refreshed after producer
+publication so stale bits cannot overwrite a retired owner. Native hardware,
+timer and synchronous sent-message delivery are outside this profile.
 Actual Windows and HOST results are scoped in
 [the posted-message evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/posted-message-evidence.json).

@@ -891,3 +891,14 @@ repaint before attribute initialization. Separating the redraw transaction from
 its request wrapper also balances the wrapper's current-desktop lease. No
 external patch imported or upstream submission; original controller/Windows
 fixture changes remain MIT in wincompat-aros.
+
+
+## Update regions and generated paint messages
+
+Patch0085 is John Knipper's LGPL-2.1-or-later native adaptation of pinned Wine
+server/window.c update selection/validation and server/queue.c WM_PAINT
+construction. Bounded iterative walks replace recursive traversal; original
+owned region algebra and staged mutation preserve native lifetime/failure
+contracts. Layout/flag assertions bind the wire ABI. No external patch imported
+or upstream submission; independent Windows fixture/controller routing remain
+MIT in wincompat-aros.

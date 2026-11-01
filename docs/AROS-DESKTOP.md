@@ -343,3 +343,37 @@ These are metadata/paint ownership semantics, not color-key/alpha composition.
 The redraw transaction is independent of request165's desktop-selection rules.
 A NULL-HWND request borrows and releases its current desktop on every path;
 implicit desktop redraws cannot retain a permanent desktop lease.
+
+
+## Update-region delivery and validation
+
+Request163 selects pending nonclient, erase, paint or internal-paint work from
+the requested window and continuation subtree. Owned linked-tree preorder,
+visibility/minimized gates, WS_CLIPCHILDREN and ALLCHILDREN/NOCHILDREN rules
+follow the pinned server. Nonclient-only work waits for repainting ancestors
+that do not clip children. Continuation handles must belong to the requested
+subtree; selection does not consume a region.
+
+The reply contains the selected full HWND, requested pending flags and its
+owned update rectangles in screen coordinates. CLIPCHILDREN subtracts visible
+child/custom shapes when the selected window clips children. A clipped-empty
+region is encoded as one empty rectangle. Short replies report full byte size
+without validating paint. NOREGION selects flags without returning or validating
+geometry. Even a zero-flag selection can return the requested window's existing
+region, as in Wine. DELAYED_ERASE acknowledges a prior failed erase and survives
+a short reply independently of validation.
+
+All response geometry and fallible region work precedes validation. PAINT or
+INTERNALPAINT validates the selected window and subtracts its original pending
+region from non-clipping ancestors. NONCLIENT intersects pending data with the
+client rectangle; ERASE retires erase/delayed flags (the desktop is fully
+validated). Empty regions normalize pending paint flags. Successful staging
+commits affected owners and republishes queue counts; partial publication
+fail-stops the session. Coordinate/allocation errors preserve pending geometry.
+
+WM_PAINT selection is a separate native tree query for the current thread and
+desktop. The first pending parent precedes its children; a transparent candidate
+defers to a pending opaque sibling. The HWND filter applies after global
+selection, preserving parent-before-child ordering. Selection consumes only an
+internal-paint hint, republishes derived owner counts and retains real update
+regions for request163/BeginPaint validation. No C recursion is used.
