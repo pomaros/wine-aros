@@ -1,0 +1,62 @@
+From 43192aac6322b0f869ef14a095e549d3a94b356a Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 12:26:55 +0100
+Subject: [PATCH] ntdll: attribute mouse discards to owning window retirement
+
+---
+ dlls/ntdll/aros/server_queue.c       | 2 +-
+ dlls/ntdll/aros/server_queue.h       | 2 ++
+ dlls/ntdll/aros/tests/server_queue.c | 4 ++--
+ 3 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_queue.c b/dlls/ntdll/aros/server_queue.c
+index 369feeb2..4c556205 100644
+--- a/dlls/ntdll/aros/server_queue.c
++++ b/dlls/ntdll/aros/server_queue.c
+@@ -233,7 +233,7 @@ static uint32_t retire_window_messages(void *opaque,uint64_t channel,uint32_t wi
+         *link=m->next;if(!*link)q->tail=link;free_posted(q,m);removed=1;
+     }
+     for(struct hardware_message *m=q->hardware,*next;m;m=next) {
+-        next=m->next;if(m->mouse && m->win==win){uint32_t status=hardware_remove(q,m,0);if(status)return status;}
++        next=m->next;if(m->mouse && m->win==win){uint32_t status=hardware_remove(q,m,0);if(status)return status;++s->hardware_window_retired;}
+     }
+     if(!removed)return 0;
+     unsigned char data[QUEUE_BYTES];memcpy(data,q->payload,sizeof(data));
+diff --git a/dlls/ntdll/aros/server_queue.h b/dlls/ntdll/aros/server_queue.h
+index b5d16aca..15dedbf8 100644
+--- a/dlls/ntdll/aros/server_queue.h
++++ b/dlls/ntdll/aros/server_queue.h
+@@ -15,6 +15,8 @@ struct wine_aros_queues {
+     size_t messages,message_bytes,hardware_messages;
+     uint32_t next_hardware_id;
+     uint64_t hardware_enqueued,hardware_accepted,hardware_discarded;
++    /* Subset of discarded: mouse records invalidated by their HWND teardown. */
++    uint64_t hardware_window_retired;
+ };
+ int wine_aros_queues_init(struct wine_aros_queues *,struct wine_aros_desktops *,void *,uint64_t (*)(void *));
+ /* Thread is stopped, before desktop bindings and thread registry retire. */
+diff --git a/dlls/ntdll/aros/tests/server_queue.c b/dlls/ntdll/aros/tests/server_queue.c
+index 44d7e64a..8c809064 100644
+--- a/dlls/ntdll/aros/tests/server_queue.c
++++ b/dlls/ntdll/aros/tests/server_queue.c
+@@ -276,7 +276,7 @@ static void mouse_checks(void)
+         take_key(&q,child,0x100,65,0x1e0001,0);
+         assert(!send_mouse(&q,main,7,8,0x8007,0,0) && q.hardware_messages==3);
+         uint64_t discarded=q.hardware_discarded;
+-        assert(!rpc(&f,0,11,143,main,0,0,0,NULL,out) && !q.hardware_messages && q.hardware_discarded==discarded+3);
++        assert(!rpc(&f,0,11,143,main,0,0,0,NULL,out) && !q.hardware_messages && q.hardware_discarded==discarded+3 && q.hardware_window_retired==3);
+         assert(wine_aros_queues_destroy(&q));finish(&f,1);
+     }
+ }
+@@ -337,7 +337,7 @@ static void hardware_checks(void)
+         /* D is unassigned, E is the continuation marker, F is unassigned. Remove
+          * only F after focus loss; an earlier unassigned node must not match0. */
+         assert(!qr(&q,11,193,0,0,0,out));assert(!qr(&q,11,194,0,0,0,out));
+-        assert(get_key(&q,11,eid,1,0,0,~0u,48,out)==0x103u && q.hardware_messages==2);
++        assert(get_key(&q,11,eid,1,0,0,~0u,48,out)==0x103u && q.hardware_messages==2 && !q.hardware_window_retired);
+         assert(!qr(&q,11,193,child,0,0,out));assert(!qr(&q,11,194,main,0,0,out));
+         take_key(&q,child,0x101,68,0xc0200001,0x80);take_key(&q,child,0x100,69,0x00120001,0);
+         for(unsigned i=0;i<4096;++i)assert(!send_key(&q,11,0,67,0x2e,0,0));
+-- 
+2.54.0 (Apple Git-157)
+

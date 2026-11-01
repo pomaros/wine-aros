@@ -1058,3 +1058,13 @@ button constants checked against the selected AROS SDK. HOST sanitized mapping,
 Windows syntax, complete Win32u objects/link and full100-patch replay pass.
 Actual QEMU EDIT mouse/key/lifecycle evidence is maintained by wincompat-aros.
 No upstream submission.
+
+## AROS window-retired mouse accounting
+
+Patch0101 attributes only successfully discarded target-window mouse records
+to window retirement. John Knipper, LGPL-2.1-or-later against locked Wine11.0.
+The change follows an independent live Native breakpoint showing an unassigned
+WM_MOUSEMOVE removed by retire_window_messages during actual dialog teardown.
+HOST queue/layout/AROS checks and full101-patch replay pass. Win32u frontend
+sources remain identical to patch100; its DLL is reused with explicit identity.
+No upstream submission.

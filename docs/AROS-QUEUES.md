@@ -168,3 +168,10 @@ discards its mouse records, queue retirement drains all hardware.
 This server mechanism does not qualify the native driver event translation or
 physical pointer delivery. The Windows application and Native producer must be
 exercised together under the supervised QEMU profile.
+
+Window destruction counts its successfully removed mouse records in
+`hardware_window_retired`, a subset of `hardware_discarded`. Increment occurs
+only after the owned record is removed. Focusless keyboard removal and generic
+queue retirement do not increment it. This distinguishes invalidated HWND input
+from unexplained delivery loss; all hardware still obeys accepted/discarded
+accounting and zero pending ownership at process teardown.

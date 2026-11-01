@@ -3,6 +3,19 @@
 
 # Journal
 
+## 2026-11-01 — Attribute destroyed-window mouse input; real dialogue passes
+
+Candidate43192aa /patch101 adds hardware_window_retired only after successful
+removal of a mouse record by its target-window teardown. Independent Native
+ELF/prologue-bound breakpoint identifies an unassigned WM_MOUSEMOVE for the
+actual Close-button target, removed by retire_window_messages. The integration
+requires complete accounting with no unexplained GUI discard and zero pending
+resources; W-CON keeps both discard counters0. HOST queue/layout/AROS and full101
+replay pass. Actual QEMU dialogue/profile and W-CON diagnostics both pass.
+Main-window uncover matches153600pixels; actual button command/destroy observed.
+Win32u frontend100 unchanged. Full application/x64 goal remains incomplete;
+[program evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/dialogue-evidence.json).
+
 ## 2026-11-01 — Physical mouse reaches genuine Windows EDIT
 
 Candidate5044428 /patch100 translates Native movement and left/right/middle
