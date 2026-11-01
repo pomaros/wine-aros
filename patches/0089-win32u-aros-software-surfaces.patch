@@ -1,0 +1,137 @@
+From 83e5955b5f16b7cdb1f183e33fa19ce37a997e01 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 04:21:24 +0100
+Subject: [PATCH] Upload real GDI software window surfaces to owned AROS
+ presentation buffers
+
+---
+ dlls/win32u/driver.c | 106 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 106 insertions(+)
+
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index d44a52d5..d0a2dce0 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1007,6 +1007,111 @@ static BOOL load_desktop_driver( HWND hwnd )
+ 
+ #ifdef WINE_AROS_GUEST
+ extern unsigned int __wine_aros_server_packet( void *packet );
++/* Owned software surfaces use copied packets only. No GDI pointer crosses
++ * into Native AROS; a full upload is committed before presentation. */
++struct aros_window_surface
++{
++    struct window_surface header;
++    UINT64 token;
++    RECT *clips;
++    UINT clip_count;
++    BOOL clipped,clip_failed;
++};
++static void aros_surface_set_clip( struct window_surface *base, const RECT *rects, UINT count )
++{
++    struct aros_window_surface *surface = (void *)base;
++    RECT *copy = NULL;
++    if (count > 4096 || (count && !(copy = malloc( count * sizeof(*copy) ))))
++    {
++        surface->clip_failed = TRUE;
++        return;
++    }
++    if (count) memcpy( copy, rects, count * sizeof(*copy) );
++    free( surface->clips );surface->clips = copy;surface->clip_count = count;
++    surface->clipped = !!rects;surface->clip_failed = FALSE;
++}
++static BOOL aros_surface_upload( struct aros_window_surface *surface, const RECT *dirty,
++                                 const BYTE *bits, UINT stride )
++{
++    UINT64 packet[32] = {31, 5, HandleToULong(surface->header.hwnd), surface->token,
++                        dirty->left, dirty->top, dirty->right, dirty->bottom};
++    SIZE_T offset = 0;
++    if (__wine_aros_server_packet( packet )) return FALSE;
++    for (LONG y = dirty->top; y < dirty->bottom; ++y)
++    {
++        const BYTE *src = bits + (SIZE_T)y * stride + dirty->left * 4;
++        SIZE_T left = (dirty->right - dirty->left) * 4;
++        while (left)
++        {
++            SIZE_T size = min( left, 208 );
++            memset( packet, 0, sizeof(packet) );
++            packet[0] = 31;packet[1] = 6;packet[2] = HandleToULong(surface->header.hwnd);
++            packet[3] = surface->token;packet[4] = offset;packet[5] = size;
++            memcpy( (BYTE *)packet + 48, src, size );
++            if (__wine_aros_server_packet( packet )) goto abort;
++            left -= size;src += size;offset += size;
++        }
++    }
++    memset( packet, 0, sizeof(packet) );packet[0] = 31;packet[1] = 7;
++    packet[2] = HandleToULong(surface->header.hwnd);packet[3] = surface->token;
++    return !__wine_aros_server_packet( packet );
++abort:
++    memset( packet, 0, sizeof(packet) );packet[0] = 31;packet[1] = 9;
++    packet[2] = HandleToULong(surface->header.hwnd);packet[3] = surface->token;
++    __wine_aros_server_packet( packet );return FALSE;
++}
++static BOOL aros_surface_flush( struct window_surface *base, const RECT *rect, const RECT *dirty,
++                                const BITMAPINFO *info, const void *bits, BOOL shape_changed,
++                                const BITMAPINFO *shape_info, const void *shape_bits )
++{
++    struct aros_window_surface *surface = (void *)base;
++    RECT bounds = {0, 0, info->bmiHeader.biWidth, -info->bmiHeader.biHeight}, part;
++    if (surface->clip_failed || shape_bits || info->bmiHeader.biBitCount != 32 ||
++        info->bmiHeader.biCompression != BI_RGB || bounds.right <= 0 || bounds.bottom <= 0 ||
++        bounds.right > 4096 || bounds.bottom > 4096 || !bits) return FALSE;
++    if (!intersect_rect( &bounds, &bounds, dirty )) return TRUE;
++    if (!surface->clipped) return aros_surface_upload( surface, &bounds, bits, info->bmiHeader.biWidth * 4 );
++    for (UINT i = 0; i < surface->clip_count; ++i)
++    {
++        part = surface->clips[i];OffsetRect( &part, -rect->left, -rect->top );
++        if (intersect_rect( &part, &part, &bounds ) &&
++            !aros_surface_upload( surface, &part, bits, info->bmiHeader.biWidth * 4 )) return FALSE;
++    }
++    return TRUE;
++}
++static void aros_surface_destroy( struct window_surface *base )
++{
++    struct aros_window_surface *surface = (void *)base;
++    if (surface->token)
++    {
++        UINT64 packet[32] = {31, 8, HandleToULong(base->hwnd), surface->token};
++        __wine_aros_server_packet( packet );
++    }
++    free( surface->clips );
++}
++static const struct window_surface_funcs aros_surface_funcs =
++{ aros_surface_set_clip, aros_surface_flush, aros_surface_destroy };
++static BOOL aros_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *rect, struct window_surface **out )
++{
++    struct window_surface *previous = *out;
++    struct aros_window_surface *surface;
++    BITMAPINFO info = {0};
++    LONG width = rect->right - rect->left, height = rect->bottom - rect->top;
++    if (layered || width <= 0 || height <= 0 || width > 4096 || height > 4096) return FALSE;
++    if (previous && previous->funcs == &aros_surface_funcs && EqualRect( &previous->rect, rect )) return TRUE;
++    info.bmiHeader.biSize = sizeof(info.bmiHeader);info.bmiHeader.biWidth = width;
++    info.bmiHeader.biHeight = -height;info.bmiHeader.biPlanes = 1;info.bmiHeader.biBitCount = 32;
++    info.bmiHeader.biCompression = BI_RGB;info.bmiHeader.biSizeImage = width * height * 4;
++    if (!(surface = (void *)window_surface_create( sizeof(*surface), &aros_surface_funcs, hwnd, rect, &info, 0 ))) return FALSE;
++    UINT64 packet[32] = {31, 4, HandleToULong(hwnd), width, height, (UINT32)rect->left, (UINT32)rect->top};
++    if (__wine_aros_server_packet( packet ) || !(surface->token = packet[1]))
++    {
++        window_surface_release( &surface->header );return FALSE;
++    }
++    *out = &surface->header;
++    if (previous) window_surface_release( previous );
++    return TRUE;
++}
+ static BOOL aros_CreateWindow( HWND hwnd )
+ {
+     UINT64 packet[32] = {31, 1, HandleToULong(hwnd)};
+@@ -1026,6 +1131,7 @@ static void aros_WindowPosChanged( HWND hwnd, HWND after, HWND owner, UINT flags
+ static const struct user_driver_funcs aros_user_driver =
+ {
+     .pCreateWindow = aros_CreateWindow,
++    .pCreateWindowSurface = aros_CreateWindowSurface,
+     .pDestroyWindow = aros_DestroyWindow,
+     .pWindowPosChanged = aros_WindowPosChanged,
+ };
+-- 
+2.54.0 (Apple Git-157)
+

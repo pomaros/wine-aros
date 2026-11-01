@@ -87,3 +87,4 @@
 0086-ntdll-aros-kuser-clock.patch
 0087-ntdll-aros-caret-state.patch
 0088-ntdll-aros-performance-counter.patch
+0089-win32u-aros-software-surfaces.patch

@@ -921,3 +921,11 @@ Patch0088 is John Knipper's LGPL-2.1-or-later extension to the Wine NT transport
 and native realtime module. The counter's100ns units/fixed10MHz frequency match
 pinned Wine dlls/ntdll/unix/sync.c semantics; the architectural source is supplied by the
 original MIT integration. No external patch imported or upstream submission.
+
+## Software window surfaces
+
+Patch0089 adds John Knipper's LGPL-2.1-or-later Wine driver callbacks for color
+DIB creation, copied dirty pixel uploads, clip ownership and token destruction,
+using pinned Wine window_surface lifetime contracts. No external patch imported
+or upstream submission. Native copied storage and public-buffer presentation are
+independent MIT code in wincompat-aros; static FreeType provenance is unchanged.

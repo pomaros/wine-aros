@@ -151,3 +151,13 @@ contract](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/NATIV
 and [evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/native-window-evidence.json)
 separate window lifetime from software surfaces, messages and input. Missing
 pixel/event callbacks are not a usable desktop profile.
+
+## Opaque software surfaces
+
+The AROS user driver creates Wine color DIB surfaces and uploads copied dirty
+rectangles through packet31 actions4..9. Tokens bind full HWND/channel/generation;
+Native storage/presentation belongs to wincompat-aros. No guest pixel pointer is
+passed to AROS graphics. The opaque top-down BI_RGB profile rejects shape bitmap
+composition. Generic Wine releases bitmap objects before backend destruction,
+which retires only the token and owned clip array. See the integration's
+SOFTWARE-SURFACES.md and surface-evidence.json for limits and runtime results.
