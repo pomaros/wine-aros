@@ -1,0 +1,164 @@
+From c2e60922970b949745c1284259d27e82135db071 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 19:03:50 +0100
+Subject: [PATCH] ntdll: deliver owned sent messages before posted queue
+ filters
+
+---
+ dlls/ntdll/aros/server_queue.c       | 33 +++++++++++++++++--
+ dlls/ntdll/aros/server_queue.h       |  6 ++++
+ dlls/ntdll/aros/tests/server_queue.c | 47 +++++++++++++++++++++++++++-
+ 3 files changed, 83 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_queue.c b/dlls/ntdll/aros/server_queue.c
+index a9f23ae2..166483b9 100644
+--- a/dlls/ntdll/aros/server_queue.c
++++ b/dlls/ntdll/aros/server_queue.c
+@@ -128,7 +128,7 @@ static uint32_t publish_paint(void *opaque,uint64_t channel,unsigned count,int r
+ }
+ int wine_aros_queues_init(struct wine_aros_queues *s,struct wine_aros_desktops *desktops,void *opaque,uint64_t (*clock_us)(void *))
+ {
+-    if(!s || s->desktops || s->head || !desktops || !desktops->shared || desktops->switch_input || desktops->prepare_window_input || desktops->publish_paint || desktops->retire_window_messages || desktops->failed || desktops->shared->poisoned || !clock_us)return 0;
++    if(!s || s->desktops || s->head || s->get_sent || s->sent_opaque || !desktops || !desktops->shared || desktops->switch_input || desktops->prepare_window_input || desktops->publish_paint || desktops->retire_window_messages || desktops->failed || desktops->shared->poisoned || !clock_us)return 0;
+     s->desktops=desktops;s->clock_opaque=opaque;s->clock_us=clock_us;
+     desktops->switch_opaque=s;desktops->switch_input=switch_input;desktops->prepare_window_input=prepare_window_input;desktops->publish_paint=publish_paint;desktops->retire_window_messages=retire_window_messages;return 1;
+ }
+@@ -148,7 +148,7 @@ int wine_aros_queues_forget(struct wine_aros_queues *s,uint64_t channel)
+ }
+ int wine_aros_queues_destroy(struct wine_aros_queues *s)
+ {
+-    if(!s || !s->desktops)return 0;
++    if(!s || !s->desktops || s->get_sent)return 0;
+     wine_aros_handles_close_type(handles(s),WINE_AROS_MESSAGE_QUEUE);
+     while(s->head) {
+         struct wine_aros_queue *q=s->head;
+@@ -160,6 +160,19 @@ int wine_aros_queues_destroy(struct wine_aros_queues *s)
+     s->desktops->retire_window_messages=NULL;
+     memset(s,0,sizeof(*s));return ok;
+ }
++int wine_aros_queues_sent(struct wine_aros_queues *s,void *opaque,
++    uint32_t (*callback)(void *,uint64_t,unsigned char *,size_t,int *))
++{
++    if(!s || !s->desktops || !opaque)return 0;
++    if(callback) {
++        if(s->failed || store(s)->poisoned || s->get_sent || s->sent_opaque)return 0;
++        s->sent_opaque=opaque;s->get_sent=callback;
++    } else {
++        if(!s->get_sent || s->sent_opaque!=opaque)return 0;
++        s->get_sent=NULL;s->sent_opaque=NULL;
++    }
++    return 1;
++}
+ static uint32_t event_probe(void *opaque,uint64_t channel,unsigned prior)
+ {(void)channel;(void)prior;return wine_aros_event_ready(opaque)?0:0x103u;}
+ static uint32_t event_commit(void *opaque,uint64_t channel)
+@@ -268,6 +281,22 @@ static uint32_t get_message(struct wine_aros_queue *q,const unsigned char *req,u
+     uint32_t win=get(req+16),flags=get(req+12),first=get(req+20),last=get(req+24),filter=flags>>16;
+     if(win && win!=1 && win!=UINT32_MAX){struct wine_aros_root_info info;
+         if(!wine_aros_desktop_root_info(q->owner->desktops,win,&info))return 0xc0010578u;win=info.handle;}
++    if(q->owner->get_sent) {
++        unsigned char access[QUEUE_BYTES];uint64_t stamp;int found=0;
++        uint32_t status=timestamp(q->owner,&stamp);if(status)return status;
++        memcpy(access,q->payload,sizeof(access));put64(access,stamp);
++        status=queue_publish(q,access);if(status)return status;
++        status=q->owner->get_sent(q->owner->sent_opaque,q->channel,reply,capacity,&found);
++        if(status){memset(reply+8,0,56);return status;}
++        if(found) {
++            if(found!=1 || get(reply+32)!=5) {
++                q->owner->failed=1;store(q->owner)->poisoned=1;return 0xc0000185u;
++            }
++            uint32_t x,y,time;status=message_defaults(q,&x,&y,&time);if(status)return status;
++            put(reply+36,x);put(reply+40,y);put(reply+44,time);return 0;
++        }
++        memset(reply+8,0,56);
++    }
+     if(get(req+40))return 0x103u;
+     if(get(q->payload+12)&0x40)return UNSUPPORTED; /* owned sent-message results need a provider */
+     if(!filter)filter=0x1cff;
+diff --git a/dlls/ntdll/aros/server_queue.h b/dlls/ntdll/aros/server_queue.h
+index 15dedbf8..e3ee9695 100644
+--- a/dlls/ntdll/aros/server_queue.h
++++ b/dlls/ntdll/aros/server_queue.h
+@@ -12,6 +12,8 @@ struct wine_aros_queues {
+     void *clock_opaque;
+     uint64_t (*clock_us)(void *);
+     unsigned live,active,failed;
++    void *sent_opaque;
++    uint32_t (*get_sent)(void *,uint64_t,unsigned char *,size_t,int *);
+     size_t messages,message_bytes,hardware_messages;
+     uint32_t next_hardware_id;
+     uint64_t hardware_enqueued,hardware_accepted,hardware_discarded;
+@@ -22,6 +24,10 @@ int wine_aros_queues_init(struct wine_aros_queues *,struct wine_aros_desktops *,
+ /* Thread is stopped, before desktop bindings and thread registry retire. */
+ int wine_aros_queues_forget(struct wine_aros_queues *,uint64_t channel);
+ int wine_aros_queues_destroy(struct wine_aros_queues *);
++/* Owner-qualified registration. Passing a null callback detaches the same owner.
++ * Called after window-filter validation and before internal/posted handling. */
++int wine_aros_queues_sent(struct wine_aros_queues *,void *,
++    uint32_t (*)(void *,uint64_t,unsigned char *,size_t,int *));
+ /* Additional typed native waitable handle for the existing real wait coordinator. */
+ uint32_t wine_aros_queue_wait(void *,uint64_t,struct wine_aros_waitable *);
+ /* Serialized native producer bookkeeping; callers must own the actual source
+diff --git a/dlls/ntdll/aros/tests/server_queue.c b/dlls/ntdll/aros/tests/server_queue.c
+index 64d11169..49ea0639 100644
+--- a/dlls/ntdll/aros/tests/server_queue.c
++++ b/dlls/ntdll/aros/tests/server_queue.c
+@@ -467,9 +467,54 @@ static void driver_checks(void)
+     assert(!wine_aros_handle_close(&f.handles,handle));assert(wine_aros_queues_destroy(&q));finish(&f,1);
+     puts("PASS driver readiness: internal-only level wake, masks/status separation, rearm, independent paint source and retained wait handle");
+ }
++struct sent_probe {struct wine_aros_queues *queues;uint32_t window;unsigned present,calls,bad_type;};
++static uint32_t receive_sent(void *opaque,uint64_t channel,unsigned char *reply,size_t capacity,int *found)
++{
++    struct sent_probe *p=opaque;assert(channel==11 && capacity>=64);++p->calls;
++    *found=0;if(!p->present)return 0;
++    --p->present;*found=1;
++    put(reply+8,p->window);put(reply+12,0x8031);put_64(reply+16,UINT64_C(0xfedcba9876543210));
++    put_64(reply+24,17);put(reply+32,p->bad_type?6:5);
++    return wine_aros_queue_bits(p->queues,channel,0,0x40);
++}
++static void sent_provider_checks(void)
++{
++    struct fixture f;init(&f);unsigned char out[640];uint32_t desktop=create(&f,"Default",out);
++    assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,out));register_roots(&f);
++    struct wine_aros_queues q={0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
++    assert(!qr(&q,11,114,0,0,0,out));
++    assert(!rpc(&f,0,11,144,1,0,0,0,NULL,out));uint32_t window=get(out+8);
++    struct sent_probe probe={.queues=&q,.window=window,.present=1};
++    assert(wine_aros_queues_sent(&q,&probe,receive_sent));
++    assert(!wine_aros_queues_sent(&q,&probe,receive_sent));
++    assert(!wine_aros_queues_sent(&q,&f,NULL));
++    assert(!post_rpc(&q,11,1,0,0x8032,7,8,NULL,0));
++    assert(!wine_aros_queue_bits(&q,11,0x40,0));
++    assert(get_rpc(&q,11,1,0xdeadbeef,0,UINT32_MAX,0,out)==0xc0010578u && !probe.calls);
++    assert(!get_rpc(&q,11,0,0,0x8032,0x8032,0,out));
++    assert(get(out+12)==0x8031 && get(out+32)==5 && get64(out+16)==UINT64_C(0xfedcba9876543210) && q.messages==1);
++    unsigned char req[64]={0};size_t written=0;put(req,122);put(req+40,1);
++    probe.present=1;assert(!wine_aros_queue_bits(&q,11,0x40,0));
++    assert(!wine_aros_queues_execute(&q,11,req,64,out,64,&written) && written==64 && !get(out) && get(out+32)==5);
++    assert(!wine_aros_queues_execute(&q,11,req,64,out,64,&written) && get(out)==0x103 && q.messages==1);
++    assert(!get_rpc(&q,11,1,0,0,UINT32_MAX,0,out) && get(out+12)==0x8032 && !q.messages);
++    assert(!wine_aros_queues_destroy(&q));
++    assert(wine_aros_queues_sent(&q,&probe,NULL));
++    assert(wine_aros_queues_destroy(&q));finish(&f,1);
++    init(&f);desktop=create(&f,"Default",out);
++    assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,out));register_roots(&f);
++    q=(struct wine_aros_queues){0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
++    assert(!qr(&q,11,114,0,0,0,out));assert(!rpc(&f,0,11,144,1,0,0,0,NULL,out));
++    probe=(struct sent_probe){.queues=&q,.window=get(out+8),.present=1,.bad_type=1};
++    assert(wine_aros_queues_sent(&q,&probe,receive_sent));
++    assert(get_rpc(&q,11,1,0,0,UINT32_MAX,0,out)==0xc0000185u && f.shared.poisoned);
++    /* Detach must remain possible during stopped-client failure cleanup. */
++    assert(wine_aros_queues_sent(&q,&probe,NULL));
++    assert(!wine_aros_queues_destroy(&q));finish(&f,0);
++}
+ int main(int argc,char **argv)
+ {
+-    assert(argc==2);nls_path=argv[1];mouse_checks();hardware_checks();keyboard_checks();foreground_checks();driver_checks();focus_active_checks();caret_checks();message_checks();paint_delivery_checks();struct fixture f;init(&f);
++    assert(argc==2);nls_path=argv[1];sent_provider_checks();mouse_checks();hardware_checks();keyboard_checks();foreground_checks();driver_checks();focus_active_checks();caret_checks();message_checks();paint_delivery_checks();struct fixture f;init(&f);
+     unsigned char out[640];uint32_t a=create(&f,"Default",out);assert(!rpc(&f,0,11,183,a,0,0,0,NULL,out));
+     struct wine_aros_queues q={0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
+     assert(!qr(&q,11,117,0,0,0,out) && !q.live);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,451 @@
+From dfafee9dc001076223be01eae0cfcc138ee0cc03 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 19:01:44 +0100
+Subject: [PATCH] ntdll: add copied synchronous message wire adapter and thread
+ stacks
+
+---
+ dlls/ntdll/aros/server_sent.c              | 195 +++++++++++++++++++++
+ dlls/ntdll/aros/server_sent.h              |  37 ++++
+ dlls/ntdll/aros/tests/server-sent-layout.c |  20 +++
+ dlls/ntdll/aros/tests/server_sent.c        | 155 ++++++++++++++++
+ 4 files changed, 407 insertions(+)
+ create mode 100644 dlls/ntdll/aros/server_sent.c
+ create mode 100644 dlls/ntdll/aros/server_sent.h
+ create mode 100644 dlls/ntdll/aros/tests/server-sent-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/server_sent.c
+
+diff --git a/dlls/ntdll/aros/server_sent.c b/dlls/ntdll/aros/server_sent.c
+new file mode 100644
+index 00000000..39daa357
+--- /dev/null
++++ b/dlls/ntdll/aros/server_sent.c
+@@ -0,0 +1,195 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "server_sent.h"
++#include "service.h" /* Original Native contract supplied by wincompat-aros. */
++#include <stdlib.h>
++#include <string.h>
++#define INVALID 0xc000000du
++#define BAD_HANDLE 0xc0000008u
++#define DENIED 0xc0000022u
++#define NO_MEMORY 0xc0000017u
++#define UNSUPPORTED 0xc00000bbu
++#define IO_ERROR 0xc0000185u
++#define PENDING 0x103u
++#define TIMEOUT 0x102u
++struct sent_frame {struct sent_frame *next;uint64_t token;};
++struct wine_aros_sent_thread {
++    struct wine_aros_sent_thread *next;
++    uint64_t channel;uint32_t tid,ready;
++    struct sent_frame *send,*receive;
++};
++static uint32_t get(const unsigned char *p)
++{return p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
++static uint64_t get64(const unsigned char *p){return get(p)|((uint64_t)get(p+4)<<32);}
++static void put(unsigned char *p,uint32_t v){for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(v>>(8*i));}
++static void put64(unsigned char *p,uint64_t v){for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(v>>(8*i));}
++static uint32_t status(uint32_t code)
++{
++    switch(code) {
++    case PUM_OK:return 0;case PUM_PENDING:return PENDING;
++    case PUM_NOT_FOUND:return BAD_HANDLE;case PUM_DENIED:return DENIED;
++    case PUM_LIMIT:return NO_MEMORY;default:return INVALID;
++    }
++}
++static struct wine_aros_sent_thread *find(struct wine_aros_sent *s,uint64_t channel)
++{for(struct wine_aros_sent_thread *t=s->threads;t;t=t->next)if(t->channel==channel)return t;return NULL;}
++static uint32_t call(struct wine_aros_sent *s,struct wine_aros_sent_thread *t,
++                     struct PomUserMessageRequest *r,uint32_t op,uint64_t now)
++{r->size=sizeof(*r);r->operation=op;r->client=s->client;r->tid=t->tid;r->now_us=now;return s->ops.request(s->ops.opaque,r);}
++static uint32_t ready(struct wine_aros_sent *s,struct wine_aros_sent_thread *t,uint64_t now)
++{
++    struct PomUserMessageRequest r={0};uint32_t bits=0,code;
++    code=call(s,t,&r,PUM_OP_PEEK,now);
++    if(code==PUM_OK)bits|=0x40;else if(code!=PUM_PENDING)goto failed;
++    if(t->send) {
++        r=(struct PomUserMessageRequest){0};r.token=t->send->token;
++        code=call(s,t,&r,PUM_OP_RESULT,now);
++        if(code==PUM_OK)bits|=0x8000;else if(code!=PUM_PENDING)goto failed;
++    }
++    if(bits!=t->ready) {
++        if(s->ops.publish(s->ops.opaque,t->channel,bits))goto failed;
++        t->ready=bits;
++    }
++    return 0;
++failed:s->failed=1;return IO_ERROR;
++}
++int wine_aros_sent_init(struct wine_aros_sent *s,uint64_t client,const struct wine_aros_sent_ops *ops)
++{
++    if(!s || s->client || s->threads || s->sending || s->receiving || s->failed ||
++       !client || !ops || !ops->request || !ops->resolve || !ops->clock_us || !ops->publish)return 0;
++    s->client=client;s->ops=*ops;return 1;
++}
++uint32_t wine_aros_sent_bind(struct wine_aros_sent *s,uint64_t channel,uint32_t tid)
++{
++    if(!s || !s->client || s->failed || !channel || !tid)return INVALID;
++    for(struct wine_aros_sent_thread *t=s->threads;t;t=t->next)
++        if(t->channel==channel || t->tid==tid)return t->channel==channel && t->tid==tid?0:INVALID;
++    struct wine_aros_sent_thread *t=calloc(1,sizeof(*t));if(!t)return NO_MEMORY;
++    t->channel=channel;t->tid=tid;t->next=s->threads;s->threads=t;return 0;
++}
++uint32_t wine_aros_sent_poll(struct wine_aros_sent *s)
++{
++    if(!s || !s->client || s->failed)return INVALID;
++    uint64_t now=s->ops.clock_us(s->ops.opaque);if(now==UINT64_MAX)return IO_ERROR;
++    for(struct wine_aros_sent_thread *t=s->threads;t;t=t->next)if(ready(s,t,now))return IO_ERROR;
++    return 0;
++}
++static int scalar(uint32_t code,uint64_t wp,uint64_t lp)
++{return code>=0x400 || ((code==0 || code==0x307) && !wp && !lp);}
++static uint32_t send_message(struct wine_aros_sent *s,struct wine_aros_sent_thread *t,const unsigned char *req,uint64_t now)
++{
++    uint32_t flags=get(req+20),handle=0,pid=0,tid=0,code=get(req+28),error;
++    uint64_t wp=get64(req+32),lp=get64(req+40),timeout=get64(req+48),deadline=0;
++    if(get(req+16)!=5 || (flags&~1u) || !scalar(code,wp,lp))return UNSUPPORTED;
++    error=s->ops.resolve(s->ops.opaque,get(req+24),&handle,&pid,&tid);if(error)return error;
++    if(!handle || !pid || !tid || tid!=get(req+12))return BAD_HANDLE;
++    if(timeout!=UINT64_C(0x7fffffffffffffff)) {
++        if(!(timeout>>63))return timeout?UNSUPPORTED:TIMEOUT;
++        uint64_t duration=((~timeout)+1+9)/10;
++        if(!duration || duration>=UINT64_MAX-now)return INVALID;
++        deadline=now+duration;
++    }
++    if(flags&1) {
++        int hung=0;if(!s->ops.hung)return UNSUPPORTED;
++        error=s->ops.hung(s->ops.opaque,handle,tid,now,&hung);if(error)return error;
++        if(hung)return TIMEOUT;
++    }
++    struct sent_frame *frame=calloc(1,sizeof(*frame));if(!frame)return NO_MEMORY;
++    struct PomUserMessageRequest r={0};
++    r.message.window=handle;r.message.target_tid=tid;r.message.code=code;
++    r.message.wparam=wp;r.message.lparam=lp;r.message.deadline_us=deadline;
++    error=call(s,t,&r,PUM_OP_SEND,now);
++    if(error!=PUM_OK){free(frame);return status(error);}
++    if(!r.token){free(frame);s->failed=1;return IO_ERROR;}
++    frame->token=r.token;frame->next=t->send;t->send=frame;++s->sending;
++    return ready(s,t,now);
++}
++static uint32_t reply_message(struct wine_aros_sent *s,struct wine_aros_sent_thread *t,const unsigned char *req,uint64_t now)
++{
++    if(!t->receive)return 0;
++    struct PomUserMessageRequest r={0};r.token=t->receive->token;
++    r.value=get64(req+16);r.argument=!!get(req+12);
++    uint32_t code=call(s,t,&r,PUM_OP_REPLY,now);
++    /* Expired recipient completions are a no-op in Wine; retire only our frame. */
++    if(code!=PUM_OK && code!=PUM_NOT_FOUND){s->failed=1;return IO_ERROR;}
++    if(r.argument){struct sent_frame *old=t->receive;t->receive=old->next;free(old);--s->receiving;}
++    return ready(s,t,now);
++}
++static uint32_t get_result(struct wine_aros_sent *s,struct wine_aros_sent_thread *t,const unsigned char *req,unsigned char *reply,uint64_t now)
++{
++    if(!t->send)return PENDING;
++    struct PomUserMessageRequest r={0};r.token=t->send->token;
++    uint32_t code=call(s,t,&r,PUM_OP_RESULT,now),error;
++    int cancel=code==PUM_PENDING && get(req+12);
++    if(code==PUM_PENDING && !cancel)return PENDING;
++    if(code!=PUM_OK && !cancel){s->failed=1;return IO_ERROR;}
++    if(cancel && call(s,t,&r,PUM_OP_CANCEL,now)!=PUM_OK){s->failed=1;return IO_ERROR;}
++    r.argument=1;code=call(s,t,&r,PUM_OP_RESULT,now);
++    if(code!=PUM_OK){s->failed=1;return IO_ERROR;}
++    switch(r.result.outcome) {
++    case PUM_SUCCESS:error=0;break;case PUM_TIMEOUT:error=TIMEOUT;break;
++    case PUM_CANCELLED:error=PENDING;break;case PUM_TARGET_GONE:error=DENIED;break;
++    default:s->failed=1;return IO_ERROR;
++    }
++    if(cancel)error=PENDING;
++    if(!error)put64(reply+8,r.result.value);
++    struct sent_frame *old=t->send;t->send=old->next;free(old);--s->sending;
++    if(ready(s,t,now))return IO_ERROR;
++    return error;
++}
++uint32_t wine_aros_sent_execute(struct wine_aros_sent *s,uint64_t channel,const unsigned char *req,size_t size,
++                               unsigned char *reply,size_t capacity,size_t *written)
++{
++    if(!s || !s->client || s->failed || !req || !reply || !written || size<64 || capacity<64)return INVALID;
++    uint32_t op=get(req),error;
++    if(op!=119 && op!=123 && op!=125)return UNSUPPORTED;
++    if(size!=64 || get(req+4))return UNSUPPORTED;
++    struct wine_aros_sent_thread *t=find(s,channel);if(!t)return BAD_HANDLE;
++    uint64_t now=s->ops.clock_us(s->ops.opaque);if(now==UINT64_MAX)return IO_ERROR;
++    memset(reply,0,64);
++    if(op==119)error=send_message(s,t,req,now);
++    else if(op==123)error=reply_message(s,t,req,now);
++    else error=get_result(s,t,req,reply,now);
++    put(reply,error);*written=64;return 0;
++}
++uint32_t wine_aros_sent_receive(struct wine_aros_sent *s,uint64_t channel,unsigned char *reply,size_t capacity,int *found)
++{
++    if(!s || !s->client || s->failed || !reply || capacity<64 || !found)return INVALID;
++    struct wine_aros_sent_thread *t=find(s,channel);if(!t)return BAD_HANDLE;
++    uint64_t now=s->ops.clock_us(s->ops.opaque);if(now==UINT64_MAX)return IO_ERROR;
++    struct PomUserMessageRequest r={0};uint32_t code=call(s,t,&r,PUM_OP_PEEK,now);
++    if(code==PUM_PENDING){*found=0;return ready(s,t,now);}
++    if(code!=PUM_OK){s->failed=1;return IO_ERROR;}
++    struct sent_frame *frame=calloc(1,sizeof(*frame));if(!frame)return NO_MEMORY;
++    r=(struct PomUserMessageRequest){0};code=call(s,t,&r,PUM_OP_TAKE,now);
++    if(code==PUM_PENDING){free(frame);*found=0;return ready(s,t,now);}
++    if(code!=PUM_OK || !r.token || r.message.target_client!=s->client || r.message.target_tid!=t->tid || !scalar(r.message.code,r.message.wparam,r.message.lparam)) {
++        free(frame);s->failed=1;return IO_ERROR;
++    }
++    frame->token=r.token;frame->next=t->receive;t->receive=frame;++s->receiving;
++    memset(reply,0,64);put(reply+8,r.message.window);put(reply+12,r.message.code);
++    put64(reply+16,r.message.wparam);put64(reply+24,r.message.lparam);put(reply+32,5);
++    *found=1;return ready(s,t,now);
++}
++int wine_aros_sent_forget(struct wine_aros_sent *s,uint64_t channel)
++{
++    if(!s || !s->client)return 0;
++    struct wine_aros_sent_thread **p=&s->threads;
++    while(*p && (*p)->channel!=channel)p=&(*p)->next;
++    if(!*p)return 1;
++    struct wine_aros_sent_thread *t=*p;struct PomUserMessageRequest r={0};
++    uint64_t now=s->ops.clock_us(s->ops.opaque);
++    int ok=now!=UINT64_MAX && call(s,t,&r,PUM_OP_RETIRE_THREAD,now)==PUM_OK;
++    if(t->ready && s->ops.publish(s->ops.opaque,t->channel,0))ok=0;
++    while(t->send){struct sent_frame *f=t->send;t->send=f->next;free(f);--s->sending;}
++    while(t->receive){struct sent_frame *f=t->receive;t->receive=f->next;free(f);--s->receiving;}
++    *p=t->next;free(t);if(!ok)s->failed=1;return ok;
++}
++int wine_aros_sent_destroy(struct wine_aros_sent *s)
++{
++    if(!s || !s->client)return 0;
++    int ok=!s->failed;
++    while(s->threads)if(!wine_aros_sent_forget(s,s->threads->channel))ok=0;
++    if(s->sending || s->receiving)ok=0;
++    memset(s,0,sizeof(*s));return ok;
++}
+diff --git a/dlls/ntdll/aros/server_sent.h b/dlls/ntdll/aros/server_sent.h
+new file mode 100644
+index 00000000..72a609f9
+--- /dev/null
++++ b/dlls/ntdll/aros/server_sent.h
+@@ -0,0 +1,37 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SERVER_SENT_H
++#define WINE_AROS_SERVER_SENT_H
++#include <stddef.h>
++#include <stdint.h>
++#define WINE_AROS_SENT_READY_BITS 0x8040u
++struct PomUserMessageRequest;
++struct wine_aros_sent_thread;
++struct wine_aros_sent_ops {
++    void *opaque;
++    uint32_t (*request)(void *,struct PomUserMessageRequest *);
++    uint32_t (*resolve)(void *,uint32_t,uint32_t *,uint32_t *,uint32_t *);
++    uint64_t (*clock_us)(void *);
++    uint32_t (*publish)(void *,uint64_t,uint32_t); /* owns bits0x8040 only */
++    uint32_t (*hung)(void *,uint32_t,uint32_t,uint64_t,int *);
++};
++struct wine_aros_sent {
++    struct wine_aros_sent_ops ops;
++    struct wine_aros_sent_thread *threads;
++    uint64_t client;
++    size_t sending,receiving;
++    unsigned failed;
++};
++int wine_aros_sent_init(struct wine_aros_sent *,uint64_t,const struct wine_aros_sent_ops *);
++/* Channel/TID come from the trusted Native thread registry. */
++uint32_t wine_aros_sent_bind(struct wine_aros_sent *,uint64_t,uint32_t);
++uint32_t wine_aros_sent_poll(struct wine_aros_sent *);
++uint32_t wine_aros_sent_execute(struct wine_aros_sent *,uint64_t,const unsigned char *,size_t,
++                               unsigned char *,size_t,size_t *);
++/* Queue calls this after filter validation, before internal/posted handling.
++ * The queue supplies its own coordinates/time after a successful receive. */
++uint32_t wine_aros_sent_receive(struct wine_aros_sent *,uint64_t,unsigned char *,size_t,int *);
++/* Forget before the channel's queue is revoked; detach provider afterwards. */
++int wine_aros_sent_forget(struct wine_aros_sent *,uint64_t);
++int wine_aros_sent_destroy(struct wine_aros_sent *);
++#endif
+diff --git a/dlls/ntdll/aros/tests/server-sent-layout.c b/dlls/ntdll/aros/tests/server-sent-layout.c
+new file mode 100644
+index 00000000..3b35f38a
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server-sent-layout.c
+@@ -0,0 +1,20 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define __WINESRC__
++#include <stdarg.h>
++#include <stddef.h>
++#include "windef.h"
++#include "winbase.h"
++#include "winuser.h"
++#include "wine/server.h"
++#include "../server_sent.h"
++_Static_assert(REQ_send_message==119 && REQ_get_message==122 && REQ_reply_message==123 && REQ_get_message_reply==125,"sent opcodes");
++_Static_assert(MSG_OTHER_PROCESS==5,"cross-process message type");
++_Static_assert((QS_SENDMESSAGE|QS_SMRESULT)==WINE_AROS_SENT_READY_BITS,"owned ready bits");
++_Static_assert(offsetof(struct send_message_request,id)==12 && offsetof(struct send_message_request,type)==16 && offsetof(struct send_message_request,flags)==20,"send identity");
++_Static_assert(offsetof(struct send_message_request,win)==24 && offsetof(struct send_message_request,msg)==28,"send target");
++_Static_assert(offsetof(struct send_message_request,wparam)==32 && offsetof(struct send_message_request,lparam)==40 && offsetof(struct send_message_request,timeout)==48,"send scalar/time");
++_Static_assert(offsetof(struct reply_message_request,remove)==12 && offsetof(struct reply_message_request,result)==16,"early/final reply");
++_Static_assert(offsetof(struct get_message_reply_request,cancel)==12 && offsetof(struct get_message_reply_reply,result)==8,"source result");
++_Static_assert(offsetof(struct get_message_reply,win)==8 && offsetof(struct get_message_reply,msg)==12 && offsetof(struct get_message_reply,wparam)==16 && offsetof(struct get_message_reply,lparam)==24 && offsetof(struct get_message_reply,type)==32,"recipient delivery");
++_Static_assert((uint64_t)TIMEOUT_INFINITE==UINT64_C(0x7fffffffffffffff),"infinite timeout encoding");
+diff --git a/dlls/ntdll/aros/tests/server_sent.c b/dlls/ntdll/aros/tests/server_sent.c
+new file mode 100644
+index 00000000..0aeec9a7
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/server_sent.c
+@@ -0,0 +1,155 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../server_sent.h"
++#include "service.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++struct environment {struct PURegistry users;struct PUIdentity ids[8];struct PUMBroker broker;struct PUMRecord records[16];uint64_t now;int hung,fail_publish;};
++struct client {struct environment *env;uint64_t id;uint32_t pid,tid;uint64_t channel;uint32_t bits;struct wine_aros_sent sent;};
++struct fixture {struct environment env;struct client a,b;uint32_t wa,wb;};
++static uint32_t get(const unsigned char *p){return p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
++static uint64_t get64(const unsigned char *p){return get(p)|((uint64_t)get(p+4)<<32);}
++static void put(unsigned char *p,uint32_t v){for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(v>>(8*i));}
++static void put64(unsigned char *p,uint64_t v){for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(v>>(8*i));}
++static uint32_t broker(void *opaque,struct PomUserMessageRequest *r)
++{
++    struct client *c=opaque;struct environment *e=c->env;
++    assert(r->size==sizeof(*r) && r->client==c->id && r->tid==c->tid);
++    switch(r->operation) {
++    case PUM_OP_SEND:{struct PUMessage m=r->message;m.source_client=r->client;m.source_tid=r->tid;return pum_submit(&e->broker,&e->users,&m,r->now_us,&r->token);}
++    case PUM_OP_PEEK:return pum_peek(&e->broker,&e->users,r->client,r->tid,r->now_us,&r->token,&r->message);
++    case PUM_OP_TAKE:return pum_take(&e->broker,&e->users,r->client,r->tid,r->now_us,&r->token,&r->message);
++    case PUM_OP_REPLY:return pum_reply(&e->broker,&e->users,r->client,r->tid,r->token,r->value,r->argument,r->now_us);
++    case PUM_OP_RESULT:return pum_result(&e->broker,&e->users,r->client,r->tid,r->token,r->argument,r->now_us,&r->result);
++    case PUM_OP_CANCEL:pum_tick(&e->broker,&e->users,r->now_us);return pum_cancel(&e->broker,r->client,r->tid,r->token);
++    case PUM_OP_RETIRE_THREAD:pum_retire_thread(&e->broker,r->client,r->tid);return PUM_OK;
++    default:assert(0);return PUM_INVALID;
++    }
++}
++static uint32_t resolve(void *opaque,uint32_t handle,uint32_t *canonical,uint32_t *pid,uint32_t *tid)
++{
++    struct client *c=opaque;struct PUIdentity identity;
++    if(pu_resolve(&c->env->users,handle,canonical,&identity)!=PU_OK || identity.type!=1)return 0xc0000008u;
++    *pid=identity.pid;*tid=identity.tid;return 0;
++}
++static uint64_t clock_us(void *opaque){return ((struct client *)opaque)->env->now;}
++static uint32_t publish(void *opaque,uint64_t channel,uint32_t bits)
++{
++    struct client *c=opaque;assert(channel==c->channel && !(bits&~0x8040u));
++    if(c->env->fail_publish && c->id==20)return 1;
++    c->bits=bits;return 0;
++}
++static uint32_t hung(void *opaque,uint32_t handle,uint32_t tid,uint64_t now,int *out)
++{struct client *c=opaque;(void)handle;(void)tid;assert(now==c->env->now);*out=c->env->hung;return 0;}
++static void client_init(struct client *c,struct environment *e,uint64_t id,uint32_t pid,uint32_t tid,uint64_t channel)
++{
++    *c=(struct client){.env=e,.id=id,.pid=pid,.tid=tid,.channel=channel};
++    struct wine_aros_sent_ops ops={c,broker,resolve,clock_us,publish,hung};
++    assert(wine_aros_sent_init(&c->sent,id,&ops));
++    assert(!wine_aros_sent_bind(&c->sent,channel,tid));
++}
++static void init(struct fixture *f)
++{
++    *f=(struct fixture){0};f->env.now=100;
++    assert(pu_init(&f->env.users,f->env.ids,8));assert(pum_init(&f->env.broker,f->env.records,16));
++    assert(pu_allocate(&f->env.users,10,101,1001,1,&f->wa)==PU_OK);
++    assert(pu_allocate(&f->env.users,20,202,2002,1,&f->wb)==PU_OK);
++    client_init(&f->a,&f->env,10,101,1001,11);client_init(&f->b,&f->env,20,202,2002,21);
++}
++static void finish(struct fixture *f)
++{assert(wine_aros_sent_destroy(&f->a.sent));assert(wine_aros_sent_destroy(&f->b.sent));assert(!f->env.broker.live && !f->a.bits && !f->b.bits);}
++static void rpc(struct client *c,unsigned char req[64],uint32_t expected,uint64_t value)
++{
++    unsigned char reply[64];memset(reply,0x55,sizeof(reply));size_t written=999;
++    assert(!wine_aros_sent_execute(&c->sent,c->channel,req,64,reply,64,&written));
++    assert(written==64 && get(reply)==expected && !get(reply+4));
++    assert(get64(reply+8)==value);
++}
++static void send(struct client *c,uint32_t window,uint32_t tid,uint32_t code,uint64_t wp,uint64_t lp,uint64_t timeout,uint32_t flags,uint32_t expected)
++{
++    unsigned char req[64]={0};put(req,119);put(req+12,tid);put(req+16,5);put(req+20,flags);
++    put(req+24,window);put(req+28,code);put64(req+32,wp);put64(req+40,lp);put64(req+48,timeout);
++    rpc(c,req,expected,0);
++}
++static void receive(struct client *c,uint32_t window,uint32_t code,uint64_t wp,uint64_t lp)
++{
++    unsigned char reply[64]={0};int found=0;
++    assert(!wine_aros_sent_receive(&c->sent,c->channel,reply,64,&found) && found);
++    assert(get(reply+8)==window && get(reply+12)==code && get64(reply+16)==wp && get64(reply+24)==lp && get(reply+32)==5);
++}
++static void reply(struct client *c,unsigned remove,uint64_t value)
++{unsigned char req[64]={0};put(req,123);put(req+12,remove);put64(req+16,value);rpc(c,req,0,0);}
++static void result(struct client *c,unsigned cancel,uint32_t expected,uint64_t value)
++{unsigned char req[64]={0};put(req,125);put(req+12,cancel);rpc(c,req,expected,value);}
++#define INFINITE_TIME UINT64_C(0x7fffffffffffffff)
++static void simple(void)
++{
++    struct fixture f;init(&f);
++    send(&f.a,f.wb,2002,0x8031,UINT64_MAX,0x1234,INFINITE_TIME,0,0);
++    assert(f.a.sent.sending==1 && !f.a.bits);
++    assert(!wine_aros_sent_poll(&f.b.sent) && f.b.bits==0x40 && !f.env.records[0].dispatched);
++    receive(&f.b,f.wb,0x8031,UINT64_MAX,0x1234);assert(f.b.sent.receiving==1 && !f.b.bits);
++    reply(&f.b,1,UINT64_C(0xfedcba9876543210));
++    assert(!wine_aros_sent_poll(&f.a.sent) && f.a.bits==0x8000);
++    result(&f.a,1,0,UINT64_C(0xfedcba9876543210));assert(!f.a.sent.sending && !f.a.bits);
++    finish(&f);
++}
++static void nested_and_early(void)
++{
++    struct fixture f;init(&f);
++    send(&f.a,f.wb,2002,0x8031,1,0,INFINITE_TIME,0,0);receive(&f.b,f.wb,0x8031,1,0);
++    reply(&f.b,0,11);assert(!wine_aros_sent_poll(&f.a.sent) && f.a.bits==0x8000);
++    send(&f.b,f.wa,1001,0x8032,2,0,INFINITE_TIME,0,0);receive(&f.a,f.wa,0x8032,2,0);
++    send(&f.a,f.wb,2002,0x8033,3,0,INFINITE_TIME,0,0);
++    assert(f.a.sent.sending==2 && !f.a.bits); /* ready lower result cannot wake new head */
++    receive(&f.b,f.wb,0x8033,3,0);assert(f.b.sent.receiving==2);
++    reply(&f.b,0,33);assert(!wine_aros_sent_poll(&f.a.sent));
++    result(&f.a,1,0,33);assert(f.a.sent.sending==1 && f.a.bits==0x8000);
++    reply(&f.b,1,99);reply(&f.a,1,22);assert(!wine_aros_sent_poll(&f.b.sent));result(&f.b,1,0,22);
++    reply(&f.b,1,999);result(&f.a,1,0,11);
++    assert(!f.a.sent.receiving && !f.b.sent.receiving);finish(&f);
++}
++static void timeout_cancel_and_retire(void)
++{
++    for(unsigned delivered=0;delivered<2;++delivered) {
++        struct fixture f;init(&f);
++        send(&f.a,f.wb,2002,0x307,0,0,(uint64_t)-(int64_t)50000000,0,0);
++        assert(!wine_aros_sent_poll(&f.b.sent));
++        if(delivered)receive(&f.b,f.wb,0x307,0,0);
++        f.env.now=5000100;assert(!wine_aros_sent_poll(&f.a.sent) && f.a.bits==0x8000);
++        assert(!wine_aros_sent_poll(&f.b.sent) && !f.b.bits);result(&f.a,1,0x102,0);
++        if(delivered)reply(&f.b,1,999);else{unsigned char buf[64];int found=1;assert(!wine_aros_sent_receive(&f.b.sent,21,buf,64,&found) && !found);}
++        result(&f.a,1,0x103,0);finish(&f);
++        init(&f);send(&f.a,f.wb,2002,0x307,0,0,INFINITE_TIME,0,0);
++        if(delivered)receive(&f.b,f.wb,0x307,0,0);
++        result(&f.a,1,0x103,0);if(delivered)reply(&f.b,1,999);finish(&f);
++        init(&f);send(&f.a,f.wb,2002,0x307,0,0,INFINITE_TIME,0,0);
++        if(delivered)receive(&f.b,f.wb,0x307,0,0);
++        assert(pu_release(&f.env.users,20,f.wb)==PU_OK);
++        assert(!wine_aros_sent_poll(&f.a.sent));result(&f.a,1,0xc0000022u,0);
++        if(delivered)reply(&f.b,1,999);finish(&f);
++    }
++    struct fixture f;init(&f);send(&f.a,f.wb,2002,0x307,0,0,INFINITE_TIME,0,0);receive(&f.b,f.wb,0x307,0,0);
++    assert(wine_aros_sent_forget(&f.a.sent,11));reply(&f.b,1,999);finish(&f);
++}
++static void admission_and_failure(void)
++{
++    struct fixture f;init(&f);
++    send(&f.a,f.wb,999,0x307,0,0,INFINITE_TIME,0,0xc0000008u);
++    send(&f.a,f.wb,2002,0x0c,0,0x200000000,INFINITE_TIME,0,0xc00000bbu);
++    send(&f.a,f.wb,2002,0x307,1,0,INFINITE_TIME,0,0xc00000bbu);
++    f.a.sent.ops.hung=NULL;send(&f.a,f.wb,2002,0x307,0,0,INFINITE_TIME,1,0xc00000bbu);
++    f.a.sent.ops.hung=hung;f.env.hung=1;send(&f.a,f.wb,2002,0x307,0,0,INFINITE_TIME,1,0x102);
++    f.env.hung=0;send(&f.a,f.wb,2002,0x307,0,0,INFINITE_TIME,1,0);
++    f.env.fail_publish=1;assert(wine_aros_sent_poll(&f.b.sent)==0xc0000185u && f.b.sent.failed);
++    assert(!wine_aros_sent_destroy(&f.b.sent));f.env.fail_publish=0;
++    assert(!wine_aros_sent_poll(&f.a.sent));result(&f.a,1,0xc0000022u,0);
++    assert(wine_aros_sent_destroy(&f.a.sent) && !f.env.broker.live);
++}
++int main(void)
++{
++    simple();nested_and_early();timeout_cancel_and_retire();admission_and_failure();
++    puts("PASS sent wire ownership=1 fifo=1 nested=1 early=1 masks=1 timeout=1 cancel=1 stale=1 teardown=1");
++    return 0;
++}
+-- 
+2.54.0 (Apple Git-157)
+

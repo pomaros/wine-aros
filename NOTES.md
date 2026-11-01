@@ -3,6 +3,17 @@
 
 # Journal
 
+## 2026-11-01 — Copied synchronous transport and owned queue provider
+
+Patches117/118 add scalar MSG_OTHER_PROCESS wire adaptation, independent
+per-thread send/receive stacks, non-consuming readiness polling and sent delivery
+before posted filters. Sanitized adapter/queue HOST gates and the full118-patch
+replay pass; tree1ee8c6d872f5ebaafda24a2192ed64513d4f4b41. The actual Native binding
+passes the advanced ARM64 W-CON/TLS regression with empty sent rundown. Exact
+receipts and paired Windows delivery qualification belong to wincompat-aros.
+Abort-if-hung without trusted queue activity and pointer-bearing layouts remain
+explicitly unsupported. [Design and checks](docs/AROS-SENT.md).
+
 ## 2026-11-01 — Native focus loss and return execute through Wine
 
 Patch107/a8f73ba handles Native deactivation using Wine activation/focus

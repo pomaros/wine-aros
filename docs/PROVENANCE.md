@@ -1290,3 +1290,14 @@ tree3f9fdfa5318774895e11991c57767a67f86cca92. Full Win32u guest objects and DLL
 link pass; actual ARM64 fixture also passes23 direct query assertions, file/two
 workers/68-byte stdout,73 TLS clears and zero resources. Actual paired foreign
 metadata queries and message routing have separate wincompat-aros receipts.
+
+## Copied sent transport (patches117/118)
+
+Original LGPL-2.1-or-later Wine downstream additions, John Knipper; no upstream
+submission or imported translator code. Patch117 supplies the scalar wire adapter,
+owned per-thread send/receive stacks and layout/sanitizer tests. Patch118 supplies
+owned queue provider registration and delivery before posted filters. The MIT
+Native broker contract is supplied externally by wincompat-aros. Complete118-patch
+replay matches tree1ee8c6d872f5ebaafda24a2192ed64513d4f4b41. Adapter and queue HOST
+checks pass separately from Native broker IPC and the live-provider ARM64 W-CON/TLS
+runtime. See [transport scope](AROS-SENT.md) for unsupported layouts/hung detection.
