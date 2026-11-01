@@ -1,0 +1,121 @@
+From 4ad4696e1d5b94ff65da807113a06d2d2e4e4f76 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 04:16:11 +0100
+Subject: [PATCH] Provide Wine performance counters from native architectural
+ time
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 17 +++++++++++++++++
+ dlls/ntdll/aros/realtime.c       | 12 ++++++++++++
+ dlls/ntdll/aros/realtime.h       |  4 ++++
+ dlls/ntdll/aros/tests/realtime.c | 24 ++++++++++++++++++++++++
+ 4 files changed, 57 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index ddeee2cf..64675b8f 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -131,6 +131,13 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_realtime:
++    cmp x8, #0x31 /* NtQueryPerformanceCounter */
++    b.ne .Laros_not_performance
++    stp x0, x1, [sp, #48]
++    mov x10, #32
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_performance:
+     cmp x8, #0x15 /* NtQueryDefaultLocale: ULONG output=x1 */
+     b.ne .Laros_not_locale
+     str x1, [sp, #48]
+@@ -1091,6 +1098,16 @@ __wine_aros_dispatcher:
+     str x10, [x12]
+     b 4f
+ .Laros_not_realtime_reply:
++    cmp x8, #0x31
++    b.ne .Laros_not_performance_reply
++    cbnz w0, 4f
++    ldp x12, x13, [sp, #48]
++    ldp x10, x11, [x20, #8]
++    str x10, [x12]
++    cbz x13, 4f
++    str x11, [x13]
++    b 4f
++.Laros_not_performance_reply:
+     cmp x8, #0x15
+     b.ne .Laros_not_locale_reply
+     cbnz w0, 4f
+diff --git a/dlls/ntdll/aros/realtime.c b/dlls/ntdll/aros/realtime.c
+index 9e75bf47..dfd0129f 100644
+--- a/dlls/ntdll/aros/realtime.c
++++ b/dlls/ntdll/aros/realtime.c
+@@ -28,3 +28,15 @@ int wine_aros_realtime_ticks(const struct wine_aros_realtime_ops *ops,uint64_t *
+     if(ticks>(uint64_t)INT64_MAX-ns/100)return 0;
+     *out=ticks+ns/100;return 1;
+ }
++
++void wine_aros_performance_dispatch(void *opaque,uint64_t (*read_us)(void *),unsigned char packet[256])
++{
++    uint64_t h[6];for(unsigned i=0;i<6;++i)h[i]=get(packet+8*i);
++    uint32_t status=0xc00000bbu;memset(packet,0,256);
++    if(h[0]!=3 || h[1]!=0x31 || h[2]!=32)goto done;
++    if(!h[4] || h[4]>UINT64_MAX-8 || h[5]>UINT64_MAX-8){status=0xc0000005u;goto done;}
++    status=0xc0000001u;if(!read_us)goto done;
++    uint64_t us=read_us(opaque);if(us>(uint64_t)INT64_MAX/10)goto done;
++    put(packet+8,us*10);put(packet+16,UINT64_C(10000000));status=0;
++done:put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/realtime.h b/dlls/ntdll/aros/realtime.h
+index f30152b7..40101269 100644
+--- a/dlls/ntdll/aros/realtime.h
++++ b/dlls/ntdll/aros/realtime.h
+@@ -14,4 +14,8 @@ int wine_aros_realtime_ticks(const struct wine_aros_realtime_ops *,uint64_t *);
+  * status in word0 and signed Windows 100ns ticks since1601 in word1.
+  * Guest output is written by the guest dispatcher only after success. */
+ void wine_aros_realtime_dispatch(const struct wine_aros_realtime_ops *,unsigned char packet[256]);
++/* Protocol32 uses the architectural monotonic microsecond source, shared with
++ * native queue deadlines and KUSER interrupt time. Counter/frequency pointers
++ * are words4/5; successful reply words1/2 are100ns ticks and10MHz. */
++void wine_aros_performance_dispatch(void *,uint64_t (*)(void *),unsigned char packet[256]);
+ #endif
+diff --git a/dlls/ntdll/aros/tests/realtime.c b/dlls/ntdll/aros/tests/realtime.c
+index 94f169d4..86ad3ab4 100644
+--- a/dlls/ntdll/aros/tests/realtime.c
++++ b/dlls/ntdll/aros/tests/realtime.c
+@@ -9,8 +9,32 @@ static int read_clock(void *opaque,int64_t *seconds,uint32_t *ns)
+ {struct clock_data *c=opaque;++c->calls;*seconds=c->seconds;*ns=c->ns;return c->valid;}
+ static void request(uint64_t *p)
+ {memset(p,0,256);p[0]=3;p[1]=0x5a;p[2]=20;p[4]=0x1001;}
++struct monotonic_data {uint64_t us;unsigned calls;};
++static uint64_t read_monotonic(void *opaque)
++{struct monotonic_data *d=opaque;++d->calls;return d->us;}
++static void performance_checks(void)
++{
++    uint64_t p[32];struct monotonic_data d={123456789,0};
++    for(unsigned mode=0;mode<3;++mode) {
++        memset(p,0,sizeof(p));p[0]=3;p[1]=0x31;p[2]=32;p[4]=0x1001;p[5]=mode==0?0:mode==1?0x2003:p[4];
++        wine_aros_performance_dispatch(&d,read_monotonic,(void *)p);
++        assert(!p[0] && p[1]==1234567890 && p[2]==10000000);
++        for(unsigned i=3;i<32;++i)assert(!p[i]);
++    }
++    puts("PASS performance counter microseconds-to100ns, fixed Wine frequency, optional/aliased/unaligned outputs");
++    for(unsigned fault=0;fault<8;++fault) {
++        memset(p,0,sizeof(p));p[0]=3;p[1]=0x31;p[2]=32;p[4]=0x1000;d.us=123;d.calls=0;
++        switch(fault){case 0:p[0]=0;break;case 1:p[1]=0x5a;break;case 2:p[2]=1;break;
++        case 3:p[4]=0;break;case 4:p[4]=UINT64_MAX-7;break;case 5:p[5]=UINT64_MAX;break;
++        case 6:d.us=UINT64_MAX;break;case 7:d.us=(uint64_t)INT64_MAX/10+1;break;}
++        wine_aros_performance_dispatch(&d,read_monotonic,(void *)p);assert(p[0]);
++        assert(d.calls==(fault>=6));for(unsigned i=1;i<32;++i)assert(!p[i]);
++    }
++    puts("PASS performance counter protocol/pointer/provider overflow refuses without output");
++}
+ int main(void)
+ {
++    performance_checks();
+     uint64_t p[32];struct clock_data c={0,0,1,0};struct wine_aros_realtime_ops ops={&c,read_clock};
+     const struct {int64_t sec;uint32_t ns;uint64_t ticks;} cases[]={
+         {-INT64_C(11644473600),0,0},{-1,999999999,UINT64_C(116444735999999999)},
+-- 
+2.54.0 (Apple Git-157)
+

@@ -914,3 +914,10 @@ server/queue.c caret-window/info ownership and state transitions. Bounds-checked
 arithmetic and shared-publication fail-stop follow native provider contracts.
 No external patch imported or upstream submission; independent Windows fixture
 and Native routing remain MIT in wincompat-aros.
+
+## Native performance counter
+
+Patch0088 is John Knipper's LGPL-2.1-or-later extension to the Wine NT transport
+and native realtime module. The counter's100ns units/fixed10MHz frequency match
+pinned Wine dlls/ntdll/unix/sync.c semantics; the architectural source is supplied by the
+original MIT integration. No external patch imported or upstream submission.
