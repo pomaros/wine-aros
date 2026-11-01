@@ -1262,3 +1262,18 @@ GUI passes with distinct TEB PIDs/TIDs, independent documents and survivor;
 advanced ARM64 W-CON passes with73 TLS clears and zero pending/deferred work.
 These are component diagnostics, not coherent-distribution acceptance.
 Runtime receipts live in wincompat-aros/docs/desktop/thread-identity-evidence.json.
+
+
+## Shared Native USER provider (patch115)
+
+Original LGPL-2.1-or-later downstream Wine work, John Knipper; no upstream
+submission. Source f186aff4 replaces the process-local USER allocator with a
+required explicit Native provider. Local table publication/retirement owns the
+canonical lease and fails closed on publication or release error. The HOST-only
+provider fixture tests two tables, allocation refusal and release failure, with
+all existing pinned-byte/alias/generation checks preserved. USER/desktop/queues
+HOST sanitizer, Windows layout and AROS-object checks pass. Full115-patch replay
+matches tree501cfa87917b438b98cf251e021c2879429d6371. Actual advanced ARM64
+W-CON/TLS passes with68-byte stdout, two joined workers,73 clears and zero
+pending/resource counts. Pair and foreign-routing acceptance are tracked
+separately in wincompat-aros; compilation is not Windows execution.

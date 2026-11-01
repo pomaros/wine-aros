@@ -17,6 +17,7 @@ files += [source/'dlls/ntdll/aros'/n for n in ['server_properties.c','server_pro
 files.extend(source/'dlls/ntdll/aros'/n for n in ['server_region.h','server_region.c'])
 extra_sources=[f for f in files[4:] if f.suffix=='.c' and f.parent.name!='tests']
 files.append(source/'dlls/ntdll/aros/waitable.h')
+files.append(source/'dlls/ntdll/aros/tests/user-provider.h')
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 result={'result':'FAIL','scope':__doc__,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip(),'inputs':{str(f):sha(f) for f in files},'commands':[], 'tool_sha256':sha(Path(__file__).resolve()), 'host_compiler':subprocess.check_output(['clang','--version'],text=True).splitlines()[0]}
 result['nls_sha256']=sha(source/'nls/l_intl.nls')

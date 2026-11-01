@@ -3,7 +3,9 @@
 
 # Native USER handle ownership
 
-server_user.c owns USER identities separately from the NT handle table. A
+server_user.c publishes canonical USER identities supplied by a required Native
+provider, separately from the NT handle table. It has no process-local identity
+allocator fallback. A
 native window record borrows an owner pointer and an optional active shared-object
 slot from the same store. No native pointer enters guest memory. The process
 controller must serialize operations and revoke handles before releasing their
@@ -21,10 +23,12 @@ Handles use Wine's first index0x20, stride2 and16-bit generation. Lookup accepts
 Wine's truncated and0xffff-generation forms, including its odd aliases, while
 checking type and the generation of complete handles. The native owner is
 returned only inside the controller. Unlike Wine's wrapping free-list, an entry
-at generation0xfffe is retired permanently, preventing full stale-handle revival.
+at generation0xfffe is retired permanently by the shared provider, preventing
+full stale-handle revival.
 The maximum session table contains32744 entries. Records and lookups use a
 bounded linked list; workloads with large handle populations may need an
-indexed representation. Retired entries consume capacity until process teardown.
+indexed representation. Local records retain borrowed owners only; provider
+generation tombstones survive individual process teardown.
 
 The [test driver](../tools/test-user-handles.py) runs ASan/UBSan HOST checks,
 pinned Windows layout assertions and optional AROS compilation. It checks exact
@@ -32,6 +36,27 @@ published bytes, real shared locators, aliases, wrong type/stale rejection,
 65534 generations without wrap, borrowed-slot validation and injected failures
 at staging, publication and revocation. HOST mechanism evidence is distinct from QEMU consumption of the real RO table
 by the Windows fixture and native Desktop/Message root ownership.
+
+## Shared provider contract
+
+Initialization copies explicit allocate/release operations and their trusted
+Native context. Allocate returns a canonical complete index/generation together
+with its ownership lease. Local bookkeeping is indexed by that returned index;
+multiple process tables can consume one shared allocator without aliases.
+Allocation/publication failure releases the acquired lease before returning.
+Unusable canonical identities or a failed release poison the local shared store.
+
+Revocation publishes inactive type0 before releasing the canonical lease. Local
+owners remain inaccessible if provider release fails; stopped-client destruction
+retries cleanup and reports failure rather than claiming a clean teardown.
+Callbacks must be serialized, failure-atomic and valid through manager destruction.
+Native service/client detach must follow USER manager cleanup, not precede it.
+
+The HOST fixture supplies an explicit test provider. Two separate tables share
+it to check distinct identities, private-owner lookup boundaries and reuse.
+Injected allocation refusal leaves output/backing untouched; injected release
+failure poisons the table and stopped-client cleanup releases the lease. The
+production provider belongs to wincompat-aros's resident Native service.
 
 ## Client-owned objects
 

@@ -13,6 +13,7 @@ if out.exists():p.error('fresh output required')
 if bool(a.sdk)!=bool(a.cross):p.error('--sdk and --cross must be supplied together')
 if subprocess.check_output(['git','status','--porcelain'],cwd=source):p.error('commit the Wine candidate before recording evidence')
 files=[source/'dlls/ntdll/aros'/name for name in ['server_user.c','server_user.h','tests/server_user.c','tests/server-user-layout.c','server_session.h','server_shared.c','server_shared.h']]
+files.append(source/'dlls/ntdll/aros/tests/user-provider.h')
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 result={'result':'FAIL','scope':__doc__,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip(),'inputs':{str(f):sha(f) for f in files},'commands':[], 'tool_sha256':sha(Path(__file__).resolve()), 'host_compiler':subprocess.check_output(['clang','--version'],text=True).splitlines()[0]}
 result['wine_headers']={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}
