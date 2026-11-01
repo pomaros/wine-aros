@@ -1107,3 +1107,17 @@ separately checks two posted waiters, isolated and early cancellation, malformed
 input recovery and stop/join. Native-to-Windows refresh, cross-instance arbitration,
 foreign HWND mapping, notifications and synthesis require additional integration.
 No external upstream submission.
+
+
+## Imported clipboard origin
+
+Patch104 uses the original provider's external-origin metadata to suppress
+publication on read-only close after a Native import. Local changes remain
+publishable. This consumes the extended MIT service contract rather than
+introducing another clipboard store. The Native protocol gate verifies data
+retrieval, no feedback and publication after local modification. Full104-patch
+replay matches the clean candidate tree. Existing real Windows outbound and
+W-CON workloads pass with the rebuilt provider. See
+[import evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-import-evidence.json).
+Automatic Windows refresh and Native-generation/export arbitration require
+additional integration. Private downstream only; no upstream submission.

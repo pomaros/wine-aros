@@ -23,7 +23,8 @@ executes against the Native resident service in a QEMU protocol gate. The [actua
 also passes physical copy/delete/paste and normal rundown through WineProcess.
 [Asynchronous Windows-to-Native publication](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-native-publication-evidence.json)
 also passes an independent unit0 reread after the Windows producer exits.
-Native-to-Windows import and cross-instance sharing remain open. The provider contract is supplied by wincompat-aros, not duplicated
+The [transactional Native import and origin guard](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/clipboard-import-evidence.json)
+passes Native component tests. Automatic Windows refresh and cross-instance sharing remain open. The provider contract is supplied by wincompat-aros, not duplicated
 in the Wine source tree.
 
 ## Ownership

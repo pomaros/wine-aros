@@ -1,0 +1,25 @@
+From d47d635fa4ca7aa78622e866c68c01dfbfecd4eb Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 14:05:48 +0100
+Subject: [PATCH] ntdll: suppress publication feedback for externally imported
+ clipboard data
+
+---
+ dlls/ntdll/aros/server_clipboard.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/dlls/ntdll/aros/server_clipboard.c b/dlls/ntdll/aros/server_clipboard.c
+index 7219db68..2132fd06 100644
+--- a/dlls/ntdll/aros/server_clipboard.c
++++ b/dlls/ntdll/aros/server_clipboard.c
+@@ -56,6 +56,7 @@ static uint32_t publish_snapshot(struct wine_aros_clipboard *s,uint64_t channel,
+     if(!s->publish)return 0;
+     r.thread=channel;code=status(call(s,&r,PC_QUERY));if(code)return code;
+     if(r.sequence==s->export_sequence)return 0;
++    if(r.source==PC_SOURCE_EXTERNAL){*sequence=r.sequence;return 0;}
+     r.format=13;code=call(s,&r,PC_GET);
+     if(code==PC_NOT_FOUND) {
+         code=s->publish(s->publish_opaque,empty,sizeof(empty),r.sequence);
+-- 
+2.54.0 (Apple Git-157)
+
