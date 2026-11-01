@@ -94,3 +94,5 @@
 0093-ntdll-aros-keyboard-state.patch
 0094-ntdll-aros-keyboard-hardware.patch
 0095-win32u-aros-native-keyboard-consumer.patch
+0096-win32u-aros-native-desktop-sentinel.patch
+0097-ntdll-aros-query-file-attributes.patch

@@ -1004,3 +1004,29 @@ full95-patch replay compares the entire Git tree. One physical A reaches EDIT
 under AROS/QEMU after genuine imm32 delayed COM dependencies are staged.
 No mouse, deactivation, full keyboard layout or clean GUI lifecycle claim.
 Runtime evidence belongs to wincompat-aros. No upstream submission.
+
+## Native desktop sentinel (patch96)
+
+Wine-specific integration by John Knipper, LGPL-2.1-or-later. Independent guest
+inspection observed get_win_ptr(EDIT) and get_win_ptr(main) returning valid local
+WNDs, then get_win_ptr(desktop root) returning NULL. The native backend owns its
+Desktop/Message roots without client WND allocation while retaining their creator
+USER identity. Recognize a cached Desktop/Message handle with a live, matching
+shared USER entry as Wine's WND_DESKTOP sentinel when its client pointer is NULL.
+Unknown/stale handles remain rejected. Existing other-process handling is kept.
+This preserves real list_window_parents/GA_ROOT and default system-command
+semantics; no Alt-F4 special case, reparenting or forged message is introduced.
+Full96-patch replay compares the entire candidate Git tree; compilation and runtime
+results are recorded separately in wincompat-aros. No upstream submission.
+
+## Native path attributes (patch97)
+
+Original Wine-specific backend by John Knipper, LGPL-2.1-or-later. Implements
+NtQueryAttributesFile0x3d through protocol4 copied names and40-byte basic metadata,
+preserving failure output. Reuses canonical path validation and an optional
+resource-free native callback. HOST sanitizers, real temporary-directory stat,
+invalid argument refusal, full-width timestamp transport, Windows layout and
+AROS compile pass. Read/create/I-O regressions pass. Full97 replay tree equal;
+actual Windows directory/file/missing-path checks and W-CON PASS under AROS/QEMU.
+Native provider/runtime evidence belongs to wincompat-aros. No upstream submission
+or complete GUI lifecycle claim.

@@ -161,3 +161,19 @@ Font directory opens additionally admit GENERIC_READ|SYNCHRONIZE, share3/5
 and DIRECTORY|SYNCHRONOUS options with optional OPEN_FOR_BACKUP_INTENT.
 The native filesystem still performs actual lock/examine checks; backup intent
 does not bypass native access. This admits directories, not enumeration.
+
+## Path attributes
+
+NtQueryAttributesFile0x3d reuses protocol4 name copying. Original attributes and
+output pointers occupy words4/5; root, flags, name length and structure length
+occupy words12..15. Exactly40 reply bytes are copied on success; failure preserves
+the guest output. Flags0/OBJ_CASE_INSENSITIVE and NULL RootDirectory are admitted.
+The existing bounded absolute C: namespace and UTF16/UTF8 validation apply.
+
+Optional query_attributes returns four64-bit timestamps and32-bit attributes;
+serialization clears padding and never copies native pointers. It retains no
+native handle. The AROS provider uses Lock/Examine/UnLock for directory, normal
+and read-only attributes. The UTC volume profile converts DOS write time; missing
+creation/access/change metadata is zero. Actual Windows/native proof belongs to
+wincompat-aros; unsupported relative roots, long paths and full timestamp metadata
+are not claimed.
