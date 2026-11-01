@@ -4,7 +4,8 @@
 # Native thread queues and shared input
 
 server_queue.c serves get_msg_queue114, get_msg_queue_handle113,
-set_queue_mask116, get_queue_status117 and get_thread_input188. Each live thread
+set_queue_mask116, get_queue_status117, get_thread_input188 and the posted-message
+profile send_message119/MSG_POSTED, post_quit_message120 and get_message122. Each live thread
 has an independently owned queue/input pair, bounded to64 retained queue objects.
 Native thread/channel identities come from the actual process registry. Creation
 requires a bound desktop, which the input owner retains independently of public
@@ -40,13 +41,14 @@ retention after handle close, masks/status, per-thread identity, desktop
 migration and injected retirement failures. The real Windows diagnostic checks
 RO queue/input bytes, stable locators, typed queue handle timeout, refusal of
 NtSetEvent, mask publication and clean close on main plus two workers. These
-checks do not qualify native message delivery or a full MsgWait loop.
+state/wait checks are distinct from posted-message qualification below and a full
+MsgWait loop.
 
-The profile has no message payload lists, PostMessage/SendMessage, timers,
-hooks, attached input groups, foreground activation or input-driver FD. Polling
-events without an FD follows Wine's early return. Shared KUSER tick alignment,
-hung-window timing and native queue producer/wake integration need separate
-qualification. Presentation, text and the interactive editor remain later gates.
+Synchronous sent-message results, notifications/callbacks, hardware messages,
+timers, hooks, attached input groups, foreground activation and input-driver FD
+require separate providers. Polling events without an FD follows Wine's early
+return. Shared KUSER tick alignment and hung-window timing require separate
+qualification. Native presentation and the interactive editor have their own gates.
 Run [test-queues.py](../tools/test-queues.py) for mechanism evidence; actual guest
 receipts live in wincompat-aros/docs/desktop/queue-evidence.json.
 
@@ -75,3 +77,39 @@ retiring queues despite an earlier desktop publication failure, preserving the
 failed verdict while draining ownership. Position/clip flags are unsupported
 until real hardware-message ownership exists. Native cursor images and
 foreground cursor notification are separate from retained handle/count state.
+
+
+## Owned posted messages
+
+Request119 accepts MSG_POSTED with no send flags into an existing recipient
+queue. The recipient is resolved through the native live thread registry;
+posting never creates another thread's queue. Each FIFO entry owns complete
+binary data, full HWND/64-bit parameters, recipient cursor coordinates and
+32-bit monotonic milliseconds. Known abbreviated HWNDs normalize to full USER
+identities. Unknown posted handles remain opaque, following Wine's wire
+semantics. The manager bounds4096 entries and4MiB of retained variable data;
+the wire retains its1MiB complete-request limit.
+
+Request122 filters by message range, queue category and HWND (including child
+windows). HWND1/-1 select thread messages. Peek preserves the entry; PM_REMOVE
+retires exactly the selected entry. A short response reports full payload size
+and STATUS_BUFFER_OVERFLOW without consuming data. The shared changed-bit
+clearing rules and pending masks follow Wine. FIFO/hotkey/quit changes publish
+QS_POSTMESSAGE, QS_ALLPOSTMESSAGE and QS_HOTKEY through the existing typed wait
+predicate. New posts reassert changed bits even when another post is pending.
+
+Request120 stores a separate quit flag/code, replacing an earlier code. Posted
+messages have priority; the quit flag ignores the numeric message filter and
+sign-extends its exit code. Peek retains it and removal retires it. Window
+destruction purges its owning queue's entries before retiring the window; a
+purged WM_QUIT becomes the queue quit flag if one does not exist. Thread/process
+rundown releases all retained entries before queue/input slots and desktop
+ownership. Counters reach zero before successful manager destruction.
+
+Queue publication precedes normal append/removal. Publication failure latches
+fail-stop before another client resumes; stopped-client cleanup still drains
+entries. A pending paint source is explicitly unsupported by get_message until
+WM_PAINT construction is implemented, rather than being reported idle. Native
+hardware, timer and synchronous sent-message delivery are outside this profile.
+Actual Windows and HOST results are scoped in
+[the posted-message evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/posted-message-evidence.json).

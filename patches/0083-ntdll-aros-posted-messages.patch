@@ -1,0 +1,383 @@
+From 82406659f2df1fa8c4a4f0d31e8d6a0a558334e8 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 1 Nov 2026 03:17:02 +0100
+Subject: [PATCH] Retain posted Windows messages and deliver filtered queue
+ reads
+
+---
+ dlls/ntdll/aros/server_desktop.c            |   9 ++
+ dlls/ntdll/aros/server_desktop.h            |   2 +
+ dlls/ntdll/aros/server_queue.c              | 130 +++++++++++++++++++-
+ dlls/ntdll/aros/server_queue.h              |   1 +
+ dlls/ntdll/aros/tests/server-queue-layout.c |   6 +
+ dlls/ntdll/aros/tests/server_queue.c        |  78 +++++++++++-
+ 6 files changed, 220 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index 9ac05db1..3605a376 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -216,6 +216,8 @@ static int destroy_window_leaf(struct wine_aros_desktops *s,struct wine_aros_roo
+ {
+     int ok=1;
+     if(wine_aros_user_free(s->users,w->handle,1)){ok=0;if(!force)return 0;}
++    if(s->retire_window_messages && s->retire_window_messages(s->switch_opaque,w->channel,w->handle))
++        {s->failed=1;s->shared->poisoned=1;ok=0;}
+     unlink_window(w);
+     if(!wine_aros_shared_release(s->shared,w->slot)){s->failed=1;s->shared->poisoned=1;ok=0;}
+     for(struct wine_aros_root_window *p=s->windows;p;p=p->next)if(p->owner==w)p->owner=NULL;
+@@ -461,6 +463,13 @@ static struct wine_aros_root_window *known_window(struct wine_aros_desktops *s,u
+     struct wine_aros_root_info info;
+     return wine_aros_desktop_root_info(s,handle,&info)?wine_aros_user_get(s->users,handle,1,NULL):NULL;
+ }
++int wine_aros_window_is_child(struct wine_aros_desktops *s,uint32_t parent,uint32_t child)
++{
++    struct wine_aros_root_window *p=known_window(s,parent),*w=known_window(s,child);
++    if(!p || !w)return 0;
++    for(w=w->parent;w;w=w->parent)if(w==p)return 1;
++    return 0;
++}
+ static uint32_t publish_paint_force(struct wine_aros_desktops *s,uint64_t channel,int reassert)
+ {
+     if(!channel || !s->publish_paint)return 0;
+diff --git a/dlls/ntdll/aros/server_desktop.h b/dlls/ntdll/aros/server_desktop.h
+index 856bfdf7..2f103045 100644
+--- a/dlls/ntdll/aros/server_desktop.h
++++ b/dlls/ntdll/aros/server_desktop.h
+@@ -42,6 +42,7 @@ struct wine_aros_desktops {
+     uint32_t (*switch_input)(void *,uint64_t,struct wine_aros_desktop *);
+     uint32_t (*prepare_window_input)(void *,uint64_t);
+     uint32_t (*publish_paint)(void *,uint64_t,unsigned,int);
++    uint32_t (*retire_window_messages)(void *,uint64_t,uint32_t);
+     uint32_t default_handle;unsigned live,binding_count,failed;
+ };
+ int wine_aros_desktops_init(struct wine_aros_desktops *,struct wine_aros_winstations *,struct wine_aros_shared_objects *,struct wine_aros_threads *);
+@@ -53,6 +54,7 @@ int wine_aros_desktop_root_info(struct wine_aros_desktops *,uint32_t handle,stru
+ uint32_t wine_aros_window_invalidate(struct wine_aros_desktops *,uint32_t,const struct wine_aros_region *);
+ uint32_t wine_aros_window_validate(struct wine_aros_desktops *,uint32_t);
+ uint32_t wine_aros_window_update(struct wine_aros_desktops *,uint32_t,struct wine_aros_region *,uint32_t *flags);
++int wine_aros_window_is_child(struct wine_aros_desktops *,uint32_t parent,uint32_t child);
+ int wine_aros_windows_forget(struct wine_aros_desktops *,uint64_t);
+ /* Retained native desktop identity for input owners, independent of handles. */
+ uint32_t wine_aros_desktop_current(struct wine_aros_desktops *,uint64_t channel,struct wine_aros_desktop **);
+diff --git a/dlls/ntdll/aros/server_queue.c b/dlls/ntdll/aros/server_queue.c
+index 0d703adb..0d6ebb6c 100644
+--- a/dlls/ntdll/aros/server_queue.c
++++ b/dlls/ntdll/aros/server_queue.c
+@@ -9,6 +9,13 @@
+ #define UNSUPPORTED 0xc00000bbu
+ #define QUEUE_BYTES 96u
+ #define INPUT_BYTES 320u
++struct posted_message {
++    struct posted_message *next;
++    uint64_t wparam,lparam;
++    uint32_t win,msg,x,y,time;
++    size_t length;
++    unsigned char data[];
++};
+ struct wine_aros_queue {
+     struct wine_aros_queue *next;
+     struct wine_aros_queues *owner;
+@@ -17,8 +24,14 @@ struct wine_aros_queue {
+     struct wine_aros_event *event;
+     uint64_t channel,tid;
+     unsigned refs,active,paint_count;
++    struct posted_message *posted,**tail;
++    unsigned hotkeys,quit;
++    uint32_t exit_code;
+     unsigned char payload[QUEUE_BYTES],input_payload[INPUT_BYTES];
+ };
++static uint32_t retire_window_messages(void *,uint64_t,uint32_t);
++static void free_posted(struct wine_aros_queue *q,struct posted_message *m)
++{--q->owner->messages;q->owner->message_bytes-=m->length;free(m);}
+ static uint32_t get(const unsigned char *p)
+ {uint32_t n=0;for(unsigned i=0;i<4;++i)n|=(uint32_t)p[i]<<(8*i);return n;}
+ static void put(unsigned char *p,uint32_t n)
+@@ -57,6 +70,7 @@ static uint32_t create(struct wine_aros_queues *s,uint64_t channel,struct wine_a
+     uint64_t now;uint32_t status=timestamp(s,&now);if(status)return status;
+     q=calloc(1,sizeof(*q));if(!q)return NO_MEMORY;
+     q->owner=s;q->refs=1;q->channel=channel;q->tid=wine_aros_thread_id(t);
++    q->tail=&q->posted;
+     status=wine_aros_desktop_current(s->desktops,channel,&q->desktop);
+     if(!status && !(q->event=wine_aros_event_internal(0)))status=NO_MEMORY;
+     put64(q->input_payload+312,1);
+@@ -96,15 +110,17 @@ static uint32_t publish_paint(void *opaque,uint64_t channel,unsigned count,int r
+ }
+ int wine_aros_queues_init(struct wine_aros_queues *s,struct wine_aros_desktops *desktops,void *opaque,uint64_t (*clock_us)(void *))
+ {
+-    if(!s || s->desktops || s->head || !desktops || !desktops->shared || desktops->switch_input || desktops->prepare_window_input || desktops->publish_paint || desktops->failed || desktops->shared->poisoned || !clock_us)return 0;
++    if(!s || s->desktops || s->head || !desktops || !desktops->shared || desktops->switch_input || desktops->prepare_window_input || desktops->publish_paint || desktops->retire_window_messages || desktops->failed || desktops->shared->poisoned || !clock_us)return 0;
+     s->desktops=desktops;s->clock_opaque=opaque;s->clock_us=clock_us;
+-    desktops->switch_opaque=s;desktops->switch_input=switch_input;desktops->prepare_window_input=prepare_window_input;desktops->publish_paint=publish_paint;return 1;
++    desktops->switch_opaque=s;desktops->switch_input=switch_input;desktops->prepare_window_input=prepare_window_input;desktops->publish_paint=publish_paint;desktops->retire_window_messages=retire_window_messages;return 1;
+ }
+ int wine_aros_queues_forget(struct wine_aros_queues *s,uint64_t channel)
+ {
+     if(!s || !s->desktops)return 0;
+     if(!wine_aros_windows_forget(s->desktops,channel))s->failed=1;
+     struct wine_aros_queue *q=find(s,channel);if(!q)return !s->failed && !store(s)->poisoned;
++    while(q->posted){struct posted_message *m=q->posted;q->posted=m->next;free_posted(q,m);}
++    q->tail=&q->posted;q->quit=q->hotkeys=0;
+     /* Revoke both published objects before releasing desktop ownership. A
+      * failed compound retirement is irreversible and must stop all clients. */
+     retire_slot(s,&q->queue);retire_slot(s,&q->input);
+@@ -121,8 +137,9 @@ int wine_aros_queues_destroy(struct wine_aros_queues *s)
+         if(!q->active){s->failed=1;break;}
+         wine_aros_queues_forget(s,q->channel);
+     }
+-    int ok=!s->failed && !store(s)->poisoned && !s->head && !s->live && !s->active;
++    int ok=!s->failed && !store(s)->poisoned && !s->head && !s->live && !s->active && !s->messages && !s->message_bytes;
+     s->desktops->switch_opaque=NULL;s->desktops->switch_input=NULL;s->desktops->prepare_window_input=NULL;s->desktops->publish_paint=NULL;
++    s->desktops->retire_window_messages=NULL;
+     memset(s,0,sizeof(*s));return ok;
+ }
+ static uint32_t event_probe(void *opaque,uint64_t channel,unsigned prior)
+@@ -151,6 +168,101 @@ uint32_t wine_aros_queue_bits(struct wine_aros_queues *s,uint64_t channel,uint32
+ }
+ static void locator(unsigned char *reply,const struct wine_aros_shared_slot *slot)
+ {put64(reply+8,slot->id);put64(reply+16,slot->offset);}
++static uint64_t get64(const unsigned char *p)
++{return (uint64_t)get(p)|((uint64_t)get(p+4)<<32);}
++static uint32_t queue_publish(struct wine_aros_queue *q,const unsigned char data[QUEUE_BYTES])
++{
++    struct wine_aros_queues *s=q->owner;
++    if(s->failed || store(s)->poisoned || !wine_aros_shared_update(store(s),q->queue,data,QUEUE_BYTES))
++        {s->failed=1;store(s)->poisoned=1;return 0xc0000001u;}
++    memcpy(q->payload,data,QUEUE_BYTES);
++    wine_aros_event_signal(q->event,!!((get(data+12)&get(data+8))|(get(data+20)&get(data+16))));return 0;
++}
++static void clear_posted_bits(unsigned char *data,int any,int hotkeys)
++{
++    uint32_t clear=(!any?0x108u:0)|(!hotkeys?0x80u:0);
++    put(data+12,get(data+12)&~clear);put(data+20,get(data+20)&~clear);
++}
++static uint32_t retire_window_messages(void *opaque,uint64_t channel,uint32_t win)
++{
++    struct wine_aros_queues *s=opaque;struct wine_aros_queue *q=find(s,channel);if(!q)return 0;
++    int removed=0;struct posted_message **link=&q->posted;
++    while(*link) {
++        struct posted_message *m=*link;if(m->win!=win){link=&m->next;continue;}
++        if(m->msg==0x12 && !q->quit){q->quit=1;q->exit_code=(uint32_t)m->wparam;}
++        if(m->msg==0x312)--q->hotkeys;
++        *link=m->next;if(!*link)q->tail=link;free_posted(q,m);removed=1;
++    }
++    if(!removed)return 0;
++    unsigned char data[QUEUE_BYTES];memcpy(data,q->payload,sizeof(data));
++    clear_posted_bits(data,q->posted || q->quit,q->hotkeys);return queue_publish(q,data);
++}
++static uint32_t message_defaults(struct wine_aros_queue *q,uint32_t *x,uint32_t *y,uint32_t *time)
++{
++    unsigned char cursor[28];uint64_t now=q->owner->clock_us(q->owner->clock_opaque);
++    if(now==UINT64_MAX || !wine_aros_desktop_cursor(q->desktop,cursor))return UNSUPPORTED;
++    *x=get(cursor);*y=get(cursor+4);*time=(uint32_t)(now/1000);return 0;
++}
++static uint32_t post_message(struct wine_aros_queues *s,const unsigned char *req,size_t size)
++{
++    if(get(req+16)!=6 || get(req+20))return UNSUPPORTED;
++    struct wine_aros_thread *t=wine_aros_thread_by_id(s->desktops->threads,get(req+12));struct wine_aros_thread_info ti;
++    if(!t || !wine_aros_thread_snapshot(t,&ti) || ti.exited)return 0xc000000bu;
++    struct wine_aros_queue *q=find(s,ti.channel);if(!q)return INVALID;
++    size_t length=size-64;if(s->messages>=4096 || length>4u*1024u*1024u-s->message_bytes)return NO_MEMORY;
++    struct posted_message *m=calloc(1,sizeof(*m)+length);if(!m)return NO_MEMORY;
++    uint32_t status=message_defaults(q,&m->x,&m->y,&m->time);if(status){free(m);return status;}
++    m->win=get(req+24);struct wine_aros_root_info info;
++    if(wine_aros_desktop_root_info(s->desktops,m->win,&info))m->win=info.handle;
++    m->msg=get(req+28);m->wparam=get64(req+32);m->lparam=get64(req+40);m->length=length;
++    if(length)memcpy(m->data,req+64,length);
++    unsigned char data[QUEUE_BYTES];memcpy(data,q->payload,sizeof(data));uint32_t set=0x108u|(m->msg==0x312?0x80u:0);
++    put(data+12,get(data+12)|set);put(data+20,get(data+20)|set);
++    status=queue_publish(q,data);if(status){free(m);return status;}
++    *q->tail=m;q->tail=&m->next;if(m->msg==0x312)++q->hotkeys;++s->messages;s->message_bytes+=length;return 0;
++}
++static uint32_t get_message(struct wine_aros_queue *q,const unsigned char *req,unsigned char *reply,size_t capacity,size_t *extra)
++{
++    uint32_t win=get(req+16),flags=get(req+12),first=get(req+20),last=get(req+24),filter=flags>>16;
++    if(win && win!=1 && win!=UINT32_MAX){struct wine_aros_root_info info;
++        if(!wine_aros_desktop_root_info(q->owner->desktops,win,&info))return 0xc0010578u;win=info.handle;}
++    if(get(req+40))return 0x103u;
++    if(get(q->payload+12)&0x40)return UNSUPPORTED; /* owned sent-message results need a provider */
++    if(!filter)filter=0x1cff;
++    unsigned char data[QUEUE_BYTES];memcpy(data,q->payload,sizeof(data));uint64_t now;
++    uint32_t status=timestamp(q->owner,&now);if(status)return status;put64(data,now);
++    uint32_t clear=0;
++    if(filter&8){clear|=0x98;if(!first && last==UINT32_MAX)clear|=0x100;}
++    if(filter&0x1c07)clear|=0x1c07;if(filter&0x20)clear|=0x20;
++    put(data+20,get(data+20)&~clear);
++    struct posted_message **link=&q->posted,*m=NULL;
++    for(;*link;link=&(*link)->next) {
++        struct posted_message *p=*link;
++        int match=!win || ((win==1 || win==UINT32_MAX)?!p->win:(p->win==win || wine_aros_window_is_child(q->owner->desktops,win,p->win)));
++        if(!match || p->msg<first || p->msg>last)continue;
++        if((filter&8) || ((filter&0x80) && p->msg==0x312)){m=p;break;}
++    }
++    if(m) {
++        put(reply+48,(uint32_t)m->length);
++        if(m->length>capacity-64){status=queue_publish(q,data);return status?status:0x80000005u;}
++        if(flags&1)clear_posted_bits(data,!(q->posted==m && !m->next) || q->quit,q->hotkeys-(m->msg==0x312));
++        status=queue_publish(q,data);if(status)return status;
++        put(reply+8,m->win);put(reply+12,m->msg);put64(reply+16,m->wparam);put64(reply+24,m->lparam);
++        put(reply+32,6);put(reply+36,m->x);put(reply+40,m->y);put(reply+44,m->time);
++        if(m->length)memcpy(reply+64,m->data,m->length);*extra=m->length;
++        if(flags&1){*link=m->next;if(!*link)q->tail=link;if(m->msg==0x312)--q->hotkeys;free_posted(q,m);}return 0;
++    }
++    if((filter&8) && q->quit) {
++        uint32_t x,y,time;status=message_defaults(q,&x,&y,&time);if(status)return status;
++        if(flags&1)clear_posted_bits(data,q->posted!=NULL,q->hotkeys);
++        status=queue_publish(q,data);if(status)return status;
++        put(reply+12,0x12);put64(reply+16,(uint64_t)(int64_t)(int32_t)q->exit_code);put(reply+32,6);
++        put(reply+36,x);put(reply+40,y);put(reply+44,time);if(flags&1)q->quit=0;return 0;
++    }
++    /* Do not turn an unimplemented pending paint source into an idle queue. */
++    if((filter&0x20) && q->paint_count && first<=0xf && last>=0xf)return UNSUPPORTED;
++    put(data+8,get(req+32));put(data+16,get(req+36));status=queue_publish(q,data);return status?status:0x103u;
++}
+ static uint32_t cursor(struct wine_aros_queues *s,struct wine_aros_queue *q,const unsigned char *req,unsigned char *reply)
+ {
+     uint32_t flags=get(req+12),handle=get(req+16);unsigned char desktop[28];
+@@ -174,9 +286,10 @@ uint32_t wine_aros_queues_execute(void *opaque,uint64_t channel,const unsigned c
+ {
+     struct wine_aros_queues *s=opaque;
+     if(!s || !s->desktops || s->failed || store(s)->poisoned || !channel || !req || !reply || !written ||
+-       size!=64 || capacity<64 || get(req+4) || get(req+8)!=capacity-64)return INVALID;
++       size<64 || size>1024u*1024u || capacity<64 || get(req+4)!=size-64 || get(req+8)!=capacity-64)return INVALID;
+     uint32_t op=get(req),status=0;
+-    if(op!=113 && op!=114 && op!=116 && op!=117 && op!=188 && op!=279)return UNSUPPORTED;
++    if(op!=113 && op!=114 && op!=116 && op!=117 && op!=119 && op!=120 && op!=122 && op!=188 && op!=279)return UNSUPPORTED;
++    if(op!=119 && size!=64)return INVALID;
+     memset(reply,0,64);
+     if(!wine_aros_thread_by_channel(s->desktops->threads,channel)){status=0xc000000bu;goto done;}
+     struct wine_aros_queue *q=NULL;
+@@ -195,6 +308,13 @@ uint32_t wine_aros_queues_execute(void *opaque,uint64_t channel,const unsigned c
+     }
+     if(op==117){q=find(s,channel);if(!q)goto done;}
+     else {status=create(s,channel,&q);if(status)goto done;}
++    if(op==119){status=post_message(s,req,size);goto done;}
++    if(op==120) {
++        unsigned char data[QUEUE_BYTES];memcpy(data,q->payload,sizeof(data));
++        put(data+12,get(data+12)|0x108u);put(data+20,get(data+20)|0x108u);
++        status=queue_publish(q,data);if(!status){q->quit=1;q->exit_code=get(req+12);}goto done;
++    }
++    if(op==122){size_t extra=0;status=get_message(q,req,reply,capacity,&extra);put(reply,status);put(reply+4,(uint32_t)extra);*written=64+extra;return 0;}
+     if(op==279){status=cursor(s,q,req,reply);goto done;}
+     if(op==114)locator(reply,q->queue);
+     else if(op==113) {
+diff --git a/dlls/ntdll/aros/server_queue.h b/dlls/ntdll/aros/server_queue.h
+index 4aa9cf92..0005955d 100644
+--- a/dlls/ntdll/aros/server_queue.h
++++ b/dlls/ntdll/aros/server_queue.h
+@@ -12,6 +12,7 @@ struct wine_aros_queues {
+     void *clock_opaque;
+     uint64_t (*clock_us)(void *);
+     unsigned live,active,failed;
++    size_t messages,message_bytes;
+ };
+ int wine_aros_queues_init(struct wine_aros_queues *,struct wine_aros_desktops *,void *,uint64_t (*)(void *));
+ /* Thread is stopped, before desktop bindings and thread registry retire. */
+diff --git a/dlls/ntdll/aros/tests/server-queue-layout.c b/dlls/ntdll/aros/tests/server-queue-layout.c
+index ada96c89..0e9076a7 100644
+--- a/dlls/ntdll/aros/tests/server-queue-layout.c
++++ b/dlls/ntdll/aros/tests/server-queue-layout.c
+@@ -17,3 +17,9 @@ _Static_assert(REQ_set_cursor==279 && offsetof(struct set_cursor_request,flags)=
+ _Static_assert(offsetof(input_shm_t,cursor)==44 && offsetof(input_shm_t,cursor_count)==48 && sizeof(struct shared_cursor)==28 && offsetof(desktop_shm_t,cursor)==4,"cursor shared layout");
+ _Static_assert(offsetof(struct set_cursor_reply,prev_handle)==8 && offsetof(struct set_cursor_reply,prev_count)==12 && offsetof(struct set_cursor_reply,prev_x)==16 && offsetof(struct set_cursor_reply,new_x)==24 && offsetof(struct set_cursor_reply,new_clip)==32 && offsetof(struct set_cursor_reply,last_change)==48,"cursor reply");
+ _Static_assert(SET_CURSOR_HANDLE==1 && SET_CURSOR_COUNT==2 && ERROR_INVALID_CURSOR_HANDLE==1402,"cursor flags/error");
++
++_Static_assert(REQ_send_message==119 && REQ_post_quit_message==120 && REQ_get_message==122,"message operations");
++_Static_assert(offsetof(struct send_message_request,id)==12 && offsetof(struct send_message_request,type)==16 && offsetof(struct send_message_request,flags)==20 && offsetof(struct send_message_request,win)==24 && offsetof(struct send_message_request,msg)==28 && offsetof(struct send_message_request,wparam)==32 && offsetof(struct send_message_request,lparam)==40 && offsetof(struct send_message_request,timeout)==48,"post layout");
++_Static_assert(offsetof(struct get_message_request,flags)==12 && offsetof(struct get_message_request,get_win)==16 && offsetof(struct get_message_request,get_first)==20 && offsetof(struct get_message_request,get_last)==24 && offsetof(struct get_message_request,wake_mask)==32 && offsetof(struct get_message_request,changed_mask)==36 && offsetof(struct get_message_request,internal)==40,"get layout");
++_Static_assert(offsetof(struct get_message_reply,win)==8 && offsetof(struct get_message_reply,msg)==12 && offsetof(struct get_message_reply,wparam)==16 && offsetof(struct get_message_reply,lparam)==24 && offsetof(struct get_message_reply,type)==32 && offsetof(struct get_message_reply,x)==36 && offsetof(struct get_message_reply,y)==40 && offsetof(struct get_message_reply,time)==44 && offsetof(struct get_message_reply,total)==48,"message reply");
++_Static_assert(MSG_POSTED==6 && PM_REMOVE==1 && QS_POSTMESSAGE==8 && QS_HOTKEY==128 && QS_ALLPOSTMESSAGE==256 && QS_ALLINPUT==0x1cff,"posted constants");
+diff --git a/dlls/ntdll/aros/tests/server_queue.c b/dlls/ntdll/aros/tests/server_queue.c
+index ec1f460f..5eb8eea5 100644
+--- a/dlls/ntdll/aros/tests/server_queue.c
++++ b/dlls/ntdll/aros/tests/server_queue.c
+@@ -13,9 +13,85 @@ static uint32_t qr(struct wine_aros_queues *q,uint64_t channel,unsigned op,unsig
+     unsigned char req[64]={0};put(req,op);put(req+12,a);put(req+16,b);put(req+20,c);size_t written;
+     assert(!wine_aros_queues_execute(q,channel,req,64,reply,64,&written) && written==64);return get(reply);
+ }
++static void put_64(unsigned char *p,uint64_t v)
++{put(p,(uint32_t)v);put(p+4,(uint32_t)(v>>32));}
++static uint32_t post_rpc(struct wine_aros_queues *q,uint64_t channel,uint32_t tid,uint32_t win,uint32_t msg,
++    uint64_t wp,uint64_t lp,const void *data,size_t length)
++{
++    unsigned char *req=calloc(1,64+length),out[64];size_t written=0;assert(req);
++    put(req,119);put(req+4,(uint32_t)length);put(req+12,tid);put(req+16,6);put(req+24,win);put(req+28,msg);
++    put_64(req+32,wp);put_64(req+40,lp);if(length)memcpy(req+64,data,length);
++    assert(!wine_aros_queues_execute(q,channel,req,64+length,out,64,&written) && written==64);free(req);return get(out);
++}
++static uint32_t get_rpc(struct wine_aros_queues *q,uint64_t channel,uint32_t flags,uint32_t win,uint32_t first,uint32_t last,
++    size_t capacity,unsigned char *out)
++{
++    unsigned char req[64]={0};size_t written=0;put(req,122);put(req+8,(uint32_t)capacity);put(req+12,flags);
++    put(req+16,win);put(req+20,first);put(req+24,last);put(req+32,8);put(req+36,8);
++    assert(!wine_aros_queues_execute(q,channel,req,64,out,64+capacity,&written) && written==64+get(out+4));return get(out);
++}
++static void message_checks(void)
++{
++    struct fixture f;init(&f);unsigned char out[2112];uint32_t desktop=create(&f,"Default",out);
++    assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,out));register_roots(&f);
++    struct wine_aros_queues q={0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
++    assert(!qr(&q,11,114,0,0,0,out));uint64_t offset=get64(out+16);
++    assert(post_rpc(&q,11,2,0,10,0,0,NULL,0)==0xc000000du); /* recipient has no queue */
++    assert(!qr(&q,22,114,0,0,0,out));
++    assert(!rpc(&f,0,11,144,1,0,0,0,NULL,out));uint32_t root=get(out+8);
++    assert(!window_request(&f,11,root,0,0x8001,0,out));uint32_t parent=get(out+8);
++    assert(!window_request(&f,11,parent,0,0x8001,0x40000000,out));uint32_t child=get(out+8);
++    unsigned char bytes[1025];for(unsigned i=0;i<sizeof(bytes);++i)bytes[i]=(unsigned char)(i*37);
++    assert(get_rpc(&q,11,1,0,0,UINT32_MAX,0,out)==0x103u);
++    uint32_t before_time=(uint32_t)(now_us/1000);
++    assert(!post_rpc(&q,22,1,child&0xffff,0x501,UINT64_C(0xfedcba9876543210),UINT64_C(0x1234567887654321),bytes,sizeof(bytes)));
++    assert(q.messages==1 && q.message_bytes==sizeof(bytes) && (get(memory+offset+16+12)&0x108)==0x108);
++    assert(get_rpc(&q,22,1,0,0,UINT32_MAX,0,out)==0x103u); /* queue isolation */
++    assert(get_rpc(&q,11,1,1,0,UINT32_MAX,0,out)==0x103u); /* thread messages only */
++    assert(get_rpc(&q,11,1,0,0x502,0x600,0,out)==0x103u && q.messages==1);
++    assert(get_rpc(&q,11,1,parent,0,UINT32_MAX,0,out)==0x80000005u && get(out+48)==sizeof(bytes) && q.messages==1);
++    assert(!get_rpc(&q,11,0,parent,0,UINT32_MAX,sizeof(bytes),out) && get(out+8)==child && get(out+12)==0x501);
++    assert(get64(out+16)==UINT64_C(0xfedcba9876543210) && get64(out+24)==UINT64_C(0x1234567887654321));
++    assert(get(out+32)==6 && get(out+44)==before_time && get(out+48)==sizeof(bytes) && !memcmp(out+64,bytes,sizeof(bytes)) && q.messages==1);
++    assert(!get_rpc(&q,11,1,parent,0,UINT32_MAX,sizeof(bytes),out) && !q.messages && !q.message_bytes);
++    assert(!(get(memory+offset+16+12)&0x108));
++    assert(!post_rpc(&q,11,1,0,0x601,1,2,NULL,0));
++    assert(!post_rpc(&q,11,1,parent,0x312,3,4,NULL,0));
++    assert(!get_rpc(&q,11,1|(0x80u<<16),0,0,UINT32_MAX,0,out) && get(out+12)==0x312 && q.messages==1);
++    assert(!(get(memory+offset+16+12)&0x80));
++    assert(!get_rpc(&q,11,1,UINT32_MAX,0,UINT32_MAX,0,out) && get(out+12)==0x601 && !get(out+8));
++    assert(!post_rpc(&q,11,1,child,0x602,0,0,bytes,17));
++    assert(!rpc(&f,0,11,143,child,0,0,0,NULL,out) && !q.messages && !q.message_bytes);
++    assert(!post_rpc(&q,11,1,parent,0x12,99,0,NULL,0));
++    assert(!rpc(&f,0,11,143,parent,0,0,0,NULL,out) && !q.messages);
++    assert(!get_rpc(&q,11,0,0,0x900,0x900,0,out) && get(out+12)==0x12 && get64(out+16)==99);
++    assert(!qr(&q,11,120,(uint32_t)-7,0,0,out));
++    assert(!post_rpc(&q,11,1,0,0x603,0,0,NULL,0));
++    assert(!get_rpc(&q,11,1,0,0,UINT32_MAX,0,out) && get(out+12)==0x603); /* posted before quit */
++    assert(!get_rpc(&q,11,1,0,0x900,0x900,0,out) && get(out+12)==0x12 && get64(out+16)==(uint64_t)-7);
++    assert(get_rpc(&q,11,1,0,0,UINT32_MAX,0,out)==0x103u);
++    for(unsigned i=0;i<4096;++i)assert(!post_rpc(&q,11,1,0,0x700,i,0,NULL,0));
++    assert(post_rpc(&q,11,1,0,0x700,4096,0,NULL,0)==0xc0000017u && q.messages==4096);
++    for(unsigned i=0;i<4096;++i)assert(!get_rpc(&q,11,1,0,0,UINT32_MAX,0,out) && get64(out+16)==i);
++    unsigned char *large=calloc(1,1024*1024);assert(large);
++    for(unsigned i=0;i<4;++i)assert(!post_rpc(&q,11,1,0,0x701,0,0,large,1024*1024-64));
++    assert(post_rpc(&q,11,1,0,0x701,0,0,large,257)==0xc0000017u && q.messages==4 && q.message_bytes==4u*(1024u*1024u-64));free(large);
++    assert(wine_aros_queues_forget(&q,11) && !q.messages && !q.message_bytes);
++    assert(wine_aros_queues_destroy(&q));finish(&f,1);
++    for(unsigned phase=0;phase<2;++phase)for(unsigned fault=1;fault<=3;++fault) {
++        init(&f);desktop=create(&f,"Default",out);assert(!rpc(&f,0,11,183,desktop,0,0,0,NULL,out));
++        q=(struct wine_aros_queues){0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));assert(!qr(&q,11,114,0,0,0,out));
++        if(phase)assert(!post_rpc(&q,11,1,0,0x702,0,0,bytes,17));
++        fail_at=writes+fault;
++        uint32_t status=phase?get_rpc(&q,11,1,0,0,UINT32_MAX,17,out):post_rpc(&q,11,1,0,0x702,0,0,bytes,17);
++        assert(status==0xc0000001u && f.shared.poisoned && q.messages==phase && q.message_bytes==phase*17);fail_at=0;
++        assert(!wine_aros_queues_destroy(&q));finish(&f,0);
++    }
++    puts("PASS posted messages: owned FIFO/data, peek/remove/overflow, filters/children/threads, hotkeys/quit, window purge, quotas, rundown and six publication failures");
++}
+ int main(int argc,char **argv)
+ {
+-    assert(argc==2);nls_path=argv[1];struct fixture f;init(&f);
++    assert(argc==2);nls_path=argv[1];message_checks();struct fixture f;init(&f);
+     unsigned char out[640];uint32_t a=create(&f,"Default",out);assert(!rpc(&f,0,11,183,a,0,0,0,NULL,out));
+     struct wine_aros_queues q={0};assert(wine_aros_queues_init(&q,&f.desktops,NULL,clock_us));
+     assert(!qr(&q,11,117,0,0,0,out) && !q.live);
+-- 
+2.54.0 (Apple Git-157)
+

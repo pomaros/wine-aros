@@ -870,3 +870,13 @@ It uses Wine's driver callback ABI and the existing original copied transport;
 no external implementation imported. The independent native Intuition provider,
 controller routing and Windows bridge fixture live in wincompat-aros under MIT.
 No AROS generic source or Apple platform change; no upstream submission.
+
+
+## Owned posted messages
+
+Patch0083 is John Knipper's LGPL-2.1-or-later native queue/desktop adaptation
+of pinned Wine server/queue.c posted-message semantics. It retains typed thread
+ownership, copied data, filters, quit/hotkey rules and window/thread retirement
+through the original native region/USER/shared owners. Header assertions bind
+all opcodes and layouts. No external patch imported or upstream submission.
+Independent Windows fixture/controller changes live in wincompat-aros under MIT.
