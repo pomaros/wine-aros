@@ -1,0 +1,203 @@
+From 57871c1f354ba86a7078b4e04e5f108ebc992e5e Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Mon, 2 Nov 2026 19:58:05 +0100
+Subject: [PATCH] ntdll: lazy commit in the AROS virtual memory backend
+
+With vm->lazy (restricted API 34 fault repair), MEM_COMMIT charges pages
+without backing them, as Windows does; wine_aros_vm_demand backs a page
+with its logical protection on first access and refuses reserved,
+NOACCESS and unknown pages. Protection changes and decommits of unbacked
+pages only update the ledger. FEX commits whole reserved regions on first
+touch and relies on this.
+---
+ dlls/ntdll/aros/tests/virtual.c | 33 +++++++++++++++++++++++
+ dlls/ntdll/aros/virtual.c       | 47 +++++++++++++++++++++++++++------
+ dlls/ntdll/aros/virtual.h       |  8 ++++++
+ 3 files changed, 80 insertions(+), 8 deletions(-)
+
+diff --git a/dlls/ntdll/aros/tests/virtual.c b/dlls/ntdll/aros/tests/virtual.c
+index 52b37d36..f7c58f9a 100644
+--- a/dlls/ntdll/aros/tests/virtual.c
++++ b/dlls/ntdll/aros/tests/virtual.c
+@@ -156,6 +156,38 @@ static void jit_tests(void)
+     assert(dispatch(&vm,other)==0xc00000bbu && !m.live);
+     assert(wine_aros_vm_destroy(&vm));
+ }
++/* Lazy commit: pages are charged, then backed on first access. */
++static void lazy_tests(void)
++{
++    struct mock m;struct wine_aros_vm vm;
++    struct wine_aros_vm_ops ops={&m,reserve,commit,decommit,release,protect};
++    memset(&vm,0,sizeof(vm));memset(&m,0,sizeof(m));
++    assert(wine_aros_vm_init(&vm,&ops,START,START+COUNT*PAGE,WINE_AROS_VM_NATIVE_ARM64));
++    vm.lazy=1;vm.jit=1;
++    uint64_t base=0,size=6*PAGE,b,s;uint32_t old;
++    assert(!wine_aros_vm_allocate(&vm,&base,&size,0x3000,4) && base==START);
++    for (unsigned i=0;i<6;++i) assert(!m.committed[i]);
++    struct wine_aros_vm_basic info;
++    assert(!wine_aros_vm_query(&vm,base,&info) && info.state==0x1000 && info.protection==4 && info.size==6*PAGE);
++    assert(!wine_aros_vm_demand(&vm,base+PAGE+12) && m.committed[1]==4);
++    assert(!wine_aros_vm_demand(&vm,base+PAGE) && m.committed[1]==4); /* a second faulting thread */
++    b=base+2*PAGE;s=PAGE;assert(!wine_aros_vm_protect(&vm,&b,&s,2,&old) && old==4 && !m.committed[2]);
++    assert(!wine_aros_vm_demand(&vm,base+2*PAGE) && m.committed[2]==2);
++    b=base+PAGE;s=PAGE;assert(!wine_aros_vm_protect(&vm,&b,&s,2,&old) && m.committed[1]==2);
++    b=base+3*PAGE;s=PAGE;assert(!wine_aros_vm_protect(&vm,&b,&s,1,&old));
++    assert(wine_aros_vm_demand(&vm,base+3*PAGE)==0xc0000005u && !m.committed[3]);
++    b=base+4*PAGE;s=PAGE;assert(!wine_aros_vm_protect(&vm,&b,&s,0x40,&old));
++    assert(!wine_aros_vm_demand(&vm,base+4*PAGE) && m.committed[4]==8);
++    b=base+5*PAGE;s=PAGE;assert(!wine_aros_vm_protect(&vm,&b,&s,0x20,&old));
++    assert(!wine_aros_vm_demand(&vm,base+5*PAGE) && m.committed[5]==6);
++    /* Reserved, outside and decommitted pages fault through to Windows. */
++    uint64_t reserved=0,rsize=PAGE;assert(!wine_aros_vm_allocate(&vm,&reserved,&rsize,0x2000,4));
++    assert(wine_aros_vm_demand(&vm,reserved)==0xc0000005u && wine_aros_vm_demand(&vm,START+COUNT*PAGE-PAGE)==0xc0000005u);
++    b=base;s=6*PAGE;assert(!wine_aros_vm_free(&vm,&b,&s,0x4000));
++    for (unsigned i=0;i<6;++i) assert(!m.committed[i]);
++    assert(wine_aros_vm_demand(&vm,base+PAGE)==0xc0000005u);
++    assert(wine_aros_vm_destroy(&vm) && !m.live);
++}
+ static void top_down_tests(void)
+ {
+     struct mock m;struct wine_aros_vm vm;
+@@ -177,6 +209,7 @@ static void top_down_tests(void)
+ int main(void)
+ {
+     jit_tests();
++    lazy_tests();
+     top_down_tests();
+     query_tests();
+     struct mock m;struct wine_aros_vm vm;uint64_t base,size,other,bytes;
+diff --git a/dlls/ntdll/aros/virtual.c b/dlls/ntdll/aros/virtual.c
+index f3f7e206..0325f6b6 100644
+--- a/dlls/ntdll/aros/virtual.c
++++ b/dlls/ntdll/aros/virtual.c
+@@ -31,8 +31,15 @@ struct wine_aros_vm_region
+     struct wine_aros_vm_region *next;
+     uint64_t base, size;
+     uint32_t allocation_protection,type;
++    /* Lazy commit: per page, nonzero once the native page exists. NULL for
++     * registered views, whose pages are always native. */
++    unsigned char *backed;
+     unsigned char pages[]; /* zero = reserved; otherwise logical Windows protection */
+ };
++static int is_backed(const struct wine_aros_vm_region *r,size_t page)
++{
++    return !r->backed || r->backed[page];
++}
+ static int round_range(uint64_t address,uint64_t bytes,uint64_t alignment,uint64_t *base,uint64_t *size)
+ {
+     uint64_t end;
+@@ -142,8 +149,8 @@ uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64
+             link=&(*link)->next;
+         }
+         if (*link && size>(*link)->base-base) return CONFLICT;
+-        if (size/PAGE>SIZE_MAX-sizeof(*r) || !(r=calloc(1,sizeof(*r)+(size_t)(size/PAGE)))) return NO_MEMORY;
+-        r->base=base;r->size=size;r->allocation_protection=protection;
++        if (size/PAGE>(SIZE_MAX-sizeof(*r))/2 || !(r=calloc(1,sizeof(*r)+2*(size_t)(size/PAGE)))) return NO_MEMORY;
++        r->base=base;r->size=size;r->allocation_protection=protection;r->backed=r->pages+size/PAGE;
+         if (!vm->ops.reserve(vm->ops.opaque,base,size)) { free(r);return NO_MEMORY; }
+         r->next=*link;*link=r;created=1;
+     }
+@@ -161,8 +168,10 @@ uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64
+         for (;done<count;++done)
+         {
+             if (r->pages[first+done]) continue;
+-            if (!vm->ops.commit(vm->ops.opaque,base+done*PAGE,access)) break;
++            /* Lazy commit charges the page; the first access backs it. */
++            if (!vm->lazy && !vm->ops.commit(vm->ops.opaque,base+done*PAGE,access)) break;
+             r->pages[first+done]=(unsigned char)protection;
++            r->backed[first+done]=!vm->lazy;
+         }
+         if (done!=count)
+         {
+@@ -171,7 +180,8 @@ uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64
+             {
+                 --done;
+                 if (before[done]) continue;
+-                if (vm->ops.decommit(vm->ops.opaque,base+done*PAGE)) r->pages[first+done]=0;
++                if (!r->backed[first+done] || vm->ops.decommit(vm->ops.opaque,base+done*PAGE))
++                { r->pages[first+done]=0;r->backed[first+done]=0; }
+                 else vm->poisoned=1;
+             }
+             free(before);return vm->poisoned?UNSUCCESSFUL:NO_MEMORY;
+@@ -209,11 +219,32 @@ uint32_t wine_aros_vm_free(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_t *
+     for (size_t i=0;i<count;++i)
+     {
+         if (!r->pages[first+i]) continue;
+-        if (!vm->ops.decommit(vm->ops.opaque,base+i*PAGE)) { vm->poisoned=1;return UNSUCCESSFUL; }
+-        r->pages[first+i]=0;
++        if (is_backed(r,first+i) && !vm->ops.decommit(vm->ops.opaque,base+i*PAGE)) { vm->poisoned=1;return UNSUCCESSFUL; }
++        r->pages[first+i]=0;if (r->backed) r->backed[first+i]=0;
+     }
+     *base_ptr=base;*size_ptr=size;return SUCCESS;
+ }
++uint32_t wine_aros_vm_demand(struct wine_aros_vm *vm,uint64_t address)
++{
++    struct wine_aros_vm_region *r;unsigned access;
++    if (!vm || vm->poisoned) return UNSUCCESSFUL;
++    uint64_t base=address&~(PAGE-1);
++    if (!(r=containing(vm,base,PAGE)) || !r->backed) return UINT32_C(0xc0000005);
++    size_t page=(size_t)((base-r->base)/PAGE);
++    uint32_t protection=r->pages[page];
++    /* Another thread may have backed the page first: its fault resumes. */
++    if (protection && r->backed[page]) return SUCCESS;
++    if (!protection || protection==1) return UINT32_C(0xc0000005);
++    if (protection==0x20) access=3;
++    else if (!access_of(vm,protection,&access)) return UINT32_C(0xc0000005);
++    if (!vm->ops.commit(vm->ops.opaque,base,access)) return NO_MEMORY;
++    if (protection==0x20 && (!vm->ops.protect || !vm->ops.protect(vm->ops.opaque,base,5)))
++    {
++        if (!vm->ops.decommit(vm->ops.opaque,base)) vm->poisoned=1;
++        return UNSUCCESSFUL;
++    }
++    r->backed[page]=1;return SUCCESS;
++}
+ static uint32_t windows_protection(unsigned page)
+ {
+     switch(page) {case 1:case 2:case 4:case 0x20:case 0x40:return page;default:return 0;}
+@@ -238,7 +269,7 @@ uint32_t wine_aros_vm_protect(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_
+     memcpy(before,r->pages+first,count);
+     for(;done<count;++done) {
+         if(before[done]==protection)continue;
+-        if(!vm->ops.protect(vm->ops.opaque,base+done*PAGE,access))break;
++        if(is_backed(r,first+done) && !vm->ops.protect(vm->ops.opaque,base+done*PAGE,access))break;
+         r->pages[first+done]=(unsigned char)protection;
+     }
+     if(done<count) {
+@@ -246,7 +277,7 @@ uint32_t wine_aros_vm_protect(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_
+             --done;if(r->pages[first+done]==before[done])continue;
+             unsigned undo=before[done]==0x20?5:before[done]-1;
+             if(before[done]==0x40)rwx_access(vm,&undo);
+-            if(vm->ops.protect(vm->ops.opaque,base+done*PAGE,undo))r->pages[first+done]=before[done];
++            if(!is_backed(r,first+done) || vm->ops.protect(vm->ops.opaque,base+done*PAGE,undo))r->pages[first+done]=before[done];
+             else vm->poisoned=1;
+         }
+         free(before);return UNSUCCESSFUL;
+diff --git a/dlls/ntdll/aros/virtual.h b/dlls/ntdll/aros/virtual.h
+index a2e6a639..47d216b5 100644
+--- a/dlls/ntdll/aros/virtual.h
++++ b/dlls/ntdll/aros/virtual.h
+@@ -33,6 +33,10 @@ struct wine_aros_vm
+      * API 34 with a JIT mode): PAGE_EXECUTE_READWRITE commits and protects as
+      * native read+write+execute (access 7) for ARM64 and x64 processes. */
+     unsigned jit;
++    /* Set by the controller when the kernel repairs faults on reserved pages
++     * (restricted API 34): MEM_COMMIT only charges pages, as on Windows, and
++     * wine_aros_vm_demand backs each one on its first access. */
++    unsigned lazy;
+ };
+ /* The pool excludes all loader/TEB/mailbox mappings owned outside this ledger.
+  * begin/end are 64KiB aligned. One native controller serializes all operations.
+@@ -54,6 +58,10 @@ uint32_t wine_aros_vm_protect(struct wine_aros_vm *,uint64_t *base,uint64_t *siz
+ /* Retain records on failed release; caller can retry even after poison.
+  * Returns one only when every native reservation was acknowledged released. */
+ int wine_aros_vm_destroy(struct wine_aros_vm *);
++/* First access to a lazily committed private page: backs it with its logical
++ * protection. SUCCESS also when another thread backed it first; ACCESS
++ * VIOLATION for reserved, NOACCESS or unknown pages; failures otherwise. */
++uint32_t wine_aros_vm_demand(struct wine_aros_vm *, uint64_t address);
+ /* Numeric Windows ARM64 MEMORY_BASIC_INFORMATION, including zero padding. */
+ struct wine_aros_vm_basic
+ {
+-- 
+2.54.0 (Apple Git-157)
+

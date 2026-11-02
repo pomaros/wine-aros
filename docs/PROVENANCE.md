@@ -1323,3 +1323,12 @@ ledger tests (JIT commits and protections, Ex packets and refusals) pass with
 ASan/UBSan and the dispatcher assembles. The full 130-patch replay on Wine 11.0
 matches source tree 29478af9860b5f1b4f6d9b06ad93fcd3ee723d58. Runtime evidence
 belongs to wincompat-aros (docs/desktop/fex-exploration-evidence.json).
+
+## Lazy commit (patch131)
+
+Original LGPL-2.1-or-later Wine downstream addition, John Knipper; no upstream
+submission. The AROS virtual memory ledger charges commits and backs pages on
+first access through `wine_aros_vm_demand`. HOST ledger tests (charged commits,
+first-access backing with every protection, refusals, protection changes and
+decommits of unbacked pages) pass with ASan/UBSan. The full 131-patch replay on
+Wine 11.0 matches source tree 1eca9610bfa1380a16b8f71c69f9644900f26f02.

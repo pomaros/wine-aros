@@ -155,6 +155,19 @@ its ARM64EC code bitmap. Address requirements, NUMA nodes and other records
 return STATUS_NOT_SUPPORTED. NtFlushInstructionCache for the current process
 cleans and invalidates by address in the guest, which EL0 may do on AROS.
 
+## Lazy commit (patch131)
+
+With restricted API 34 the controller sets `vm->lazy`: MEM_COMMIT charges
+private pages without backing them, as Windows does, and the first access
+backs each page through the kernel's fault repair. The bootstrap's repair
+asks the controller (command 40), which calls `wine_aros_vm_demand`: a page
+committed with an accessible protection is committed natively with that
+protection (EXECUTE_READ through a published transition, EXECUTE_READWRITE
+as a JIT page); reserved, NOACCESS and unknown pages decline the repair and
+reach Wine as an access violation. Protection changes and decommits of
+unbacked pages only update the ledger. FEX commits whole reserved regions
+when it first touches them and relies on this.
+
 ## Processor number (patch130)
 
 NtGetCurrentProcessorNumber returns the CPU that executed the restricted
