@@ -21,7 +21,8 @@
    patch filenames, one per line; blank lines and # comments are ignored.
 4. Write focused commits in the Wine worktree and export them with git
    format-patch into patches/. Record motivation, host-independent tests,
-   licensing and upstream status for each patch. Avoid generated source dumps.
+   licensing and, for an upstream defect, its [BUGS.md](BUGS.md) entry.
+   Avoid generated source dumps.
 5. Replay the full series on a clean pinned base before publication. Record
    replay/build/test results and the resultant commit/tree identity.
 6. Use separate out-of-tree build directories. Host tools and AROS artifacts
@@ -30,5 +31,7 @@
 
 Do not patch Wine around a defective shared POSIX provider. Fix that provider
 in its canonical owner, or implement a Wine-specific native backend when the
-semantics are genuinely Wine-specific. Upstream submissions are optional and
-require John's authorization; product delivery does not wait for them.
+semantics are genuinely Wine-specific. A defect in upstream Wine code is
+fixed in this queue and listed in [BUGS.md](BUGS.md). Wine refuses
+LLM-generated code, so nothing is submitted upstream; product delivery never
+waits on upstream.

@@ -47,7 +47,8 @@ remain separate from these scripted qualification profiles.
 - Apple platform code belongs in the private native product.
 
 See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
-[provenance](docs/PROVENANCE.md), [AROS NT transport](docs/AROS-DISPATCH.md),
+[provenance](docs/PROVENANCE.md), [upstream defects fixed](docs/BUGS.md),
+[AROS NT transport](docs/AROS-DISPATCH.md),
 [native reservation/query ledger](docs/AROS-VIRTUAL.md),
 [initial process parameters](docs/AROS-PROCESS.md),
 [file handles](docs/AROS-FILES.md),

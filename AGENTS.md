@@ -8,5 +8,8 @@ Follow the wincompat-aros plan and roadmap; do not claim a working port from
 bootstrap files. Generic OS changes belong in the existing aros-core, whose
 own instructions apply. Do not duplicate its POSIX implementation or import
 private ancestry into it. No target access without the native product's current
-hold check and target-control procedure. External upstreams are fetch-only;
-submissions and visibility changes require John's authorization.
+hold check and target-control procedure. External upstreams are fetch-only.
+We carry our own patch queue; upstream defects we fix go in docs/BUGS.md.
+Submit upstream only to a project whose contribution policy accepts
+LLM-written code, and only with John's go-ahead; Wine does not, so no merge
+request goes there. Visibility changes require John's authorization.
