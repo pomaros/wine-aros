@@ -1311,3 +1311,15 @@ HOST sanitizer/layout/AROS-object gate passes at source392a92c; complete119-patc
 isolated-index content replay matches treeb6a1a9f312211af907a14a49a18a3e71d3488f25.
 The live Native service binding passes advanced ARM64 W-CON/TLS. Paired Windows
 abort-if-hung and real unresponsive receiver qualification remain separate.
+
+## JIT pages, NtAllocateVirtualMemoryEx and processor number (patches129/130)
+
+Original LGPL-2.1-or-later Wine downstream additions, John Knipper; no upstream
+submission. Patch129 maps PAGE_EXECUTE_READWRITE to native JIT pages when the
+controller reports them, serves NtAllocateVirtualMemoryEx with the EC code
+attribute and flushes instruction caches in the guest; patch130 serves
+NtGetCurrentProcessorNumber from the restricted thread-info call. HOST virtual
+ledger tests (JIT commits and protections, Ex packets and refusals) pass with
+ASan/UBSan and the dispatcher assembles. The full 130-patch replay on Wine 11.0
+matches source tree 29478af9860b5f1b4f6d9b06ad93fcd3ee723d58. Runtime evidence
+belongs to wincompat-aros (docs/desktop/fex-exploration-evidence.json).

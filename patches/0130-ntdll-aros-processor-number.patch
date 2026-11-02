@@ -1,0 +1,42 @@
+From ad1053dfc4f19ac7ac4720d1ce125a16f4fb4f42 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Mon, 2 Nov 2026 19:30:24 +0100
+Subject: [PATCH 130/130] ntdll: serve NtGetCurrentProcessorNumber in the AROS
+ guest
+
+Restricted API 34 returns the CPU executing the thread-info call; the
+guest returns it directly, as a hint, like Windows.
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 6f96b59a..6b6644ac 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -72,6 +72,8 @@ __wine_aros_dispatcher:
+     cbz x16, .Laros_alert_wait
+     sub x16, x8, #0x93 /* NtFlushInstructionCache cleans caches in the guest. */
+     cbz x16, .Laros_flush_icache
++    sub x16, x8, #0x98 /* NtGetCurrentProcessorNumber: restricted thread info. */
++    cbz x16, .Laros_processor_number
+ .Laros_transport:
+     sub sp, sp, #224
+     stp x9, x30, [sp]
+@@ -1918,3 +1920,13 @@ __wine_aros_dispatcher:
+     mov x16, x30
+     mov x30, x9
+     ret x16
++
++/* NtGetCurrentProcessorNumber: restricted API 34 returns the CPU executing
++ * the thread-info call in x2. Like Windows, the value is a hint. */
++.balign 16
++.Laros_processor_number:
++    svc #0xa54b
++    mov w0, w2
++    mov x16, x30
++    mov x30, x9
++    ret x16
+-- 
+2.54.0 (Apple Git-157)
+

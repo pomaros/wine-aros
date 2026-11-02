@@ -127,3 +127,5 @@
 0126-ntdll-arm64ec-default-x87-control-word.patch
 0127-ntdll-aros-mem-top-down.patch
 0128-ntdll-aros-registry-qword.patch
+0129-ntdll-aros-jit-pages.patch
+0130-ntdll-aros-processor-number.patch

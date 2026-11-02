@@ -1,0 +1,350 @@
+From 420e5ba9d0bfe00590d55a0fa558f16ae7f05625 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Mon, 2 Nov 2026 19:26:56 +0100
+Subject: [PATCH 129/130] ntdll: AROS JIT pages, NtAllocateVirtualMemoryEx and
+ guest cache flush
+
+PAGE_EXECUTE_READWRITE commits and protects as native read+write+execute
+when the controller sets vm->jit (restricted API 34 with a kernel JIT mode),
+for ARM64 and x64 processes alike. NtAllocateVirtualMemoryEx is served for
+the current process with up to four extended parameters, of which only the
+MEM_EXTENDED_PARAMETER_EC_CODE attribute is admitted; it is reported back
+for the controller's ARM64EC code bitmap. NtFlushInstructionCache for the
+current process cleans and invalidates by address in the guest, as Wine's
+Unix side does with __clear_cache.
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 83 ++++++++++++++++++++++++++++++++
+ dlls/ntdll/aros/tests/virtual.c  | 48 +++++++++++++++++-
+ dlls/ntdll/aros/virtual.c        | 47 +++++++++++++++---
+ dlls/ntdll/aros/virtual.h        | 14 ++++--
+ 4 files changed, 181 insertions(+), 11 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 826074b6..6f96b59a 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -70,6 +70,9 @@ __wine_aros_dispatcher:
+     cbz x16, .Laros_raise
+     sub x16, x8, #0xff /* NtWaitForAlertByThreadId waits on the thread's alert event. */
+     cbz x16, .Laros_alert_wait
++    sub x16, x8, #0x93 /* NtFlushInstructionCache cleans caches in the guest. */
++    cbz x16, .Laros_flush_icache
++.Laros_transport:
+     sub sp, sp, #224
+     stp x9, x30, [sp]
+     stp x19, x20, [sp, #16]
+@@ -844,6 +847,34 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_protect:
++    cmp x8, #0x6b /* NtAllocateVirtualMemoryEx: base=x1,size=x2,params=x5,count=x6 */
++    b.ne .Laros_not_allocate_ex
++    cbz x1, 7f
++    cbz x2, 7f
++    cmp x1, x2
++    b.eq 7f
++    cmp x6, #4
++    b.hi 10f /* more extended parameters than the protocol carries */
++    cbz x6, .Laros_allocate_ex_copied
++    cbz x5, 7f
++    mov x11, #0
++    lsl x12, x6, #4
++    add x13, x20, #128
++.Laros_allocate_ex_copy:
++    ldr x14, [x5, x11]
++    str x14, [x13, x11]
++    add x11, x11, #8
++    cmp x11, x12
++    b.lo .Laros_allocate_ex_copy
++.Laros_allocate_ex_copied:
++    stp x1, x2, [sp, #48]
++    ldr x10, [x1]
++    ldr x11, [x2]
++    stp x10, x11, [x20, #96]
++    mov x10, #2
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_allocate_ex:
+     cmp x8, #0x18 /* NtAllocateVirtualMemory: base=x1, size=x3 */
+     b.eq 5f
+     cmp x8, #0x1e /* NtFreeVirtualMemory: base=x1, size=x2 */
+@@ -1740,6 +1771,8 @@ __wine_aros_dispatcher:
+ .Laros_not_protect_reply:
+     cmp x8, #0x18
+     b.eq 8f
++    cmp x8, #0x6b
++    b.eq 8f
+     cmp x8, #0x1e
+     b.ne 4f
+ 8:
+@@ -1835,3 +1868,53 @@ __wine_aros_dispatcher:
+     mov x16, x30
+     mov x30, x9
+     ret x16
++
++/* NtFlushInstructionCache(process, base, size) for the current process: EL0
++ * may clean and invalidate by address (SCTLR_EL1.UCI/UCT), so the guest does
++ * it itself, as Wine's Unix side does with __clear_cache. A null base or
++ * size flushes nothing here: code reaches execution through JIT pages or
++ * kernel publication, which keep their own coherence. Other processes go to
++ * the transport. NZCV is preserved. */
++.balign 16
++.Laros_flush_icache:
++    add x16, x0, #1
++    cbnz x16, .Laros_transport
++    mrs x15, NZCV
++    cbz x1, 2f
++    cbz x2, 2f
++    adds x13, x1, x2
++    b.cs 3f
++    mrs x10, ctr_el0
++    ubfx x11, x10, #16, #4
++    mov x12, #4
++    lsl x11, x12, x11 /* data cache line */
++    and x10, x10, #15
++    lsl x10, x12, x10 /* instruction cache line */
++    sub x12, x11, #1
++    bic x14, x1, x12
++1:
++    dc cvau, x14
++    add x14, x14, x11
++    cmp x14, x13
++    b.lo 1b
++    dsb ish
++    sub x12, x10, #1
++    bic x14, x1, x12
++4:
++    ic ivau, x14
++    add x14, x14, x10
++    cmp x14, x13
++    b.lo 4b
++    dsb ish
++    isb
++2:
++    mov w0, #0
++    b 5f
++3:
++    mov w0, #0x000d
++    movk w0, #0xc000, lsl #16        /* STATUS_INVALID_PARAMETER: range wraps */
++5:
++    msr NZCV, x15
++    mov x16, x30
++    mov x30, x9
++    ret x16
+diff --git a/dlls/ntdll/aros/tests/virtual.c b/dlls/ntdll/aros/tests/virtual.c
+index e6a5151b..52b37d36 100644
+--- a/dlls/ntdll/aros/tests/virtual.c
++++ b/dlls/ntdll/aros/tests/virtual.c
+@@ -29,7 +29,7 @@ static int reserve(void *p,uint64_t base,uint64_t size)
+ }
+ static int commit(void *p,uint64_t base,unsigned access)
+ {
+-    struct mock *m=p;unsigned i=index_of(base);assert(m->reserved[i] && !m->committed[i] && access<=3);
++    struct mock *m=p;unsigned i=index_of(base);assert(m->reserved[i] && !m->committed[i] && (access<=3 || access==7));
+     if (++m->calls==m->fail_commit) return 0;
+     m->committed[i]=access+1;memset(m->data[i],0,PAGE);return 1;
+ }
+@@ -111,6 +111,51 @@ static void query_tests(void)
+     assert(wine_aros_vm_destroy(&vm));
+     puts("PASS query coalescing, image ownership, unknown-range refusal and copied query protocol");
+ }
++static int protect(void *p,uint64_t base,unsigned access)
++{
++    struct mock *m=p;unsigned i=index_of(base);assert(m->committed[i]);
++    m->committed[i]=access+1;return 1;
++}
++static uint64_t dispatch(struct wine_aros_vm *vm,uint64_t *w)
++{
++    unsigned char packet[256];memcpy(packet,w,256);wine_aros_vm_dispatch(vm,packet);
++    memcpy(w,packet,256);return w[0];
++}
++/* PAGE_EXECUTE_READWRITE as JIT pages, and NtAllocateVirtualMemoryEx. */
++static void jit_tests(void)
++{
++    struct mock m;struct wine_aros_vm vm;
++    struct wine_aros_vm_ops ops={&m,reserve,commit,decommit,release,protect};
++    memset(&vm,0,sizeof(vm));memset(&m,0,sizeof(m));
++    assert(wine_aros_vm_init(&vm,&ops,START,START+COUNT*PAGE,WINE_AROS_VM_NATIVE_ARM64));
++    uint64_t base=0,size=PAGE,b,s,z;uint32_t old;
++    assert(wine_aros_vm_allocate(&vm,&base,&size,0x3000,0x40)==0xc00000bbu && !m.live);
++    vm.jit=1;
++    assert(!wine_aros_vm_allocate(&vm,&base,&size,0x3000,0x40) && m.committed[index_of(base)]==8);
++    b=base;s=PAGE;assert(!wine_aros_vm_protect(&vm,&b,&s,4,&old) && old==0x40 && m.committed[index_of(base)]==4);
++    b=base;s=PAGE;assert(!wine_aros_vm_protect(&vm,&b,&s,0x40,&old) && old==4 && m.committed[index_of(base)]==8);
++    struct wine_aros_vm_basic info;assert(!wine_aros_vm_query(&vm,base,&info) && info.protection==0x40);
++    b=base;z=0;assert(!wine_aros_vm_free(&vm,&b,&z,0x8000) && !m.live);
++    /* NtAllocateVirtualMemoryEx with the EC code attribute, top-down. */
++    uint64_t w[32]={3,0x6b,2,0,UINT64_MAX,0x1000,0x2000,0x103000,0x40,0x3000,1,0,0,PAGE,0,0,5,0x40};
++    assert(!dispatch(&vm,w) && w[1]==START+3*65536 && w[2]==PAGE && w[3]==1 && m.committed[48]==8);
++    b=w[1];z=0;assert(!wine_aros_vm_free(&vm,&b,&z,0x8000));
++    uint64_t plain[32]={3,0x6b,2,0,UINT64_MAX,0x1000,0x2000,0x3000,4,0,0,0,0,PAGE};
++    assert(!dispatch(&vm,plain) && plain[1]==START && !plain[3] && m.committed[0]==4);
++    b=plain[1];z=0;assert(!wine_aros_vm_free(&vm,&b,&z,0x8000));
++    /* Refused: address requirements, too many records, reserved bits, unknown
++     * attribute bits, EC code on data pages, aliased outputs, other processes. */
++    uint64_t refused[][4]={{1,0,1,0x40},{5,0x40,5,0x40},{5|0x100,0x40,1,0x40},{5,0x41,1,0x40},{5,0x40,1,4}};
++    for(unsigned i=0;i<5;++i) {
++        uint64_t r[32]={3,0x6b,2,0,UINT64_MAX,0x1000,0x2000,0x3000,refused[i][3],0x3000,refused[i][2],0,0,PAGE,0,0,refused[i][0],refused[i][1]};
++        assert(dispatch(&vm,r)==0xc00000bbu && !r[1] && !m.live);
++    }
++    uint64_t alias[32]={3,0x6b,2,0,UINT64_MAX,0x1000,0x1000,0x3000,4,0,0,0,0,PAGE};
++    assert(dispatch(&vm,alias)==0xc000000du && !m.live);
++    uint64_t other[32]={3,0x6b,2,0,5,0x1000,0x2000,0x3000,4,0,0,0,0,PAGE};
++    assert(dispatch(&vm,other)==0xc00000bbu && !m.live);
++    assert(wine_aros_vm_destroy(&vm));
++}
+ static void top_down_tests(void)
+ {
+     struct mock m;struct wine_aros_vm vm;
+@@ -131,6 +176,7 @@ static void top_down_tests(void)
+ }
+ int main(void)
+ {
++    jit_tests();
+     top_down_tests();
+     query_tests();
+     struct mock m;struct wine_aros_vm vm;uint64_t base,size,other,bytes;
+diff --git a/dlls/ntdll/aros/virtual.c b/dlls/ntdll/aros/virtual.c
+index 80ffa832..f3f7e206 100644
+--- a/dlls/ntdll/aros/virtual.c
++++ b/dlls/ntdll/aros/virtual.c
+@@ -47,10 +47,22 @@ static int permissions(uint32_t protection,unsigned *access)
+     case 1: *access=0;return 1; /* PAGE_NOACCESS */
+     case 2: *access=1;return 1; /* PAGE_READONLY */
+     case 4: *access=3;return 1; /* PAGE_READWRITE */
+-    case 0x40: *access=3;return 1; /* interpreted x64 RWX: data, native NX */
+     default: return 0; /* executable/guard/cache policies need their own path */
+     }
+ }
++/* PAGE_EXECUTE_READWRITE: a native JIT page when the kernel provides them
++ * (read+write+execute, 7); otherwise, for interpreted x64 only, native data
++ * (read+write, NX), since the interpreter never executes guest pages. */
++static int rwx_access(const struct wine_aros_vm *vm,unsigned *access)
++{
++    if (vm->jit) { *access=7;return 1; }
++    if (vm->execution==WINE_AROS_VM_INTERPRETED_X64) { *access=3;return 1; }
++    return 0;
++}
++static int access_of(const struct wine_aros_vm *vm,uint32_t protection,unsigned *access)
++{
++    return protection==0x40 ? rwx_access(vm,access) : permissions(protection,access);
++}
+ int wine_aros_vm_init(struct wine_aros_vm *vm,const struct wine_aros_vm_ops *ops,uint64_t begin,uint64_t end,enum wine_aros_vm_execution execution)
+ {
+     if ((execution!=WINE_AROS_VM_NATIVE_ARM64 && execution!=WINE_AROS_VM_INTERPRETED_X64) || !vm || vm->regions || vm->images || !ops || !ops->reserve || !ops->commit || !ops->decommit || !ops->release ||
+@@ -115,7 +127,7 @@ uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64
+     if (vm->poisoned) return UNSUCCESSFUL;
+     /* MEM_TOP_DOWN only selects the placement of a new reservation. */
+     int top_down=(type&MEM_TOP_DOWN)!=0;type&=~MEM_TOP_DOWN;
+-    if (!type || (type&~(MEM_RESERVE|MEM_COMMIT)) || (protection==0x40 && vm->execution!=WINE_AROS_VM_INTERPRETED_X64) || !permissions(protection,&access)) return NOT_SUPPORTED;
++    if (!type || (type&~(MEM_RESERVE|MEM_COMMIT)) || !access_of(vm,protection,&access)) return NOT_SUPPORTED;
+     /* MEM_COMMIT with a null base implicitly reserves a new allocation. */
+     if (!*base_ptr) type|=MEM_RESERVE;
+     if (!round_range(*base_ptr,*size_ptr,(type&MEM_RESERVE)?GRANULE:PAGE,&base,&size)) return INVALID_PARAMETER;
+@@ -212,13 +224,13 @@ uint32_t wine_aros_vm_protect(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_
+     uint64_t base,size;unsigned access=5;struct wine_aros_vm_region *r;
+     if(!vm || !base_ptr || !size_ptr || !old_ptr || base_ptr==size_ptr)return INVALID_PARAMETER;
+     if(vm->poisoned)return UNSUCCESSFUL;
+-    if(!vm->ops.protect || (protection==0x40 && vm->execution!=WINE_AROS_VM_INTERPRETED_X64) || (protection!=0x20 && !permissions(protection,&access)))return NOT_SUPPORTED;
++    if(!vm->ops.protect || (protection!=0x20 && !access_of(vm,protection,&access)))return NOT_SUPPORTED;
+     if(!round_range(*base_ptr,*size_ptr,PAGE,&base,&size))return INVALID_PARAMETER;
+     r=containing(vm,base,size);
+     if(!r)for(r=vm->images;r;r=r->next)
+         if(base>=r->base && base-r->base<r->size && size<=r->size-(base-r->base))break;
+     if(!r)return NOT_ALLOCATED;
+-    if(protection==0x40 && r->type)return NOT_SUPPORTED; /* emulated private code only */
++    if(protection==0x40 && r->type)return NOT_SUPPORTED; /* private RWX only */
+     if(r->type==0x40000 && protection!=1 && protection!=2 && !(protection==4 && r->allocation_protection==4))return 0xc000004eu;
+     size_t first=(size_t)((base-r->base)/PAGE),count=(size_t)(size/PAGE),done=0;
+     for(size_t i=0;i<count;++i)if(!r->pages[first+i])return 0xc000002du; /* NOT_COMMITTED */
+@@ -232,7 +244,9 @@ uint32_t wine_aros_vm_protect(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_
+     if(done<count) {
+         while(done) {
+             --done;if(r->pages[first+done]==before[done])continue;
+-            if(vm->ops.protect(vm->ops.opaque,base+done*PAGE,before[done]==0x20?5:before[done]==0x40?3:before[done]-1))r->pages[first+done]=before[done];
++            unsigned undo=before[done]==0x20?5:before[done]-1;
++            if(before[done]==0x40)rwx_access(vm,&undo);
++            if(vm->ops.protect(vm->ops.opaque,base+done*PAGE,undo))r->pages[first+done]=before[done];
+             else vm->poisoned=1;
+         }
+         free(before);return UNSUCCESSFUL;
+@@ -349,10 +363,29 @@ void wine_aros_vm_dispatch(struct wine_aros_vm *vm,unsigned char packet[256])
+         memcpy(packet,words,sizeof(words));return;
+     }
+     base=words[12];size=words[13];
+-    if (words[0]==3 && words[2]==2 && (words[1]==0x18 || words[1]==0x1e))
++    uint64_t ec_code=0;
++    if (words[0]==3 && words[2]==2 && (words[1]==0x18 || words[1]==0x1e || words[1]==0x6b))
+     {
+         status=INVALID_PARAMETER;
+         if (words[4]!=UINT64_MAX) status=NOT_SUPPORTED;
++        else if (words[1]==0x6b && words[5] && words[6] && words[5]!=words[6])
++        {
++            /* NtAllocateVirtualMemoryEx: the guest copies up to four
++             * MEM_EXTENDED_PARAMETER records to words 16..23. Only the
++             * attribute flag MEM_EXTENDED_PARAMETER_EC_CODE is admitted; it is
++             * reported back in word 3 for the controller's EC code bitmap. */
++            int admitted=words[7]<=UINT32_MAX && words[8]<=UINT32_MAX && words[10]<=4;
++            for (uint64_t i=0;admitted && i<words[10];++i)
++            {
++                uint64_t type=words[16+2*i]&0xff,value=words[17+2*i];
++                if ((words[16+2*i]>>8) || type!=5 /* MemExtendedParameterAttributeFlags */ ||
++                    (value&~UINT64_C(0x40))) admitted=0;
++                else if (value) ec_code=1;
++            }
++            if (!admitted) status=NOT_SUPPORTED;
++            else if (ec_code && words[8]!=0x40 && words[8]!=0x20) status=NOT_SUPPORTED;
++            else status=wine_aros_vm_allocate(vm,&base,&size,(uint32_t)words[7],(uint32_t)words[8]);
++        }
+         else if (words[1]==0x18 && words[5] && words[7] && words[5]!=words[7])
+         {
+             if (words[6] || words[8]>UINT32_MAX || words[9]>UINT32_MAX) status=NOT_SUPPORTED;
+@@ -365,6 +398,6 @@ void wine_aros_vm_dispatch(struct wine_aros_vm *vm,unsigned char packet[256])
+         }
+     }
+     memset(words,0,sizeof(words));words[0]=status;
+-    if (!status) {words[1]=base;words[2]=size;}
++    if (!status) {words[1]=base;words[2]=size;words[3]=ec_code;}
+     memcpy(packet,words,sizeof(words));
+ }
+diff --git a/dlls/ntdll/aros/virtual.h b/dlls/ntdll/aros/virtual.h
+index cf0529ff..a2e6a639 100644
+--- a/dlls/ntdll/aros/virtual.h
++++ b/dlls/ntdll/aros/virtual.h
+@@ -29,6 +29,10 @@ struct wine_aros_vm
+     struct wine_aros_vm_region *regions, *images;
+     uint64_t begin, end;
+     unsigned poisoned;enum wine_aros_vm_execution execution;
++    /* Set by the controller when the kernel provides JIT pages (restricted
++     * API 34 with a JIT mode): PAGE_EXECUTE_READWRITE commits and protects as
++     * native read+write+execute (access 7) for ARM64 and x64 processes. */
++    unsigned jit;
+ };
+ /* The pool excludes all loader/TEB/mailbox mappings owned outside this ledger.
+  * begin/end are 64KiB aligned. One native controller serializes all operations.
+@@ -41,8 +45,9 @@ uint32_t wine_aros_vm_allocate(struct wine_aros_vm *, uint64_t *base, uint64_t *
+                               uint32_t type, uint32_t protection);
+ uint32_t wine_aros_vm_free(struct wine_aros_vm *, uint64_t *base, uint64_t *size, uint32_t type);
+ /* Page-rounded committed range in one reservation/image. Supports NOACCESS,
+- * READONLY, READWRITE and EXECUTE_READ. Interpreted x64 private RWX is native RW/NX;
+- * native ARM64 and image RWX remain refused. Returns first-page Windows protection.
++ * READONLY, READWRITE and EXECUTE_READ. Private RWX is a native JIT page when
++ * vm->jit is set, native RW/NX for interpreted x64 otherwise, and refused for
++ * native ARM64 without JIT pages; image RWX remains refused. Returns first-page Windows protection.
+  * Failed native changes roll back; failed rollback poisons the ledger. */
+ uint32_t wine_aros_vm_protect(struct wine_aros_vm *,uint64_t *base,uint64_t *size,
+                               uint32_t protection,uint32_t *old_protection);
+@@ -73,6 +78,9 @@ int wine_aros_vm_forget_image(struct wine_aros_vm *, uint64_t base);
+  * allocation pool. Unknown addresses outside it are NOT reported as free.
+  * Failure leaves output untouched; never dereferences the guest address. */
+ uint32_t wine_aros_vm_query(struct wine_aros_vm *, uint64_t address, struct wine_aros_vm_basic *);
+-/* Decode copied protocol-2 allocate/free or protocol-3 query packets in place. */
++/* Decode copied protocol-2 allocate/allocate-ex/free or protocol-3 query
++ * packets in place. A successful NtAllocateVirtualMemoryEx with the EC code
++ * attribute returns 1 in word 3: the caller marks the range in its ARM64EC
++ * code bitmap. */
+ void wine_aros_vm_dispatch(struct wine_aros_vm *, unsigned char packet[256]);
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

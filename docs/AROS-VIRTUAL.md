@@ -137,3 +137,25 @@ and non-executable. Query and protection rollback retain the logical Windows
 rights. Image registration and image W+X transitions remain refused. Native
 operations receive only no-access, read, read/write or read/execute rights.
 This mode is intended for the pinned interpreter, not an ARM64 JIT.
+
+## JIT pages and NtAllocateVirtualMemoryEx (patch129)
+
+When the kernel provides JIT pages (restricted API 34 with a JIT mode), the
+controller sets `vm->jit` and PAGE_EXECUTE_READWRITE commits and protects as
+native read+write+execute for ARM64 and x64 processes alike: genuinely RWX on
+VM guests, switched between writing and executing on the faulting access on
+Apple silicon. Without JIT pages the interpreted-x64 mode keeps native data
+pages and native ARM64 refuses the protection. Image RWX stays refused.
+
+NtAllocateVirtualMemoryEx is served for the current process. The guest copies
+up to four MEM_EXTENDED_PARAMETER records into the packet; only the attribute
+flag MEM_EXTENDED_PARAMETER_EC_CODE is admitted, on executable protections,
+and a successful call reports it back so the controller marks the range in
+its ARM64EC code bitmap. Address requirements, NUMA nodes and other records
+return STATUS_NOT_SUPPORTED. NtFlushInstructionCache for the current process
+cleans and invalidates by address in the guest, which EL0 may do on AROS.
+
+## Processor number (patch130)
+
+NtGetCurrentProcessorNumber returns the CPU that executed the restricted
+thread-info call (API 34), a hint as on Windows.
