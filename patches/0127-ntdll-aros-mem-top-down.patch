@@ -1,0 +1,106 @@
+From 57d965c81c760d1e5abd97a777a7ef5aec48f33a Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Mon, 2 Nov 2026 01:07:27 +0100
+Subject: [PATCH 1/2] ntdll: honour MEM_TOP_DOWN in the AROS virtual memory
+ backend
+
+A reservation without an explicit base and with MEM_TOP_DOWN takes the
+highest granule-aligned free range, as on Windows; with a base the flag does
+not move it. FEX's allocator reserves its spans this way and failed with
+STATUS_NOT_SUPPORTED. Other allocation types stay refused.
+---
+ dlls/ntdll/aros/tests/virtual.c | 19 +++++++++++++++++++
+ dlls/ntdll/aros/virtual.c       | 25 ++++++++++++++++++++++++-
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/tests/virtual.c b/dlls/ntdll/aros/tests/virtual.c
+index 860a3716..e6a5151b 100644
+--- a/dlls/ntdll/aros/tests/virtual.c
++++ b/dlls/ntdll/aros/tests/virtual.c
+@@ -111,8 +111,27 @@ static void query_tests(void)
+     assert(wine_aros_vm_destroy(&vm));
+     puts("PASS query coalescing, image ownership, unknown-range refusal and copied query protocol");
+ }
++static void top_down_tests(void)
++{
++    struct mock m;struct wine_aros_vm vm;
++    init(&vm,&m);
++    uint64_t high=0,low=0,next=0,fixed=START+65536,size=PAGE;
++    /* The window holds four granules: top-down takes the last free one. */
++    assert(!wine_aros_vm_allocate(&vm,&high,&size,0x102000,4) && high==START+3*65536);
++    size=PAGE;assert(!wine_aros_vm_allocate(&vm,&low,&size,0x2000,4) && low==START);
++    size=PAGE;assert(!wine_aros_vm_allocate(&vm,&next,&size,0x103000,4) && next==START+2*65536);
++    /* With an explicit base the flag does not move the reservation. */
++    size=PAGE;assert(!wine_aros_vm_allocate(&vm,&fixed,&size,0x102000,4) && fixed==START+65536);
++    uint64_t none=0;size=PAGE;assert(wine_aros_vm_allocate(&vm,&none,&size,0x102000,4)==0xc0000017u);
++    /* Other allocation types stay refused. */
++    none=0;size=PAGE;assert(wine_aros_vm_allocate(&vm,&none,&size,0x202000,4)==0xc00000bbu);
++    uint64_t sizes[]={PAGE,PAGE,PAGE,PAGE},bases[]={high,low,next,fixed};
++    for(unsigned i=0;i<4;++i){uint64_t b=bases[i],z=0;(void)sizes;assert(!wine_aros_vm_free(&vm,&b,&z,0x8000));}
++    assert(wine_aros_vm_destroy(&vm) && !m.live);
++}
+ int main(void)
+ {
++    top_down_tests();
+     query_tests();
+     struct mock m;struct wine_aros_vm vm;uint64_t base,size,other,bytes;
+     init(&vm,&m);base=0;size=2*PAGE;
+diff --git a/dlls/ntdll/aros/virtual.c b/dlls/ntdll/aros/virtual.c
+index a8f8cfd2..80ffa832 100644
+--- a/dlls/ntdll/aros/virtual.c
++++ b/dlls/ntdll/aros/virtual.c
+@@ -23,6 +23,7 @@
+ #define UNSUCCESSFUL UINT32_C(0xc0000001)
+ #define MEM_COMMIT 0x1000u
+ #define MEM_RESERVE 0x2000u
++#define MEM_TOP_DOWN 0x100000u
+ #define MEM_DECOMMIT 0x4000u
+ #define MEM_RELEASE 0x8000u
+ struct wine_aros_vm_region
+@@ -85,6 +86,26 @@ static int choose_address(struct wine_aros_vm *vm,uint64_t size,uint64_t *base)
+     if (cursor>=vm->end || size>vm->end-cursor) return 0;
+     *base=cursor;return 1;
+ }
++/* MEM_TOP_DOWN: the highest granule-aligned gap that fits. */
++static int choose_address_top(struct wine_aros_vm *vm,uint64_t size,uint64_t *base)
++{
++    uint64_t cursor=vm->begin,found=0;int ok=0;
++    for (struct wine_aros_vm_region *r=vm->regions;;r=r->next)
++    {
++        uint64_t gap_end=r?r->base:vm->end;
++        if (gap_end>cursor && size<=gap_end-cursor)
++        {
++            uint64_t candidate=(gap_end-size)&~(GRANULE-1);
++            if (candidate>=cursor) { found=candidate;ok=1; }
++        }
++        if (!r) break;
++        if (r->base+r->size>UINT64_MAX-(GRANULE-1)) return 0;
++        cursor=(r->base+r->size+GRANULE-1)&~(GRANULE-1);
++        if (cursor>=vm->end) break;
++    }
++    if (ok) *base=found;
++    return ok;
++}
+ uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_t *size_ptr,
+                               uint32_t type,uint32_t protection)
+ {
+@@ -92,13 +113,15 @@ uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64
+     struct wine_aros_vm_region *r;
+     if (!vm || !base_ptr || !size_ptr || base_ptr==size_ptr) return INVALID_PARAMETER;
+     if (vm->poisoned) return UNSUCCESSFUL;
++    /* MEM_TOP_DOWN only selects the placement of a new reservation. */
++    int top_down=(type&MEM_TOP_DOWN)!=0;type&=~MEM_TOP_DOWN;
+     if (!type || (type&~(MEM_RESERVE|MEM_COMMIT)) || (protection==0x40 && vm->execution!=WINE_AROS_VM_INTERPRETED_X64) || !permissions(protection,&access)) return NOT_SUPPORTED;
+     /* MEM_COMMIT with a null base implicitly reserves a new allocation. */
+     if (!*base_ptr) type|=MEM_RESERVE;
+     if (!round_range(*base_ptr,*size_ptr,(type&MEM_RESERVE)?GRANULE:PAGE,&base,&size)) return INVALID_PARAMETER;
+     if (type&MEM_RESERVE)
+     {
+-        if (!base && !choose_address(vm,size,&base)) return NO_MEMORY;
++        if (!base && !(top_down?choose_address_top(vm,size,&base):choose_address(vm,size,&base))) return NO_MEMORY;
+         if (base<vm->begin || base>=vm->end || size>vm->end-base) return CONFLICT;
+         struct wine_aros_vm_region **link=&vm->regions;
+         while (*link && (*link)->base<base)
+-- 
+2.54.0 (Apple Git-157)
+

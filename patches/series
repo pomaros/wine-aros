@@ -125,3 +125,5 @@
 0124-ntdll-aros-native-processor-features.patch
 0125-ntdll-aros-thread-alert-wait.patch
 0126-ntdll-arm64ec-default-x87-control-word.patch
+0127-ntdll-aros-mem-top-down.patch
+0128-ntdll-aros-registry-qword.patch

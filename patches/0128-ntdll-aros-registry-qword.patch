@@ -1,0 +1,66 @@
+From f2c70f7b47feef559af83584f64d100f9e4496e7 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Mon, 2 Nov 2026 01:14:10 +0100
+Subject: [PATCH 2/2] ntdll: provision REG_QWORD values in the AROS registry
+
+Trusted profile provisioning gains wine_aros_registry_qword, used for the
+Windows ARM64 CentralProcessor CP values that describe each processor's
+identification registers.
+---
+ dlls/ntdll/aros/registry.c                | 7 +++++++
+ dlls/ntdll/aros/registry.h                | 2 ++
+ dlls/ntdll/aros/tests/registry-metadata.c | 7 +++++++
+ 3 files changed, 16 insertions(+)
+
+diff --git a/dlls/ntdll/aros/registry.c b/dlls/ntdll/aros/registry.c
+index e1587652..7859b662 100644
+--- a/dlls/ntdll/aros/registry.c
++++ b/dlls/ntdll/aros/registry.c
+@@ -103,6 +103,13 @@ int wine_aros_registry_dword(struct wine_aros_registry *r,const char *path,const
+     unsigned char bytes[4];for(unsigned i=0;i<4;++i)bytes[i]=(unsigned char)(data>>(8*i));
+     uint32_t status=set_value(r,n,v,4,bytes,4);free(v);return !status;
+ }
++int wine_aros_registry_qword(struct wine_aros_registry *r,const char *path,const char *name,uint64_t data)
++{
++    char *s=copy(path),*v=copy(name);if(!s || !v) {free(s);free(v);return 0;}
++    struct wine_aros_registry_node *n=find(r,s);free(s);if(!n) {free(v);return 0;}
++    unsigned char bytes[8];for(unsigned i=0;i<8;++i)bytes[i]=(unsigned char)(data>>(8*i));
++    uint32_t status=set_value(r,n,v,11,bytes,8);free(v);return !status;
++}
+ int wine_aros_registry_string(struct wine_aros_registry *r,const char *path,const char *name,const char *data)
+ {
+     if(!r || !path || !name || !data)return 0;
+diff --git a/dlls/ntdll/aros/registry.h b/dlls/ntdll/aros/registry.h
+index 9c0a1eb6..480ad68c 100644
+--- a/dlls/ntdll/aros/registry.h
++++ b/dlls/ntdll/aros/registry.h
+@@ -30,6 +30,8 @@ int wine_aros_registry_key(struct wine_aros_registry *,const char *absolute_name
+  * ancestor rights change. This is not an NT ACL mutation API. */
+ int wine_aros_registry_key_access(struct wine_aros_registry *,const char *key,uint32_t access);
+ int wine_aros_registry_dword(struct wine_aros_registry *,const char *key,const char *value,uint32_t data);
++/* Trusted profile REG_QWORD provisioning, little-endian. */
++int wine_aros_registry_qword(struct wine_aros_registry *,const char *key,const char *value,uint64_t data);
+ /* Trusted profile REG_SZ provisioning: ASCII input copied as terminated UTF16LE.
+  * Reject non-ASCII/oversize strings before changing an existing value. */
+ int wine_aros_registry_string(struct wine_aros_registry *,const char *key,const char *value,const char *data);
+diff --git a/dlls/ntdll/aros/tests/registry-metadata.c b/dlls/ntdll/aros/tests/registry-metadata.c
+index 101cb163..921ad520 100644
+--- a/dlls/ntdll/aros/tests/registry-metadata.c
++++ b/dlls/ntdll/aros/tests/registry-metadata.c
+@@ -123,6 +123,13 @@ int main(void)
+     unsigned char complete[512];memcpy(complete,saved+32,224);memcpy(complete+224,reply+32,(size_t)required-224);
+     assert(u32(complete)==strlen(longpath)*2);text(complete+4,longpath,strlen(longpath));
+     enumeration_tests(&r,&h);
++    /* REG_QWORD provisioning, as the CentralProcessor CP values use. */
++    const char *cpu="\\Registry\\Machine\\QwordCase";
++    assert(wine_aros_registry_key(&r,cpu));assert(wine_aros_registry_key_access(&r,cpu,0x20019));
++    assert(wine_aros_registry_qword(&r,cpu,"CP 4000",0x00000000610f0230ull));
++    uint64_t cpukey=open_key(&r,"\\registry\\machine\\qwordcase",0x20019);
++    query(&r,0x13,cpukey,0,2,100,reply);
++    assert(!u64(reply) && u32(reply+36)==11 && u32(reply+40)==8 && u64(reply+44)==0x610f0230ull);
+     wine_aros_registry_destroy(&r);wine_aros_handles_destroy(&h);
+     assert(!r.nodes && !r.queries && !r.query_count);
+     puts("PASS registry metadata: genuine owned children/statistics, preserved case, clock mutations, short buffers, rights and immutable service-bound snapshots");
+-- 
+2.54.0 (Apple Git-157)
+
