@@ -1,0 +1,252 @@
+From d81982ae0b6b1a12b3612bd0bbfce8ae777d6bd0 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Mon, 2 Nov 2026 20:55:37 +0100
+Subject: [PATCH] ntdll: NtDuplicateObject within the AROS process
+
+Duplicated handles share their object, which is destroyed (and its guard
+consulted) only when the last handle closes; pins stay per handle. The
+current-thread pseudo-handle opens a real handle on the caller's thread.
+Other processes and process handles are refused. FEX duplicates the
+current thread handle at startup.
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 14 ++++++++++++
+ dlls/ntdll/aros/object.c         | 36 +++++++++++++++++++++++++++---
+ dlls/ntdll/aros/object.h         |  5 +++++
+ dlls/ntdll/aros/tests/thread.c   | 38 ++++++++++++++++++++++++++++++++
+ dlls/ntdll/aros/thread.c         | 36 ++++++++++++++++++++++++++++++
+ dlls/ntdll/aros/thread.h         |  4 ++++
+ 6 files changed, 130 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 6b6644ac..8ebce75d 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -640,6 +640,11 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_create_thread:
++    cmp x8, #0x3c /* NtDuplicateObject: optional target handle output=x3. */
++    b.ne .Laros_not_duplicate
++    str x3, [sp, #48]
++    b 6f
++.Laros_not_duplicate:
+     cmp x8, #0xe /* NtSetEvent, optional LONG previous-state output. */
+     b.ne .Laros_not_set_event
+     str x1, [sp, #48]
+@@ -1700,6 +1705,8 @@ __wine_aros_dispatcher:
+     str x10, [x12]
+     b 4f
+ .Laros_not_thread_reply:
++    cmp x8, #0x3c
++    b.eq .Laros_duplicate_reply
+     cmp x8, #0x48
+     b.eq .Laros_event_reply
+     cmp x8, #0xe
+@@ -1711,6 +1718,13 @@ __wine_aros_dispatcher:
+     ldr w10, [x20, #8]
+     str w10, [x12]
+     b 4f
++.Laros_duplicate_reply:
++    cbnz w0, 4f
++    ldr x12, [sp, #48]
++    cbz x12, 4f
++    ldr x10, [x20, #8]
++    str x10, [x12]
++    b 4f
+ .Laros_event_reply:
+     cbnz w0, 4f
+     ldr x12, [sp, #48]
+diff --git a/dlls/ntdll/aros/object.c b/dlls/ntdll/aros/object.c
+index 974f2e07..f61fccdf 100644
+--- a/dlls/ntdll/aros/object.c
++++ b/dlls/ntdll/aros/object.c
+@@ -6,6 +6,9 @@ struct wine_aros_object
+ {
+     struct wine_aros_object *next;
+     uint64_t handle;unsigned type,pins;void *data;void (*destroy)(void *);uint32_t (*guard)(void *);
++    /* Handles duplicated from one another share this count; the object is
++     * destroyed, and its guard consulted, only when the last one closes. */
++    unsigned *shared;
+ };
+ uint64_t wine_aros_handle_add(struct wine_aros_handles *table,unsigned type,void *data,void (*destroy)(void *))
+ {
+@@ -13,7 +16,7 @@ uint64_t wine_aros_handle_add(struct wine_aros_handles *table,unsigned type,void
+     if(!table || !type || !data || !destroy || table->next>UINT64_MAX-4) return 0;
+     if(!(o=malloc(sizeof(*o))))return 0;
+     if(!table->next)table->next=4;
+-    o->guard=NULL;o->pins=0;o->handle=table->next;table->next+=4;o->type=type;o->data=data;o->destroy=destroy;
++    o->guard=NULL;o->pins=0;o->shared=NULL;o->handle=table->next;table->next+=4;o->type=type;o->data=data;o->destroy=destroy;
+     o->next=table->objects;table->objects=o;return o->handle;
+ }
+ void *wine_aros_handle_get(struct wine_aros_handles *table,uint64_t id,unsigned type)
+@@ -42,14 +45,41 @@ uint32_t wine_aros_handle_close(struct wine_aros_handles *table,uint64_t id)
+     while(*p && (*p)->handle!=id)p=&(*p)->next;
+     if(!(o=*p))return 0xc0000008u;
+     if(o->pins)return 0xc0000235u; /* STATUS_HANDLE_NOT_CLOSABLE */
++    if(o->shared && *o->shared>1) {--*o->shared;*p=o->next;free(o);return 0;}
+     if(o->guard) {uint32_t status=o->guard(o->data);if(status)return status;}
+-    *p=o->next;o->destroy(o->data);free(o);return 0;
++    *p=o->next;free(o->shared);o->destroy(o->data);free(o);return 0;
++}
++uint64_t wine_aros_handle_duplicate(struct wine_aros_handles *table,uint64_t id)
++{
++    struct wine_aros_object *o=table->objects,*copy;
++    while(o && o->handle!=id)o=o->next;
++    if(!o || table->next>UINT64_MAX-4 || (o->shared && *o->shared==UINT32_MAX))return 0;
++    if(!o->shared) {
++        if(!(o->shared=malloc(sizeof(*o->shared))))return 0;
++        *o->shared=1;
++    }
++    if(!(copy=malloc(sizeof(*copy)))) {
++        if(*o->shared==1) {free(o->shared);o->shared=NULL;}
++        return 0;
++    }
++    *copy=*o;copy->pins=0;copy->handle=table->next;table->next+=4;++*o->shared;
++    copy->next=table->objects;table->objects=copy;return copy->handle;
++}
++unsigned wine_aros_handle_type(struct wine_aros_handles *table,uint64_t id)
++{
++    for(struct wine_aros_object *o=table->objects;o;o=o->next)if(o->handle==id)return o->type;
++    return 0;
+ }
+ void wine_aros_handles_close_type(struct wine_aros_handles *table,unsigned type)
+ {
+     struct wine_aros_object **p=&table->objects,*o;
+     while((o=*p)) {
+-        if(!type || o->type==type) {*p=o->next;o->destroy(o->data);free(o);}
++        if(!type || o->type==type) {
++            *p=o->next;
++            if(o->shared && *o->shared>1)--*o->shared;
++            else {free(o->shared);o->destroy(o->data);}
++            free(o);
++        }
+         else p=&o->next;
+     }
+ }
+diff --git a/dlls/ntdll/aros/object.h b/dlls/ntdll/aros/object.h
+index afb7f1c5..ba2927a6 100644
+--- a/dlls/ntdll/aros/object.h
++++ b/dlls/ntdll/aros/object.h
+@@ -25,6 +25,11 @@ void *wine_aros_handle_get(struct wine_aros_handles *,uint64_t,unsigned type);
+ int wine_aros_handle_guard(struct wine_aros_handles *,uint64_t,uint32_t (*)(void *));
+ int wine_aros_handle_pin(struct wine_aros_handles *,uint64_t,int acquire);
+ uint32_t wine_aros_handle_close(struct wine_aros_handles *,uint64_t);
++/* A new handle to the same object (NtDuplicateObject): the object is destroyed
++ * when the last of its handles closes. Pins stay per handle. Zero on failure. */
++uint64_t wine_aros_handle_duplicate(struct wine_aros_handles *,uint64_t);
++/* Object type behind a handle, zero when unknown. */
++unsigned wine_aros_handle_type(struct wine_aros_handles *,uint64_t);
+ void wine_aros_handles_close_type(struct wine_aros_handles *,unsigned type);
+ void wine_aros_handles_destroy(struct wine_aros_handles *);
+ #endif
+diff --git a/dlls/ntdll/aros/tests/thread.c b/dlls/ntdll/aros/tests/thread.c
+index a018dade..2fb30ecc 100644
+--- a/dlls/ntdll/aros/tests/thread.c
++++ b/dlls/ntdll/aros/tests/thread.c
+@@ -236,8 +236,46 @@ static void native_thread_identities(void)
+     assert(wine_aros_thread_finish(&a,at,0) && wine_aros_thread_finish(&b,bt,0));
+     assert(wine_aros_threads_destroy(&a) && wine_aros_threads_destroy(&b) && !a_handles.objects && !b_handles.objects);
+ }
++static unsigned destroyed;
++static void count_destroy(void *p) { (void)p;++destroyed; }
++static uint64_t duplicate(struct wine_aros_threads *t,uint64_t caller,uint64_t process,uint64_t source,
++    uint64_t output,uint64_t access,uint64_t options,uint64_t *handle)
++{
++    uint64_t w[32]={3,0x3c,1,0,process,source,UINT64_MAX,output,access,0,options};
++    wine_aros_duplicate_dispatch(t,caller,(void *)w);*handle=w[1];return w[0];
++}
++/* NtDuplicateObject: current-thread pseudo-handle, shared objects, close-source. */
++static void duplicate_object(void)
++{
++    struct wine_aros_handles handles={0};struct wine_aros_threads t={0};
++    struct wine_aros_thread *thread=NULL;uint64_t th=0,h,h2,h3;int data=0;
++    assert(wine_aros_threads_init(&t,&handles,7) && !wine_aros_thread_prepare(&t,1,ALL,1,&thread,&th));
++    assert(wine_aros_thread_bind(&t,thread,55,0x201000000));
++    assert(!duplicate(&t,55,UINT64_MAX,UINT64_MAX-1,0x1000,0x4a,0,&h) && h && h!=th);
++    assert(wine_aros_handle_get(&handles,h,WINE_AROS_THREAD)==thread);
++    assert(duplicate(&t,56,UINT64_MAX,UINT64_MAX-1,0x1000,0x4a,0,&h2)==0xc0000008u && !h2);
++    assert(duplicate(&t,55,UINT64_MAX,UINT64_MAX-1,0x1000,0x400000,0,&h2)==0xc0000022u);
++    assert(!wine_aros_handle_close(&handles,h) && wine_aros_handle_get(&handles,th,WINE_AROS_THREAD)==thread);
++    /* A generic object survives until its last duplicate closes. */
++    uint64_t object=wine_aros_handle_add(&handles,WINE_AROS_FILE,&data,count_destroy);assert(object);
++    assert(!duplicate(&t,55,UINT64_MAX,object,0x1000,0,2,&h2) && h2 && h2!=object);
++    assert(!duplicate(&t,55,UINT64_MAX,h2,0x1000,0,3,&h3) && h3 && !wine_aros_handle_get(&handles,h2,WINE_AROS_FILE));
++    assert(!wine_aros_handle_close(&handles,object) && !destroyed && wine_aros_handle_get(&handles,h3,WINE_AROS_FILE)==&data);
++    assert(!wine_aros_handle_close(&handles,h3) && destroyed==1);
++    /* Refusals: other processes, process handles, unknown handles, options. */
++    assert(duplicate(&t,55,5,th,0x1000,0,2,&h2)==0xc00000bbu);
++    assert(duplicate(&t,55,UINT64_MAX,UINT64_MAX,0x1000,0,2,&h2)==0xc00000bbu);
++    assert(duplicate(&t,55,UINT64_MAX,0x7777,0x1000,0,2,&h2)==0xc0000008u);
++    assert(duplicate(&t,55,UINT64_MAX,th,0x1000,0,8,&h2)==0xc000000du);
++    /* Closing a type with duplicates destroys the object once. */
++    object=wine_aros_handle_add(&handles,WINE_AROS_FILE,&data,count_destroy);
++    assert(!duplicate(&t,55,UINT64_MAX,object,0x1000,0,2,&h2));
++    wine_aros_handles_close_type(&handles,WINE_AROS_FILE);assert(destroyed==2);
++    assert(wine_aros_thread_finish(&t,thread,0) && wine_aros_threads_destroy(&t) && !handles.objects);
++}
+ int main(void)
+ {
++    duplicate_object();
+     transport();
+     query_last();
+     terminate_self();
+diff --git a/dlls/ntdll/aros/thread.c b/dlls/ntdll/aros/thread.c
+index fee4ca13..49c9a845 100644
+--- a/dlls/ntdll/aros/thread.c
++++ b/dlls/ntdll/aros/thread.c
+@@ -272,3 +272,39 @@ void wine_aros_thread_object_query_dispatch(struct wine_aros_threads *threads,ui
+ done:
+     wine_aros_thread_release(held);put(packet,status);
+ }
++/* NtDuplicateObject within the current process. The current-thread
++ * pseudo-handle opens a real handle on the caller's thread object; any other
++ * handle is duplicated in the table, sharing its object. */
++void wine_aros_duplicate_dispatch(struct wine_aros_threads *threads,uint64_t caller_channel,unsigned char packet[256])
++{
++    uint64_t w[32],handle=0;uint32_t status=INVALID_PARAMETER;
++    memcpy(w,packet,sizeof(w));
++    uint64_t source=w[5],output=w[7],options=w[10];
++    if(!threads || !threads->handles || w[0]!=3 || w[1]!=0x3c || w[2]!=1 || (options&~UINT64_C(7)) ||
++       w[8]>UINT32_MAX || w[9]>UINT32_MAX)
++        ;
++    else if(w[4]!=UINT64_MAX || w[6]!=UINT64_MAX) status=0xc00000bbu; /* other processes */
++    else if(source==UINT64_MAX-1)
++    {
++        /* GetCurrentThread(): DUPLICATE_CLOSE_SOURCE has nothing to close. */
++        struct wine_aros_thread *thread=wine_aros_thread_by_channel(threads,caller_channel);
++        if(!thread) status=INVALID_HANDLE;
++        else if(!(options&2) && (w[8]&~THREAD_ALL_ACCESS)) status=ACCESS_DENIED;
++        else if(!output) status=0;
++        else if(!(handle=wine_aros_handle_add(threads->handles,WINE_AROS_THREAD,thread,release_handle))) status=NO_MEMORY;
++        else {++thread->references;status=0;}
++    }
++    else if(source==UINT64_MAX) status=0xc00000bbu; /* process handles are not objects here */
++    else if(!wine_aros_handle_type(threads->handles,source)) status=INVALID_HANDLE;
++    else
++    {
++        status=0;
++        if(output && !(handle=wine_aros_handle_duplicate(threads->handles,source))) status=NO_MEMORY;
++        if(!status && (options&1) && (status=wine_aros_handle_close(threads->handles,source)) && handle)
++        {
++            wine_aros_handle_close(threads->handles,handle);handle=0;
++        }
++    }
++    memset(w,0,sizeof(w));w[0]=status;w[1]=status?0:handle;
++    memcpy(packet,w,sizeof(w));
++}
+diff --git a/dlls/ntdll/aros/thread.h b/dlls/ntdll/aros/thread.h
+index d5d58a93..a3c1f7aa 100644
+--- a/dlls/ntdll/aros/thread.h
++++ b/dlls/ntdll/aros/thread.h
+@@ -90,4 +90,8 @@ void wine_aros_thread_terminate_dispatch(struct wine_aros_threads *,uint64_t cal
+  * bytes24..79=OBJECT_BASIC_INFORMATION. Word31 permits ReturnLength storage
+  * only after its numeric range is validated. Unknown callers/handles refused. */
+ void wine_aros_thread_object_query_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
++/* Protocol1 NtDuplicateObject: words4..10 carry source process, source handle,
++ * target process, target handle output, access, attributes and options.
++ * Current process only; reply word1 is the new handle. */
++void wine_aros_duplicate_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

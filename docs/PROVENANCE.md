@@ -1332,3 +1332,13 @@ first access through `wine_aros_vm_demand`. HOST ledger tests (charged commits,
 first-access backing with every protection, refusals, protection changes and
 decommits of unbacked pages) pass with ASan/UBSan. The full 131-patch replay on
 Wine 11.0 matches source tree 1eca9610bfa1380a16b8f71c69f9644900f26f02.
+
+## Handle duplication (patch132)
+
+Original LGPL-2.1-or-later Wine downstream addition, John Knipper; no upstream
+submission. NtDuplicateObject within the process: duplicated handles share
+their object, destroyed with its last handle; the current-thread pseudo-handle
+opens a real thread handle. HOST thread/handle tests pass with ASan/UBSan. The
+full 132-patch replay on Wine 11.0 matches source tree
+839e2e57981655a28e8e5bd2137bc22c9efbcb49. With it, unmodified FEX runs the x64
+reference console to a clean exit on AROS/QEMU (wincompat-aros w-fex-xlt).

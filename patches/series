@@ -130,3 +130,4 @@
 0129-ntdll-aros-jit-pages.patch
 0130-ntdll-aros-processor-number.patch
 0131-ntdll-aros-lazy-commit.patch
+0132-ntdll-aros-duplicate-object.patch
