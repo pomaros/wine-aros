@@ -168,6 +168,14 @@ reach Wine as an access violation. Protection changes and decommits of
 unbacked pages only update the ledger. FEX commits whole reserved regions
 when it first touches them and relies on this.
 
+## High window (patch133)
+
+With restricted API 34 the controller adds the kernel's high window
+[0x1000000000,0x2000000000) to the pool. Top-down reservations prefer it and
+bottom-up ones the main window; ARM64EC code ranges stay in the main window,
+which the EC code bitmap covers. FEX reserves about 784 MiB per thread for
+its lookup caches.
+
 ## Processor number (patch130)
 
 NtGetCurrentProcessorNumber returns the CPU that executed the restricted

@@ -1,0 +1,221 @@
+From caf91779f6cd37cca53e80c22982c18cc874b655 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Mon, 2 Nov 2026 21:26:27 +0100
+Subject: [PATCH] ntdll: a second, high window in the AROS virtual memory pool
+
+Top-down reservations prefer the high window and bottom-up ones the main
+window; ARM64EC code ranges stay in the main window, which the EC code
+bitmap covers. Queries report free gaps per window and views may not
+overlap either. FEX reserves about 784 MiB per thread for its lookup
+caches, which exhausted the 4 GiB window.
+---
+ dlls/ntdll/aros/tests/virtual.c | 32 +++++++++++++++
+ dlls/ntdll/aros/virtual.c       | 69 ++++++++++++++++++++++++---------
+ dlls/ntdll/aros/virtual.h       |  3 ++
+ 3 files changed, 86 insertions(+), 18 deletions(-)
+
+diff --git a/dlls/ntdll/aros/tests/virtual.c b/dlls/ntdll/aros/tests/virtual.c
+index f7c58f9a..9f37ccf3 100644
+--- a/dlls/ntdll/aros/tests/virtual.c
++++ b/dlls/ntdll/aros/tests/virtual.c
+@@ -188,6 +188,37 @@ static void lazy_tests(void)
+     assert(wine_aros_vm_demand(&vm,base+PAGE)==0xc0000005u);
+     assert(wine_aros_vm_destroy(&vm) && !m.live);
+ }
++/* Two windows carved from the mock's range: main [START,START+64K) and high
++ * [START+128K,START+256K). */
++static void window_tests(void)
++{
++    struct mock m;struct wine_aros_vm vm;
++    struct wine_aros_vm_ops ops={&m,reserve,commit,decommit,release,protect};
++    memset(&vm,0,sizeof(vm));memset(&m,0,sizeof(m));
++    assert(wine_aros_vm_init(&vm,&ops,START,START+65536,WINE_AROS_VM_NATIVE_ARM64));
++    vm.high_begin=START+2*65536;vm.high_end=START+4*65536;
++    uint64_t low=0,high=0,next=0,again=0,size=PAGE,b;
++    /* Top-down prefers the high window; bottom-up the main window. */
++    assert(!wine_aros_vm_allocate(&vm,&high,&size,0x102000,4) && high==START+3*65536);
++    size=PAGE;assert(!wine_aros_vm_allocate(&vm,&low,&size,0x2000,4) && low==START);
++    /* The main window is full: bottom-up continues in the high window. */
++    size=PAGE;assert(!wine_aros_vm_allocate(&vm,&next,&size,0x2000,4) && next==START+2*65536);
++    /* EC code stays in the main window, which is full. */
++    uint64_t w[32]={3,0x6b,2,0,UINT64_MAX,0x1000,0x2000,0x102000,0x40,0x3000,1,0,0,PAGE,0,0,5,0x40};
++    vm.jit=1;unsigned char packet[256];memcpy(packet,w,256);wine_aros_vm_dispatch(&vm,packet);memcpy(w,packet,256);
++    assert(w[0]==0xc0000017u);
++    /* The gap between the windows is neither allocatable nor reported free. */
++    b=START+65536;size=PAGE;assert(wine_aros_vm_allocate(&vm,&b,&size,0x2000,4)==0xc0000018u);
++    struct wine_aros_vm_basic info;assert(wine_aros_vm_query(&vm,START+65536,&info)==0xc00000bbu);
++    assert(!wine_aros_vm_query(&vm,START+2*65536,&info) && info.state==0x2000);
++    assert(!wine_aros_vm_query(&vm,START+2*65536+PAGE,&info) && info.state==0x10000 && info.size==65536-PAGE);
++    /* A registered view may not overlap the high window. */
++    unsigned char pages[1]={2};assert(!wine_aros_vm_register_image(&vm,START+3*65536,PAGE,pages));
++    /* Both windows are now full. */
++    size=PAGE;assert(wine_aros_vm_allocate(&vm,&again,&size,0x2000,4)==0xc0000017u && !again);
++    for (uint64_t *p=(uint64_t[]){low,high,next},*e=p+3;p<e;++p) {uint64_t z=0;b=*p;assert(!wine_aros_vm_free(&vm,&b,&z,0x8000));}
++    assert(wine_aros_vm_destroy(&vm) && !m.live);
++}
+ static void top_down_tests(void)
+ {
+     struct mock m;struct wine_aros_vm vm;
+@@ -210,6 +241,7 @@ int main(void)
+ {
+     jit_tests();
+     lazy_tests();
++    window_tests();
+     top_down_tests();
+     query_tests();
+     struct mock m;struct wine_aros_vm vm;uint64_t base,size,other,bytes;
+diff --git a/dlls/ntdll/aros/virtual.c b/dlls/ntdll/aros/virtual.c
+index 0325f6b6..c99cd801 100644
+--- a/dlls/ntdll/aros/virtual.c
++++ b/dlls/ntdll/aros/virtual.c
+@@ -93,40 +93,67 @@ static int release_region(struct wine_aros_vm *vm,struct wine_aros_vm_region *r)
+     if (!vm->ops.release(vm->ops.opaque,r->base)) { vm->poisoned=1;return 0; }
+     unlink_region(vm,r);return 1;
+ }
+-static int choose_address(struct wine_aros_vm *vm,uint64_t size,uint64_t *base)
++/* The pool is the main window [begin,end) plus an optional high window
++ * [high_begin,high_end); regions stay sorted by base across both. */
++static int window_of(const struct wine_aros_vm *vm,uint64_t base,uint64_t *wbegin,uint64_t *wend)
+ {
+-    uint64_t cursor=vm->begin;
++    if (base>=vm->begin && base<vm->end) { *wbegin=vm->begin;*wend=vm->end;return 1; }
++    if (vm->high_end && base>=vm->high_begin && base<vm->high_end) { *wbegin=vm->high_begin;*wend=vm->high_end;return 1; }
++    return 0;
++}
++static int pool_overlaps(const struct wine_aros_vm *vm,uint64_t base,uint64_t size)
++{
++    return (base<vm->end && vm->begin<base+size) ||
++        (vm->high_end && base<vm->high_end && vm->high_begin<base+size);
++}
++static int choose_in(struct wine_aros_vm *vm,uint64_t wbegin,uint64_t wend,uint64_t size,uint64_t *base)
++{
++    uint64_t cursor=wbegin;
+     for (struct wine_aros_vm_region *r=vm->regions;r;r=r->next)
+     {
++        if (r->base+r->size<=cursor) continue;
+         if (cursor<=r->base && size<=r->base-cursor) break;
+         if (r->base+r->size>UINT64_MAX-(GRANULE-1)) return 0;
+         cursor=(r->base+r->size+GRANULE-1)&~(GRANULE-1);
+     }
+-    if (cursor>=vm->end || size>vm->end-cursor) return 0;
++    if (cursor>=wend || size>wend-cursor) return 0;
+     *base=cursor;return 1;
+ }
+ /* MEM_TOP_DOWN: the highest granule-aligned gap that fits. */
+-static int choose_address_top(struct wine_aros_vm *vm,uint64_t size,uint64_t *base)
++static int choose_top_in(struct wine_aros_vm *vm,uint64_t wbegin,uint64_t wend,uint64_t size,uint64_t *base)
+ {
+-    uint64_t cursor=vm->begin,found=0;int ok=0;
+-    for (struct wine_aros_vm_region *r=vm->regions;;r=r->next)
++    uint64_t cursor=wbegin,found=0;int ok=0;
++    for (struct wine_aros_vm_region *r=vm->regions;;r=r?r->next:NULL)
+     {
+-        uint64_t gap_end=r?r->base:vm->end;
++        if (r && r->base+r->size<=cursor) continue;
++        uint64_t gap_end=r && r->base<wend?r->base:wend;
+         if (gap_end>cursor && size<=gap_end-cursor)
+         {
+             uint64_t candidate=(gap_end-size)&~(GRANULE-1);
+             if (candidate>=cursor) { found=candidate;ok=1; }
+         }
+-        if (!r) break;
++        if (!r || r->base>=wend) break;
+         if (r->base+r->size>UINT64_MAX-(GRANULE-1)) return 0;
+         cursor=(r->base+r->size+GRANULE-1)&~(GRANULE-1);
+-        if (cursor>=vm->end) break;
++        if (cursor>=wend) break;
+     }
+     if (ok) *base=found;
+     return ok;
+ }
+-uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_t *size_ptr,
+-                              uint32_t type,uint32_t protection)
++/* Bottom-up placement prefers the main window, top-down the high one; an
++ * ARM64EC code range stays in the main window, which the EC bitmap covers. */
++static int choose_address(struct wine_aros_vm *vm,uint64_t size,uint64_t *base,int main_only)
++{
++    return choose_in(vm,vm->begin,vm->end,size,base) ||
++        (!main_only && vm->high_end && choose_in(vm,vm->high_begin,vm->high_end,size,base));
++}
++static int choose_address_top(struct wine_aros_vm *vm,uint64_t size,uint64_t *base,int main_only)
++{
++    return (!main_only && vm->high_end && choose_top_in(vm,vm->high_begin,vm->high_end,size,base)) ||
++        choose_top_in(vm,vm->begin,vm->end,size,base);
++}
++static uint32_t allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_t *size_ptr,
++                         uint32_t type,uint32_t protection,int main_only)
+ {
+     uint64_t base,size;unsigned access;int created=0;
+     struct wine_aros_vm_region *r;
+@@ -140,8 +167,9 @@ uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64
+     if (!round_range(*base_ptr,*size_ptr,(type&MEM_RESERVE)?GRANULE:PAGE,&base,&size)) return INVALID_PARAMETER;
+     if (type&MEM_RESERVE)
+     {
+-        if (!base && !(top_down?choose_address_top(vm,size,&base):choose_address(vm,size,&base))) return NO_MEMORY;
+-        if (base<vm->begin || base>=vm->end || size>vm->end-base) return CONFLICT;
++        uint64_t wbegin,wend;
++        if (!base && !(top_down?choose_address_top(vm,size,&base,main_only):choose_address(vm,size,&base,main_only))) return NO_MEMORY;
++        if (!window_of(vm,base,&wbegin,&wend) || size>wend-base || (main_only && wbegin!=vm->begin)) return CONFLICT;
+         struct wine_aros_vm_region **link=&vm->regions;
+         while (*link && (*link)->base<base)
+         {
+@@ -190,6 +218,11 @@ uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64
+     }
+     *base_ptr=base;*size_ptr=size;return SUCCESS;
+ }
++uint32_t wine_aros_vm_allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_t *size_ptr,
++                              uint32_t type,uint32_t protection)
++{
++    return allocate(vm,base_ptr,size_ptr,type,protection,0);
++}
+ uint32_t wine_aros_vm_free(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_t *size_ptr,uint32_t type)
+ {
+     uint64_t base,size;struct wine_aros_vm_region *r;
+@@ -291,7 +324,7 @@ static int register_view(struct wine_aros_vm *vm,uint64_t base,uint64_t size,
+     struct wine_aros_vm_region *r,**link;
+     if (!vm || !vm->begin || vm->poisoned || (!page_protections && type!=0x40000) || !base || !size ||
+         (base&(GRANULE-1)) || (size&(PAGE-1)) || size>UINT64_MAX-base ||
+-        (base<vm->end && vm->begin<base+size) || size/PAGE>SIZE_MAX-sizeof(*r)) return 0;
++        pool_overlaps(vm,base,size) || size/PAGE>SIZE_MAX-sizeof(*r)) return 0;
+     link=&vm->images;
+     while (*link && (*link)->base<base) {
+         if (base-(*link)->base<(*link)->size) return 0;
+@@ -349,9 +382,9 @@ uint32_t wine_aros_vm_query(struct wine_aros_vm *vm,uint64_t address,struct wine
+         info.protection=windows_protection(r->pages[page]);
+         if(r->pages[page] && !info.protection)return UNSUCCESSFUL;
+     } else {
+-        if (base<vm->begin || base>=vm->end) return NOT_SUPPORTED;
+-        uint64_t end=vm->end;
+-        for (r=vm->regions;r;r=r->next) if (r->base>base) {end=r->base;break;}
++        uint64_t wbegin,end;
++        if (!window_of(vm,base,&wbegin,&end)) return NOT_SUPPORTED;
++        for (r=vm->regions;r;r=r->next) if (r->base>base) {if (r->base<end) end=r->base;break;}
+         info.size=end-base;info.state=0x10000;info.protection=1;info.type=0;
+     }
+     *output=info;return SUCCESS;
+@@ -415,7 +448,7 @@ void wine_aros_vm_dispatch(struct wine_aros_vm *vm,unsigned char packet[256])
+             }
+             if (!admitted) status=NOT_SUPPORTED;
+             else if (ec_code && words[8]!=0x40 && words[8]!=0x20) status=NOT_SUPPORTED;
+-            else status=wine_aros_vm_allocate(vm,&base,&size,(uint32_t)words[7],(uint32_t)words[8]);
++            else status=allocate(vm,&base,&size,(uint32_t)words[7],(uint32_t)words[8],(int)ec_code);
+         }
+         else if (words[1]==0x18 && words[5] && words[7] && words[5]!=words[7])
+         {
+diff --git a/dlls/ntdll/aros/virtual.h b/dlls/ntdll/aros/virtual.h
+index 47d216b5..4292f59f 100644
+--- a/dlls/ntdll/aros/virtual.h
++++ b/dlls/ntdll/aros/virtual.h
+@@ -37,6 +37,9 @@ struct wine_aros_vm
+      * (restricted API 34): MEM_COMMIT only charges pages, as on Windows, and
+      * wine_aros_vm_demand backs each one on its first access. */
+     unsigned lazy;
++    /* Optional second window above the first (0 = none), set before use:
++     * top-down reservations prefer it, ARM64EC code ranges never use it. */
++    uint64_t high_begin, high_end;
+ };
+ /* The pool excludes all loader/TEB/mailbox mappings owned outside this ledger.
+  * begin/end are 64KiB aligned. One native controller serializes all operations.
+-- 
+2.54.0 (Apple Git-157)
+

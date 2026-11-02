@@ -1342,3 +1342,13 @@ opens a real thread handle. HOST thread/handle tests pass with ASan/UBSan. The
 full 132-patch replay on Wine 11.0 matches source tree
 839e2e57981655a28e8e5bd2137bc22c9efbcb49. With it, unmodified FEX runs the x64
 reference console to a clean exit on AROS/QEMU (wincompat-aros w-fex-xlt).
+
+## High pool window (patch133)
+
+Original LGPL-2.1-or-later Wine downstream addition, John Knipper; no upstream
+submission. The AROS virtual memory pool gains an optional high window:
+top-down reservations prefer it, ARM64EC code ranges stay in the main window
+covered by the EC code bitmap. HOST ledger tests pass with ASan/UBSan. The full
+133-patch replay on Wine 11.0 matches source tree
+098d25c85f757ad8df5255a52bb9314301a8803c. With it, unmodified FEX runs the
+W-CPU workload (ten threads, SIMD mask 1fff) on AROS/QEMU.
