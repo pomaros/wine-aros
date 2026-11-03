@@ -1,0 +1,146 @@
+From 7112755e2f745a0b2106fb73fae245d89235f855 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Wed, 4 Nov 2026 00:17:06 +0100
+Subject: [PATCH 145/146] win32u, winevulkan: the guest Wine Vulkan stack over
+ Venus
+
+The guest has no Unix side, so winevulkan.dll holds both halves and calls
+its unix table directly. Win32u's host Vulkan is Venus, loaded as a Windows
+DLL, and it exports __wine_get_vulkan_driver to winevulkan. Display device
+discovery leaves the host Vulkan alone, so that a GUI process without
+Vulkan does not load it.
+---
+ dlls/win32u/aros/guest/dlfcn.h  | 24 ++++++++++++++++++++++++
+ dlls/win32u/main.c              |  6 ++++++
+ dlls/win32u/sysparams.c         |  2 ++
+ dlls/win32u/vulkan.c            |  5 +++++
+ dlls/win32u/win32u.spec         |  3 +++
+ dlls/winevulkan/loader.c        |  4 ++++
+ dlls/winevulkan/vulkan_loader.h |  6 ++++++
+ 7 files changed, 50 insertions(+)
+ create mode 100644 dlls/win32u/aros/guest/dlfcn.h
+
+diff --git a/dlls/win32u/aros/guest/dlfcn.h b/dlls/win32u/aros/guest/dlfcn.h
+new file mode 100644
+index 00000000..631387b0
+--- /dev/null
++++ b/dlls/win32u/aros/guest/dlfcn.h
+@@ -0,0 +1,24 @@
++/* Copyright (c) 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * The host Vulkan of the guest Win32u is a Windows DLL, so the Unix loader
++ * calls that find it map onto the Windows ones. */
++#ifndef WINE_AROS_GUEST_DLFCN_H
++#define WINE_AROS_GUEST_DLFCN_H
++#include <windef.h>
++#include <winbase.h>
++#define RTLD_NOW 0
++static inline void *dlopen( const char *name, int flags )
++{
++    (void)flags;
++    return LoadLibraryA( name );
++}
++static inline void *dlsym( void *handle, const char *name )
++{
++    return (void *)GetProcAddress( handle, name );
++}
++static inline int dlclose( void *handle )
++{
++    return !FreeLibrary( handle );
++}
++#endif
+diff --git a/dlls/win32u/main.c b/dlls/win32u/main.c
+index c0482ba0..781e3db0 100644
+--- a/dlls/win32u/main.c
++++ b/dlls/win32u/main.c
+@@ -33,6 +33,12 @@
+ 
+ void *__wine_syscall_dispatcher = NULL;
+ 
++/* Only the AROS guest build, which does not use this file, implements it. */
++const void *__wine_get_vulkan_driver( UINT version )
++{
++    return NULL;
++}
++
+ /*******************************************************************
+  *         syscalls
+  */
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index eee81497..ca22943f 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2836,7 +2836,9 @@ static BOOL lock_display_devices( BOOL force )
+     if (!force && !update_display_cache_from_registry( serial )) force = TRUE;
+     if (force)
+     {
++#ifndef WINE_AROS_GUEST /* not every GUI process loads the host Vulkan */
+         if (!get_vulkan_gpus( &ctx.vulkan_gpus )) WARN( "Failed to find any vulkan GPU\n" );
++#endif
+         if (!(status = update_display_devices( &ctx ))) commit_display_devices( &ctx );
+         else WARN( "Failed to update display devices, status %#x\n", status );
+         release_display_manager_ctx( &ctx );
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 49e5c1a1..46ef5d93 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -24,6 +24,11 @@
+ 
+ #include "config.h"
+ 
++#ifdef WINE_AROS_GUEST
++/* Mesa's Venus driver, whose commands cross to the native renderer */
++#define SONAME_LIBVULKAN "venusvk.dll"
++#endif
++
+ #ifdef SONAME_LIBVULKAN
+ #include <dlfcn.h>
+ #endif
+diff --git a/dlls/win32u/win32u.spec b/dlls/win32u/win32u.spec
+index e3e80a05..1af02f2f 100644
+--- a/dlls/win32u/win32u.spec
++++ b/dlls/win32u/win32u.spec
+@@ -1540,3 +1540,6 @@
+ @ stub -syscall NtValidateCompositionSurfaceHandle
+ @ stub -syscall NtVisualCaptureBits
+ # extern gDispatchTableValues
++
++# AROS: the guest winevulkan shares this process's Win32u, not a Unix library
++@ cdecl __wine_get_vulkan_driver(long)
+diff --git a/dlls/winevulkan/loader.c b/dlls/winevulkan/loader.c
+index 33a3c80e..a3f4ab3b 100644
+--- a/dlls/winevulkan/loader.c
++++ b/dlls/winevulkan/loader.c
+@@ -345,7 +345,11 @@ static BOOL WINAPI wine_vk_init(INIT_ONCE *once, void *param, void **context)
+         .extensions = &instance_extensions,
+     };
+ 
++#ifdef WINE_AROS_WINEVULKAN
++    return !UNIX_CALL(init, &params);
++#else
+     return !__wine_init_unix_call() && !UNIX_CALL(init, &params);
++#endif
+ }
+ 
+ static BOOL  wine_vk_init_once(void)
+diff --git a/dlls/winevulkan/vulkan_loader.h b/dlls/winevulkan/vulkan_loader.h
+index e60467d0..4980913e 100644
+--- a/dlls/winevulkan/vulkan_loader.h
++++ b/dlls/winevulkan/vulkan_loader.h
+@@ -145,6 +145,12 @@ struct is_available_device_function_params
+     const char *name;
+ };
+ 
++#ifdef WINE_AROS_WINEVULKAN
++/* The AROS guest has no Unix side: the same module holds both halves. */
++extern const NTSTATUS (*const __wine_unix_call_funcs[])( void *args );
++#define UNIX_CALL(code, params) __wine_unix_call_funcs[unix_ ## code](params)
++#else
+ #define UNIX_CALL(code, params) WINE_UNIX_CALL(unix_ ## code, params)
++#endif
+ 
+ #endif /* __WINE_VULKAN_LOADER_H */
+-- 
+2.54.0 (Apple Git-157)
+

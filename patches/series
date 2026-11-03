@@ -143,3 +143,5 @@
 0142-ntdll-aros-set-timer-resolution.patch
 0143-ntdll-aros-user-atom-info.patch
 0144-ntdll-win32u-aros-arm64ec-transport.patch
+0145-win32u-winevulkan-aros-guest-vulkan-stack.patch
+0146-win32u-aros-vulkan-present.patch

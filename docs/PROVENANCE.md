@@ -1425,3 +1425,23 @@ through winegcc with the ARM64 objects of the same source, as Wine links
 its own DLLs (winecrt0 provides the __os_arm64x_* entries). The 144-patch
 replay on Wine 11.0 matches source tree
 ed3097a715b2b41278bef8b4428a3323a2ef3d91.
+
+## Guest Vulkan stack and presentation (patch145, patch146)
+
+The AROS guest has no Unix side, and Wine's Vulkan stack needs one: winevulkan
+calls its Unix half and win32u loads a host libvulkan. Patch145 keeps both
+halves of winevulkan in one PE module (tools/build-guest-winevulkan.py compiles
+the Unix sources with the guest profile and the loader calls the unix table
+directly), exports __wine_get_vulkan_driver from the guest win32u, and makes
+the host Vulkan a Windows DLL, Mesa's Venus driver as venusvk.dll. Display
+device discovery no longer enumerates Vulkan GPUs, so that a GUI process without
+Vulkan does not load it. Patch146 gives the AROS user driver pVulkanInit. Venus
+has no presentation protocol, so its host surface is a Win32 surface carrying a
+present hook, a private structure also defined in wincompat-aros's Mesa queue;
+win32u keeps VK_KHR_win32_surface on the host instance for that surface. The
+hook sends each rendered frame to the controller as packet 14, which reads it
+through its own alias of the Venus region and writes the Intuition window. Nothing
+goes through GDI or the window's DIB. Evidence: wincompat-aros W-GFX, whose gate
+compares the window with the exact coverage. The 146-patch replay on Wine 11.0
+matches source tree 5339269f289f95f92f1a50a7fdaffaedd108d00a.
+

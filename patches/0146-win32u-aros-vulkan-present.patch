@@ -1,0 +1,163 @@
+From 0cd22e2606298dc5a7da6720e154a2cea99621d9 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Wed, 4 Nov 2026 00:24:10 +0100
+Subject: [PATCH 146/146] win32u: the AROS user driver presents Vulkan
+
+Venus's host surface carries the driver's present hook: its WSI lives in this
+process and hands each rendered frame to the driver, which sends it to the
+controller. The native code reads the frame from the Venus region it already
+holds. Nothing goes through GDI or the window's DIB.
+---
+ dlls/win32u/driver.c |   2 +
+ dlls/win32u/vulkan.c | 112 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 114 insertions(+)
+
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 797d1c98..cf757957 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1193,8 +1193,10 @@ static BOOL aros_ProcessEvents( DWORD mask )
+     }
+     return drained;
+ }
++extern UINT aros_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **funcs );
+ static const struct user_driver_funcs aros_user_driver =
+ {
++    .pVulkanInit = aros_VulkanInit,
+     .pCreateWindow = aros_CreateWindow,
+     .pCreateWindowSurface = aros_CreateWindowSurface,
+     .pDestroyWindow = aros_DestroyWindow,
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 46ef5d93..5ca64654 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -449,7 +449,9 @@ static VkResult convert_instance_create_info( struct mempool *pool, VkInstanceCr
+     }
+ 
+     driver_funcs->p_map_instance_extensions( &instance->obj.extensions );
++#ifndef WINE_AROS_GUEST /* Venus keeps its surfaces in this process: the host surface is a Win32 one */
+     instance->obj.extensions.has_VK_KHR_win32_surface = 0;
++#endif
+ 
+     if (instance->obj.extensions.has_VK_EXT_debug_utils || instance->obj.extensions.has_VK_EXT_debug_report)
+     {
+@@ -2944,6 +2946,116 @@ static void nulldrv_map_device_extensions( struct vulkan_device_extensions *exte
+     if (extensions->has_VK_KHR_external_fence_fd) extensions->has_VK_KHR_external_fence_win32 = 1;
+ }
+ 
++#ifdef WINE_AROS_GUEST
++extern unsigned int __wine_aros_server_packet( void *packet );
++
++/* Venus has no presentation protocol: its WSI lives in this process and hands
++ * each frame to the driver. Same definition in the Mesa queue's
++ * src/vulkan/wsi/wsi_common_win32.cpp. */
++#define VK_STRUCTURE_TYPE_AROS_SURFACE_PRESENT_INFO ((VkStructureType)1000999000)
++struct aros_surface_present_info
++{
++    VkStructureType sType;
++    const void *pNext;
++    VkResult (*present)( void *context, const void *pixels, uint32_t pitch, uint32_t width, uint32_t height );
++    void *context;
++};
++
++struct aros_client_surface
++{
++    struct client_surface client;
++    LONG x, y; /* of the client area, in the native window */
++};
++
++static void aros_client_surface_destroy( struct client_surface *client )
++{
++}
++
++static void aros_client_surface_detach( struct client_surface *client )
++{
++}
++
++static void aros_client_surface_update( struct client_surface *client )
++{
++    struct aros_client_surface *surface = CONTAINING_RECORD( client, struct aros_client_surface, client );
++    struct window_rects rects;
++
++    if (!get_window_rects( client->hwnd, COORDS_SCREEN, &rects, 0 )) return;
++    surface->x = rects.client.left - rects.window.left;
++    surface->y = rects.client.top - rects.window.top;
++}
++
++static void aros_client_surface_present( struct client_surface *client, HDC hdc )
++{
++}
++
++static const struct client_surface_funcs aros_client_surface_funcs =
++{
++    .destroy = aros_client_surface_destroy,
++    .detach = aros_client_surface_detach,
++    .update = aros_client_surface_update,
++    .present = aros_client_surface_present,
++};
++
++/* Called from the thread presenting to Venus, once the frame has rendered.
++ * The controller has copied it to the AROS window when this returns. */
++static VkResult aros_vulkan_present( void *context, const void *pixels, uint32_t pitch, uint32_t width, uint32_t height )
++{
++    struct aros_client_surface *surface = context;
++    UINT64 packet[32] = {31, 14, HandleToULong( surface->client.hwnd ), (UINT_PTR)pixels, pitch,
++                         ((UINT64)width << 32) | height, ((UINT64)(UINT)surface->x << 32) | (UINT)surface->y};
++
++    return __wine_aros_server_packet( packet ) ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
++}
++
++static VkResult aros_vulkan_surface_create( HWND hwnd, const struct vulkan_instance *instance, VkSurfaceKHR *handle,
++                                            struct client_surface **client )
++{
++    struct aros_client_surface *surface;
++    struct aros_surface_present_info present = {.sType = VK_STRUCTURE_TYPE_AROS_SURFACE_PRESENT_INFO, .present = aros_vulkan_present};
++    VkWin32SurfaceCreateInfoKHR create_info = {.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, .pNext = &present, .hwnd = hwnd};
++    VkResult res;
++
++    if (!(surface = client_surface_create( sizeof(*surface), &aros_client_surface_funcs, hwnd ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    aros_client_surface_update( &surface->client );
++    present.context = surface;
++    if ((res = instance->p_vkCreateWin32SurfaceKHR( instance->host.instance, &create_info, NULL, handle )))
++    {
++        client_surface_release( &surface->client );
++        return res;
++    }
++    *client = &surface->client;
++    return VK_SUCCESS;
++}
++
++static VkBool32 aros_get_physical_device_presentation_support( struct vulkan_physical_device *physical_device, uint32_t queue )
++{
++    return VK_TRUE;
++}
++
++static void aros_map_instance_extensions( struct vulkan_instance_extensions *extensions )
++{
++}
++
++static void aros_map_device_extensions( struct vulkan_device_extensions *extensions )
++{
++}
++
++static const struct vulkan_driver_funcs aros_vulkan_funcs =
++{
++    .p_vulkan_surface_create = aros_vulkan_surface_create,
++    .p_get_physical_device_presentation_support = aros_get_physical_device_presentation_support,
++    .p_map_instance_extensions = aros_map_instance_extensions,
++    .p_map_device_extensions = aros_map_device_extensions,
++};
++
++UINT aros_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **funcs )
++{
++    *funcs = &aros_vulkan_funcs;
++    return STATUS_SUCCESS;
++}
++#endif
++
+ static const struct vulkan_driver_funcs nulldrv_funcs =
+ {
+     .p_vulkan_surface_create = nulldrv_vulkan_surface_create,
+-- 
+2.54.0 (Apple Git-157)
+
