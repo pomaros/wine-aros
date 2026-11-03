@@ -1,0 +1,262 @@
+From 3cc35d896d69c6657249d3214d1f589fdfee6790 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 3 Nov 2026 19:44:52 +0100
+Subject: [PATCH] ntdll: unnamed semaphores in the AROS process
+
+vkd3d-proton limits frame latency with a semaphore, and NtCreateSemaphore
+stopped the process. Unnamed process-local semaphores now live in the
+controller, with NtReleaseSemaphore and a wait capability like the
+mutant's: a WaitAll naming one semaphore several times needs one count per
+alias, and the capability outlives the public handle. Named objects are
+refused.
+---
+ dlls/ntdll/aros/dispatch_arm64.S  |  23 +++++++
+ dlls/ntdll/aros/semaphore.c       | 102 ++++++++++++++++++++++++++++++
+ dlls/ntdll/aros/semaphore.h       |  24 +++++++
+ dlls/ntdll/aros/tests/semaphore.c |  46 ++++++++++++++
+ 4 files changed, 195 insertions(+)
+ create mode 100644 dlls/ntdll/aros/semaphore.c
+ create mode 100644 dlls/ntdll/aros/semaphore.h
+ create mode 100644 dlls/ntdll/aros/tests/semaphore.c
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index e950b3f2..88f664c9 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -663,6 +663,24 @@ __wine_aros_dispatcher:
+     str x1, [sp, #48]
+     b 6f
+ .Laros_not_set_event:
++    cmp x8, #0xa /* NtReleaseSemaphore: ULONG count, optional previous count. */
++    b.ne .Laros_not_release_semaphore
++    str x2, [sp, #48]
++    mov w10, w1
++    str x10, [x20, #40]
++    b 6f
++.Laros_not_release_semaphore:
++    cmp x8, #0x83 /* NtCreateSemaphore, unnamed process-local object. */
++    b.ne .Laros_not_create_semaphore
++    cbz x0, 7f
++    str x0, [sp, #48]
++    mov w10, w1
++    str x10, [x20, #40]
++    mov w10, w3
++    mov w11, w4
++    stp x10, x11, [x20, #56]
++    b .Laros_event_attributes
++.Laros_not_create_semaphore:
+     cmp x8, #0x48 /* NtCreateEvent, unnamed process-local object. */
+     b.ne .Laros_not_create_event
+     cbz x0, 7f
+@@ -672,6 +690,7 @@ __wine_aros_dispatcher:
+     mov w10, w3
+     and w11, w4, #0xff
+     stp x10, x11, [x20, #56]
++.Laros_event_attributes:
+     cbz x2, .Laros_event_submit
+     ldr w10, [x2]
+     str x10, [x20, #120]
+@@ -1798,6 +1817,10 @@ __wine_aros_dispatcher:
+     b.eq .Laros_duplicate_reply
+     cmp x8, #0x48
+     b.eq .Laros_event_reply
++    cmp x8, #0x83
++    b.eq .Laros_event_reply
++    cmp x8, #0xa
++    b.eq .Laros_previous_ulong_reply
+     cmp x8, #0xe
+     b.ne .Laros_not_event_reply
+ .Laros_previous_ulong_reply:
+diff --git a/dlls/ntdll/aros/semaphore.c b/dlls/ntdll/aros/semaphore.c
+new file mode 100644
+index 00000000..f567d44c
+--- /dev/null
++++ b/dlls/ntdll/aros/semaphore.c
+@@ -0,0 +1,102 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "semaphore.h"
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++#define PENDING 0x103u
++#define INVALID_HANDLE 0xc0000008u
++#define INVALID_PARAMETER 0xc000000du
++#define NO_MEMORY 0xc0000017u
++#define ACCESS_DENIED 0xc0000022u
++#define LIMIT_EXCEEDED 0xc0000047u
++#define SEMAPHORE_ALL_ACCESS 0x1f0003u
++#define SEMAPHORE_MODIFY_STATE 2u
++#define SYNCHRONIZE 0x100000u
++struct wine_aros_semaphore {uint32_t access,count,maximum;unsigned references;};
++static void drop(void *object)
++{
++    struct wine_aros_semaphore *s=object;
++    if(s && !--s->references)free(s);
++}
++int wine_aros_semaphores_init(struct wine_aros_semaphores *set,struct wine_aros_handles *handles)
++{
++    if(!set || set->handles || !handles)return 0;
++    set->handles=handles;return 1;
++}
++void wine_aros_semaphores_destroy(struct wine_aros_semaphores *set)
++{
++    if(set && set->handles)wine_aros_handles_close_type(set->handles,WINE_AROS_SEMAPHORE);
++}
++uint32_t wine_aros_semaphore_create(struct wine_aros_semaphores *set,uint32_t access,int32_t initial,int32_t maximum,uint64_t *handle)
++{
++    if(!set || !set->handles || !handle || maximum<=0 || initial<0 || initial>maximum)return INVALID_PARAMETER;
++    if(access&~SEMAPHORE_ALL_ACCESS)return ACCESS_DENIED;
++    struct wine_aros_semaphore *s=calloc(1,sizeof(*s));if(!s)return NO_MEMORY;
++    s->access=access;s->count=(uint32_t)initial;s->maximum=(uint32_t)maximum;s->references=1;
++    uint64_t id=wine_aros_handle_add(set->handles,WINE_AROS_SEMAPHORE,s,drop);
++    if(!id) {drop(s);return NO_MEMORY;}
++    *handle=id;return 0;
++}
++uint32_t wine_aros_semaphore_release(struct wine_aros_semaphores *set,uint64_t handle,uint32_t count,uint32_t *previous)
++{
++    if(!set || !set->handles)return INVALID_HANDLE;
++    struct wine_aros_semaphore *s=wine_aros_handle_get(set->handles,handle,WINE_AROS_SEMAPHORE);
++    if(!s)return INVALID_HANDLE;
++    if(!(s->access&SEMAPHORE_MODIFY_STATE))return ACCESS_DENIED;
++    if(!count)return INVALID_PARAMETER;
++    if(count>s->maximum-s->count)return LIMIT_EXCEEDED;
++    if(previous)*previous=s->count;
++    s->count+=count;return 0;
++}
++/* A WaitAll may name one semaphore several times: each earlier alias takes a count */
++static uint32_t probe(void *object,uint64_t channel,unsigned prior)
++{
++    struct wine_aros_semaphore *s=object;(void)channel;
++    return s->count>prior?0:PENDING;
++}
++static uint32_t commit(void *object,uint64_t channel)
++{
++    struct wine_aros_semaphore *s=object;(void)channel;
++    if(!s->count)return PENDING;
++    --s->count;return 0;
++}
++uint32_t wine_aros_semaphore_wait(void *opaque,uint64_t handle,struct wine_aros_waitable *out)
++{
++    struct wine_aros_semaphores *set=opaque;
++    if(!set || !set->handles || !out)return INVALID_HANDLE;
++    struct wine_aros_semaphore *s=wine_aros_handle_get(set->handles,handle,WINE_AROS_SEMAPHORE);
++    if(!s)return INVALID_HANDLE;
++    if(!(s->access&SYNCHRONIZE))return ACCESS_DENIED;
++    if(s->references==UINT_MAX)return NO_MEMORY;
++    ++s->references;
++    *out=(struct wine_aros_waitable){s,probe,commit,drop};return 0;
++}
++static uint64_t get(const unsigned char *p)
++{uint64_t v=0;for(unsigned i=0;i<8;++i)v|=(uint64_t)p[i]<<(8*i);return v;}
++static void put(unsigned char *p,uint64_t v)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(v>>(8*i));}
++static int range(uint64_t p,uint64_t n) {return p && p<=UINT64_MAX-n;}
++void wine_aros_semaphores_dispatch(struct wine_aros_semaphores *set,unsigned char packet[256])
++{
++    uint64_t w[16];uint32_t status=0xc00000bbu;
++    for(unsigned i=0;i<16;++i)w[i]=get(packet+8*i);
++    memset(packet,0,256);
++    if(!set || !set->handles || w[0]!=3)goto done;
++    if(w[1]==0x83 && w[2]==17) {
++        uint64_t handle;
++        if(!range(w[4],8) || (w[6] && !range(w[6],48))) {status=0xc0000005u;goto done;}
++        if(w[12] || w[14] || (w[13]!=0 && w[13]!=0x80))goto done;
++        if(w[6]) {if(w[15]!=48)goto done;}
++        else if(w[13] || w[15])goto done;
++        if(w[5]>UINT32_MAX || w[7]>UINT32_MAX || w[8]>UINT32_MAX) {status=INVALID_PARAMETER;goto done;}
++        status=wine_aros_semaphore_create(set,(uint32_t)w[5],(int32_t)(uint32_t)w[7],(int32_t)(uint32_t)w[8],&handle);
++        if(!status)put(packet+8,handle);
++    } else if(w[1]==0xa && w[2]==1) {
++        uint32_t previous=0;
++        if(w[5]>UINT32_MAX) {status=INVALID_PARAMETER;goto done;}
++        status=wine_aros_semaphore_release(set,w[4],(uint32_t)w[5],&previous);
++        if(!status)put(packet+8,previous);
++    }
++done:put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/semaphore.h b/dlls/ntdll/aros/semaphore.h
+new file mode 100644
+index 00000000..19859c4f
+--- /dev/null
++++ b/dlls/ntdll/aros/semaphore.h
+@@ -0,0 +1,24 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_SEMAPHORE_H
++#define WINE_AROS_SEMAPHORE_H
++#include "object.h"
++#include "waitable.h"
++#define WINE_AROS_SEMAPHORE 13
++struct wine_aros_semaphores {struct wine_aros_handles *handles;};
++/* Controller-serialized, unnamed process-local semaphores. */
++int wine_aros_semaphores_init(struct wine_aros_semaphores *,struct wine_aros_handles *);
++void wine_aros_semaphores_destroy(struct wine_aros_semaphores *);
++uint32_t wine_aros_semaphore_create(struct wine_aros_semaphores *,uint32_t access,int32_t initial,int32_t maximum,uint64_t *handle);
++uint32_t wine_aros_semaphore_release(struct wine_aros_semaphores *,uint64_t handle,uint32_t count,uint32_t *previous);
++/* Requires SYNCHRONIZE. The capability survives public close; its commit takes
++ * one count. Same contract as the mutant capability (waitable.h). */
++uint32_t wine_aros_semaphore_wait(void *,uint64_t handle,struct wine_aros_waitable *);
++/* Protocol17 NtCreateSemaphore 0x83: words4..8=x0..x4 (handle output, access,
++ * attributes, initial, maximum as zero-extended LONGs), words12..15=root,flags,
++ * name pointer,attributes length; only unnamed objects and flags0/OPENIF.
++ * Protocol1 NtReleaseSemaphore 0xa: word4=handle,word5=ULONG count.
++ * Reply word0=status,word1=created handle or previous count. The caller polls
++ * the wait coordinator after a successful release. */
++void wine_aros_semaphores_dispatch(struct wine_aros_semaphores *,unsigned char packet[256]);
++#endif
+diff --git a/dlls/ntdll/aros/tests/semaphore.c b/dlls/ntdll/aros/tests/semaphore.c
+new file mode 100644
+index 00000000..cd516b6f
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/semaphore.c
+@@ -0,0 +1,46 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../semaphore.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#define ALL 0x1f0003u
++int main(void)
++{
++    struct wine_aros_handles handles={0};struct wine_aros_semaphores set={0};
++    uint64_t handle=0,limited=0,p[32];uint32_t previous=99;struct wine_aros_waitable cap,again;
++    assert(wine_aros_semaphores_init(&set,&handles) && !wine_aros_semaphores_init(&set,&handles));
++    assert(wine_aros_semaphore_create(&set,ALL,1,0,&handle)==0xc000000du);
++    assert(wine_aros_semaphore_create(&set,ALL,-1,2,&handle)==0xc000000du);
++    assert(wine_aros_semaphore_create(&set,ALL,3,2,&handle)==0xc000000du);
++    assert(wine_aros_semaphore_create(&set,0x200000u,0,2,&handle)==0xc0000022u);
++    assert(!wine_aros_semaphore_create(&set,ALL,1,2,&handle) && handle);
++    assert(!wine_aros_semaphore_wait(&set,handle,&cap));
++    assert(!cap.probe(cap.object,7,0) && cap.probe(cap.object,7,1)==0x103u);
++    assert(!cap.commit(cap.object,7) && cap.probe(cap.object,7,0)==0x103u);
++    assert(!wine_aros_semaphore_release(&set,handle,2,&previous) && !previous);
++    assert(wine_aros_semaphore_release(&set,handle,1,&previous)==0xc0000047u && !previous);
++    assert(wine_aros_semaphore_release(&set,handle,0,NULL)==0xc000000du);
++    assert(!cap.probe(cap.object,7,1) && cap.probe(cap.object,7,2)==0x103u);
++    /* The capability outlives the public handle */
++    assert(!wine_aros_handle_close(&handles,handle));
++    assert(!cap.commit(cap.object,7) && !cap.commit(cap.object,7) && cap.commit(cap.object,7)==0x103u);
++    cap.release(cap.object);
++    assert(wine_aros_semaphore_release(&set,handle,1,NULL)==0xc0000008u && wine_aros_semaphore_wait(&set,handle,&cap)==0xc0000008u);
++    assert(!wine_aros_semaphore_create(&set,0x100000u,0,1,&limited));
++    puts("PASS semaphore: counts, limits, access, WaitAll aliases and capability retention");
++    assert(wine_aros_semaphore_release(&set,limited,1,NULL)==0xc0000022u && !wine_aros_semaphore_wait(&set,limited,&again));
++    again.release(again.object);
++    memset(p,0,256);p[0]=3;p[1]=0x83;p[2]=17;p[4]=0x1000;p[5]=ALL;p[7]=2;p[8]=16;
++    wine_aros_semaphores_dispatch(&set,(void *)p);assert(!p[0] && p[1]);handle=p[1];
++    memset(p,0,256);p[0]=3;p[1]=0xa;p[2]=1;p[4]=handle;p[5]=3;
++    wine_aros_semaphores_dispatch(&set,(void *)p);assert(!p[0] && p[1]==2);
++    for(unsigned i=0;i<6;++i) {
++        memset(p,0,256);p[0]=3;p[1]=0x83;p[2]=17;p[4]=0x1000;p[5]=ALL;p[7]=1;p[8]=2;
++        switch(i) {case 0:p[4]=0;break;case 1:p[14]=0x2000;break;case 2:p[13]=2;break;case 3:p[6]=0x3000;p[15]=40;break;case 4:p[12]=1;break;case 5:p[7]=UINT64_C(1)<<32;break;}
++        wine_aros_semaphores_dispatch(&set,(void *)p);assert(p[0] && !p[1]);
++    }
++    wine_aros_semaphores_destroy(&set);assert(!handles.objects);
++    puts("PASS semaphore transport: create and release packets, named and malformed refusals, teardown");
++    return 0;
++}
+-- 
+2.54.0 (Apple Git-157)
+

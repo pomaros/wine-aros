@@ -1372,3 +1372,17 @@ refusal of 0x100400007). The full 139-patch replay on Wine 11.0 matches source
 tree a83665e6ddb6bed697455aff3c5e6882f29a4513. With them, a Windows ARM64
 Vulkan triangle and a Direct3D 12 triangle render pixel-exact through Venus on
 AROS/QEMU (wincompat-aros W-GFX).
+
+## Unnamed semaphores (patch140)
+
+vkd3d-proton's swapchain limits its frame latency with a semaphore, and
+NtCreateSemaphore stopped the Direct3D 12 window program. Patch140 adds
+unnamed, process-local semaphores to the AROS process: handle type 13 in
+the controller, NtCreateSemaphore, NtReleaseSemaphore (previous count
+returned) and a wait capability shaped like the mutant's, where a WaitAll
+that names one semaphore several times takes one count per alias and the
+capability outlives the public handle. Named semaphores are refused. The
+HOST semaphore test passes with ASan/UBSan (clang -std=c11
+-fsanitize=address,undefined semaphore.c object.c tests/semaphore.c). The
+full 140-patch replay on Wine 11.0 (db11d0fe) matches source tree
+67e18ca8872637262481f9cb1441e8b269e75ecc.
