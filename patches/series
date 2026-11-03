@@ -141,3 +141,4 @@
 0140-ntdll-aros-semaphores.patch
 0141-ntdll-aros-timer-resolution.patch
 0142-ntdll-aros-set-timer-resolution.patch
+0143-ntdll-aros-user-atom-info.patch

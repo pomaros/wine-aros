@@ -1405,3 +1405,11 @@ is tracked so that a release without a request returns
 STATUS_TIMER_RESOLUTION_NOT_SET. HOST realtime test with ASan/UBSan; the
 142-patch replay on Wine 11.0 matches source tree
 9905564dc0f4b969d8878b38e85f52cf457422fb.
+
+## User atom info (patch143)
+
+A controller reporting its process rundown names the user atoms still
+alive: patch143 adds wine_aros_user_atom_info, the user-namespace twin of
+the global atom info accessor. HOST server_atoms test with ASan/UBSan; the
+143-patch replay on Wine 11.0 matches source tree
+4c878109c18efceaae5e1149297794e2f0339ec5.

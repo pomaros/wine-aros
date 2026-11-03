@@ -1,0 +1,65 @@
+From a76266dcb73fa23bf7f1b617bcb337b7fe3c7480 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 3 Nov 2026 21:36:21 +0100
+Subject: [PATCH] ntdll: user atom info for a host's rundown report
+
+wine_aros_user_atom_info returns a live user atom's UTF-16 name and
+reference count, like the global one, so a controller can name the
+atoms left at process rundown. Host test with ASan/UBSan.
+---
+ dlls/ntdll/aros/server_atoms.c       | 7 +++++++
+ dlls/ntdll/aros/server_atoms.h       | 2 ++
+ dlls/ntdll/aros/tests/server_atoms.c | 6 +++++-
+ 3 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/server_atoms.c b/dlls/ntdll/aros/server_atoms.c
+index 09079f64..d20eceb6 100644
+--- a/dlls/ntdll/aros/server_atoms.c
++++ b/dlls/ntdll/aros/server_atoms.c
+@@ -86,6 +86,13 @@ uint32_t wine_aros_global_atom_info(struct wine_aros_atoms *s,uint32_t atom,unsi
+     if(!a)return BAD_HANDLE;
+     memcpy(name,a->name,a->length);*bytes=a->length;*count=a->count;return 0;
+ }
++uint32_t wine_aros_user_atom_info(struct wine_aros_atoms *s,uint32_t atom,unsigned char name[510],unsigned *bytes,uint32_t *count)
++{
++    if(!s || !s->user_entries || !name || !bytes || !count)return INVALID;
++    struct wine_aros_atom *a=atom>0xc000 && atom<=0xffff?s->user_entries[atom-0xc000]:NULL;
++    if(!a)return BAD_HANDLE;
++    memcpy(name,a->name,a->length);*bytes=a->length;*count=a->count;return 0;
++}
+ void wine_aros_atoms_destroy(struct wine_aros_atoms *s)
+ {
+     if(s->entries){for(unsigned i=1;i<0x4000;++i)free(s->entries[i]);free(s->entries);}
+diff --git a/dlls/ntdll/aros/server_atoms.h b/dlls/ntdll/aros/server_atoms.h
+index 8cf20854..fd8072c1 100644
+--- a/dlls/ntdll/aros/server_atoms.h
++++ b/dlls/ntdll/aros/server_atoms.h
+@@ -24,6 +24,8 @@ void wine_aros_global_atom_release(struct wine_aros_atoms *,uint32_t);
+ /* Native class owners retain user atoms independently of public add calls. */
+ uint32_t wine_aros_user_atom(struct wine_aros_atoms *,const unsigned char *,unsigned,int,uint32_t *);
+ uint32_t wine_aros_user_atom_retain(struct wine_aros_atoms *,uint32_t);
++/* A live user atom's UTF-16 name and reference count, for a host's rundown report. */
++uint32_t wine_aros_user_atom_info(struct wine_aros_atoms *,uint32_t,unsigned char name[510],unsigned *bytes,uint32_t *count);
+ void wine_aros_user_atom_release(struct wine_aros_atoms *,uint32_t);
+ uint32_t wine_aros_atoms_execute(void *,uint64_t,const unsigned char *,size_t,
+                                  unsigned char *,size_t,size_t *);
+diff --git a/dlls/ntdll/aros/tests/server_atoms.c b/dlls/ntdll/aros/tests/server_atoms.c
+index 2fd6931b..ea5aef2c 100644
+--- a/dlls/ntdll/aros/tests/server_atoms.c
++++ b/dlls/ntdll/aros/tests/server_atoms.c
+@@ -48,7 +48,11 @@ int main(int argc,char **argv)
+     assert(call(&s,109,0,lower,6,0,reply)==0xc0000034u);
+     assert(!call(&s,112,user_atom,NULL,0,5,reply) && get(reply+8)==6 && !memcmp(reply+64,upper,5));
+     assert(s.live==23 && s.user_live==29);
+-    puts("PASS distinct user namespace, overlapping IDs, Unicode identity and partial names");
++    {unsigned char name[510];unsigned bytes=0;uint32_t count=0;
++     assert(!wine_aros_user_atom_info(&s,user_atom,name,&bytes,&count) && bytes==6 && count==2 && !memcmp(name,upper,6));
++     assert(wine_aros_user_atom_info(&s,0xc000,name,&bytes,&count)==0xc0000008u && wine_aros_user_atom_info(&s,0xffff,name,&bytes,&count)==0xc0000008u);
++     assert(wine_aros_user_atom_info(NULL,user_atom,name,&bytes,&count)==0xc000000du);}
++    puts("PASS distinct user namespace, overlapping IDs, Unicode identity and partial names, user atom info");
+     wine_aros_atoms_destroy(&s);assert(!s.entries && !s.user_entries && !s.lower && !s.live && !s.user_live);
+     puts("PASS integer names, refusal and complete table drain");
+ }
+-- 
+2.54.0 (Apple Git-157)
+
