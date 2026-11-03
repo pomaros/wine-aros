@@ -139,3 +139,4 @@
 0138-ntdll-aros-unwound-context.patch
 0139-ntdll-aros-chunked-write.patch
 0140-ntdll-aros-semaphores.patch
+0141-ntdll-aros-timer-resolution.patch

@@ -1386,3 +1386,12 @@ HOST semaphore test passes with ASan/UBSan (clang -std=c11
 -fsanitize=address,undefined semaphore.c object.c tests/semaphore.c). The
 full 140-patch replay on Wine 11.0 (db11d0fe) matches source tree
 67e18ca8872637262481f9cb1441e8b269e75ecc.
+
+## Timer resolution (patch141)
+
+vkd3d-proton's swapchain presenter asks NtQueryTimerResolution before its
+first present. Patch141 answers it through protocol33: the controller
+returns Wine's fixed periods (156250, 10000, 10000 in100ns units) and the
+dispatcher stores the three ULONGs on success. HOST realtime test with
+ASan/UBSan; the 141-patch replay on Wine 11.0 matches source tree
+f95afafb9f20639b81ec9b1b4ae26a369ae66e73.

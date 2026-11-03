@@ -1,0 +1,130 @@
+From 67eedd46dca62e1b76e43af9345c770ec83ab341 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 3 Nov 2026 20:05:21 +0100
+Subject: [PATCH] ntdll: NtQueryTimerResolution in the AROS process
+
+vkd3d-proton's swapchain presenter asks for the timer resolution before
+its first present. Protocol 33 returns Wine's fixed periods through the
+controller, stored by the dispatcher on success; host test with
+ASan/UBSan.
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 23 +++++++++++++++++++++++
+ dlls/ntdll/aros/realtime.c       | 10 ++++++++++
+ dlls/ntdll/aros/realtime.h       |  4 ++++
+ dlls/ntdll/aros/tests/realtime.c | 18 ++++++++++++++++++
+ 4 files changed, 55 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 88f664c9..33334a2a 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -56,6 +56,8 @@
+  * NEVER native pointers. Stack arguments and pointed-to buffers require a
+  * separate validated copy protocol before any such service is implemented.
+  * Protocol14 admits full ARM64 NtContinue through an explicit user-APC check.
++ * Protocol33 answers NtQueryTimerResolution: the three ULONG outputs come
++ * back in reply words1..3 and are stored by the dispatcher on success.
+  * After collection the guest converts Windows CONTEXT to the generic API30
+  * record and SVC0xa550 restores it. CONTEXT_FULL preserves x18 unless X18 is
+  * explicitly selected. Partial/debug contexts, APC delivery and recursive
+@@ -150,6 +152,14 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_performance:
++    cmp x8, #0xcc /* NtQueryTimerResolution: ULONG outputs x0,x1,x2 */
++    b.ne .Laros_not_resolution
++    stp x0, x1, [sp, #48]
++    str x2, [sp, #72]
++    mov x10, #33
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_resolution:
+     cmp x8, #0x15 /* NtQueryDefaultLocale: ULONG output=x1 */
+     b.ne .Laros_not_locale
+     str x1, [sp, #48]
+@@ -1291,6 +1301,19 @@ __wine_aros_dispatcher:
+     str x11, [x13]
+     b 4f
+ .Laros_not_performance_reply:
++    cmp x8, #0xcc
++    b.ne .Laros_not_resolution_reply
++    cbnz w0, 4f
++    ldp x12, x13, [sp, #48]
++    ldr x14, [sp, #72]
++    ldr w10, [x20, #8]
++    str w10, [x12]
++    ldr w10, [x20, #16]
++    str w10, [x13]
++    ldr w10, [x20, #24]
++    str w10, [x14]
++    b 4f
++.Laros_not_resolution_reply:
+     cmp x8, #0x15
+     b.ne .Laros_not_locale_reply
+     cbnz w0, 4f
+diff --git a/dlls/ntdll/aros/realtime.c b/dlls/ntdll/aros/realtime.c
+index dfd0129f..55a8bb9e 100644
+--- a/dlls/ntdll/aros/realtime.c
++++ b/dlls/ntdll/aros/realtime.c
+@@ -40,3 +40,13 @@ void wine_aros_performance_dispatch(void *opaque,uint64_t (*read_us)(void *),uns
+     put(packet+8,us*10);put(packet+16,UINT64_C(10000000));status=0;
+ done:put(packet,status);
+ }
++void wine_aros_timer_resolution_dispatch(unsigned char packet[256])
++{
++    uint64_t h[7];for(unsigned i=0;i<7;++i)h[i]=get(packet+8*i);
++    uint32_t status=0xc00000bbu;memset(packet,0,256);
++    if(h[0]!=3 || h[1]!=0xcc || h[2]!=33)goto done;
++    if(!h[4] || !h[5] || !h[6] || h[4]>UINT64_MAX-4 || h[5]>UINT64_MAX-4 || h[6]>UINT64_MAX-4){status=0xc0000005u;goto done;}
++    /* Wine's fixed answer: the coarsest period is the 64 Hz clock, the finest and the current one 1 ms. */
++    put(packet+8,156250);put(packet+16,10000);put(packet+24,10000);status=0;
++done:put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/realtime.h b/dlls/ntdll/aros/realtime.h
+index 40101269..897abdae 100644
+--- a/dlls/ntdll/aros/realtime.h
++++ b/dlls/ntdll/aros/realtime.h
+@@ -18,4 +18,8 @@ void wine_aros_realtime_dispatch(const struct wine_aros_realtime_ops *,unsigned
+  * native queue deadlines and KUSER interrupt time. Counter/frequency pointers
+  * are words4/5; successful reply words1/2 are100ns ticks and10MHz. */
+ void wine_aros_performance_dispatch(void *,uint64_t (*)(void *),unsigned char packet[256]);
++/* Protocol33, NtQueryTimerResolution. Output pointers are words4/5/6; the
++ * successful reply carries the minimum, maximum and current period in100ns
++ * units in words1/2/3, Wine's fixed values. */
++void wine_aros_timer_resolution_dispatch(unsigned char packet[256]);
+ #endif
+diff --git a/dlls/ntdll/aros/tests/realtime.c b/dlls/ntdll/aros/tests/realtime.c
+index 86ad3ab4..d7eadf0e 100644
+--- a/dlls/ntdll/aros/tests/realtime.c
++++ b/dlls/ntdll/aros/tests/realtime.c
+@@ -32,9 +32,27 @@ static void performance_checks(void)
+     }
+     puts("PASS performance counter protocol/pointer/provider overflow refuses without output");
+ }
++static void resolution_checks(void)
++{
++    uint64_t p[32];
++    memset(p,0,sizeof(p));p[0]=3;p[1]=0xcc;p[2]=33;p[4]=0x1001;p[5]=0x2003;p[6]=0x1001;
++    wine_aros_timer_resolution_dispatch((void *)p);
++    assert(!p[0] && p[1]==156250 && p[2]==10000 && p[3]==10000);
++    for(unsigned i=4;i<32;++i)assert(!p[i]);
++    puts("PASS timer resolution Wine's fixed periods, aliased/unaligned outputs");
++    for(unsigned fault=0;fault<8;++fault) {
++        memset(p,0,sizeof(p));p[0]=3;p[1]=0xcc;p[2]=33;p[4]=0x1000;p[5]=0x1004;p[6]=0x1008;
++        switch(fault){case 0:p[0]=0;break;case 1:p[1]=0x31;break;case 2:p[2]=32;break;
++        case 3:p[4]=0;break;case 4:p[5]=0;break;case 5:p[6]=0;break;case 6:p[4]=UINT64_MAX-3;break;case 7:p[6]=UINT64_MAX;break;}
++        wine_aros_timer_resolution_dispatch((void *)p);assert(p[0]==(fault<3?0xc00000bbu:0xc0000005u));
++        for(unsigned i=1;i<32;++i)assert(!p[i]);
++    }
++    puts("PASS timer resolution protocol/pointer faults refuse without output");
++}
+ int main(void)
+ {
+     performance_checks();
++    resolution_checks();
+     uint64_t p[32];struct clock_data c={0,0,1,0};struct wine_aros_realtime_ops ops={&c,read_clock};
+     const struct {int64_t sec;uint32_t ns;uint64_t ticks;} cases[]={
+         {-INT64_C(11644473600),0,0},{-1,999999999,UINT64_C(116444735999999999)},
+-- 
+2.54.0 (Apple Git-157)
+
