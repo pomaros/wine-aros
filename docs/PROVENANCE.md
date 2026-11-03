@@ -1395,3 +1395,13 @@ returns Wine's fixed periods (156250, 10000, 10000 in100ns units) and the
 dispatcher stores the three ULONGs on success. HOST realtime test with
 ASan/UBSan; the 141-patch replay on Wine 11.0 matches source tree
 f95afafb9f20639b81ec9b1b4ae26a369ae66e73.
+
+## Set timer resolution (patch142)
+
+vkd3d-proton's presenter requests the 1 ms period with
+NtSetTimerResolution. Patch142 answers it through protocol34 like Wine: 1 ms
+is always in force and reported with every status, and the process's request
+is tracked so that a release without a request returns
+STATUS_TIMER_RESOLUTION_NOT_SET. HOST realtime test with ASan/UBSan; the
+142-patch replay on Wine 11.0 matches source tree
+9905564dc0f4b969d8878b38e85f52cf457422fb.
