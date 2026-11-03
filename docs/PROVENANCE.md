@@ -1413,3 +1413,15 @@ alive: patch143 adds wine_aros_user_atom_info, the user-namespace twin of
 the global atom info accessor. HOST server_atoms test with ASan/UBSan; the
 143-patch replay on Wine 11.0 matches source tree
 4c878109c18efceaae5e1149297794e2f0339ec5.
+
+## ARM64EC guest transport (patch144)
+
+For x64 programs, the guest win32u must load into an ARM64EC process.
+Patch144 lets the guest module accept the ARM64EC profile, gives the two
+transport entry points their "#"-mangled ARM64EC names and keeps the
+callback's copy loop on registers the ARM64EC ABI admits. The tools
+compile the objects for arm64ec-windows and link an ARM64X win32u.dll
+through winegcc with the ARM64 objects of the same source, as Wine links
+its own DLLs (winecrt0 provides the __os_arm64x_* entries). The 144-patch
+replay on Wine 11.0 matches source tree
+ed3097a715b2b41278bef8b4428a3323a2ef3d91.

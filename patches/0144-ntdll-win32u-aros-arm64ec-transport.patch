@@ -1,0 +1,83 @@
+From e476e6307d1d3e892b67dc3f944931daecfe4c65 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 3 Nov 2026 21:43:26 +0100
+Subject: [PATCH] ntdll, win32u: the AROS guest transport assembles for ARM64EC
+
+The guest module admits the ARM64EC profile, the two transport entry
+points also carry their "#"-mangled ARM64EC names, and the callback's
+copy loop uses x15/x16 instead of x13/x14, which the ARM64EC ABI does
+not admit.
+---
+ dlls/ntdll/aros/guest_callback_arm64.S | 14 +++++++++-----
+ dlls/ntdll/aros/server_packet_arm64.S  |  6 ++++++
+ dlls/win32u/aros/guest_module.c        |  4 ++--
+ 3 files changed, 17 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/ntdll/aros/guest_callback_arm64.S b/dlls/ntdll/aros/guest_callback_arm64.S
+index 4d148950..98120db1 100644
+--- a/dlls/ntdll/aros/guest_callback_arm64.S
++++ b/dlls/ntdll/aros/guest_callback_arm64.S
+@@ -5,6 +5,10 @@
+  */
+ .text
+ .balign 16
++#ifdef __arm64ec__
++.global "#__wine_aros_user_callback"
++"#__wine_aros_user_callback":
++#endif
+ .global __wine_aros_user_callback
+ __wine_aros_user_callback:
+     /* id, args, len, ret_ptr, ret_len; NtUserCallCount = 256. */
+@@ -49,12 +53,12 @@ __wine_aros_user_callback:
+     str x12, [sp]
+     stp w2, w0, [sp, #8]
+     str x30, [sp, #24]
+-    mov w13, w2
++    mov w15, w2
+ 2:
+-    cbz w13, 3f
+-    ldrb w14, [x1], #1
+-    strb w14, [x12], #1
+-    sub w13, w13, #1
++    cbz w15, 3f
++    ldrb w16, [x1], #1
++    strb w16, [x12], #1
++    sub w15, w15, #1
+     b 2b
+ 3:
+     adrp x9, __imp_KiUserCallbackDispatcher
+diff --git a/dlls/ntdll/aros/server_packet_arm64.S b/dlls/ntdll/aros/server_packet_arm64.S
+index 7ee8acbd..653a7c1f 100644
+--- a/dlls/ntdll/aros/server_packet_arm64.S
++++ b/dlls/ntdll/aros/server_packet_arm64.S
+@@ -4,6 +4,12 @@
+  * recurse on this thread's mailbox before collection completes. */
+ .text
+ .balign 16
++#ifdef __arm64ec__
++/* ARM64EC: C code calls the "#"-mangled entry; the registers used here are
++ * all admitted by the ARM64EC ABI. */
++.global "#__wine_aros_server_packet"
++"#__wine_aros_server_packet":
++#endif
+ .global __wine_aros_server_packet
+ __wine_aros_server_packet:
+     stp x19, x20, [sp, #-48]!
+diff --git a/dlls/win32u/aros/guest_module.c b/dlls/win32u/aros/guest_module.c
+index ccc94a5f..d0320f2b 100644
+--- a/dlls/win32u/aros/guest_module.c
++++ b/dlls/win32u/aros/guest_module.c
+@@ -4,8 +4,8 @@
+  * Stub exception path derived from syscall.c, Copyright 2021 Alexandre Julliard.
+  * SPDX-License-Identifier: LGPL-2.1-or-later
+  */
+-#if !defined(WINE_AROS_GUEST) || !defined(__WINE_PE_BUILD) || !defined(__aarch64__)
+-#error This module requires the AROS ARM64 guest PE profile
++#if !defined(WINE_AROS_GUEST) || !defined(__WINE_PE_BUILD) || (!defined(__aarch64__) && !defined(__arm64ec__))
++#error This module requires the AROS ARM64 or ARM64EC guest PE profile
+ #endif
+ #include <stdarg.h>
+ #include "ntstatus.h"
+-- 
+2.54.0 (Apple Git-157)
+

@@ -9,6 +9,7 @@ p.add_argument('--wine',type=Path,required=True);p.add_argument('--generated-inc
 p.add_argument('--widl',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
 p.add_argument('--freetype-source',type=Path);p.add_argument('--freetype-build',type=Path)
 p.add_argument('--llvm-bin',type=Path,default=Path('/opt/homebrew/opt/llvm/bin'))
+p.add_argument('--target',default='aarch64-windows',help='clang target: aarch64-windows (ARM64) or arm64ec-windows (ARM64EC, for x64 processes)')
 a=p.parse_args();wine=a.wine.resolve();out=a.out.resolve();generated=a.generated_include.resolve(strict=True)
 if bool(a.freetype_source)!=bool(a.freetype_build):p.error('both FreeType source and build are required')
 if out.exists():p.error('fresh output required')
@@ -17,7 +18,7 @@ if not (wine/'dlls/win32u/aros/guest_module.c').is_file():p.error('guest impleme
 out.mkdir(parents=True);headers=out/'generated';headers.mkdir();clang=a.llvm_bin/'clang'
 def sha(f):return hashlib.sha256(f.read_bytes()).hexdigest()
 def git(x):return subprocess.check_output(['git','rev-parse',x],cwd=wine,text=True).strip()
-r={'result':'FAIL','scope':__doc__,'source_commit':git('HEAD'),'source_tree':git('HEAD^{tree}'),'commands':[],'objects':[],
+r={'result':'FAIL','scope':__doc__,'target':a.target,'source_commit':git('HEAD'),'source_tree':git('HEAD^{tree}'),'commands':[],'objects':[],
    'inputs':{str(f.resolve()):sha(f) for f in [Path(__file__),clang,a.widl,wine/'dlls/win32u/Makefile.in']}}
 ft_flags=[]
 r['static_libraries']={}
@@ -47,7 +48,7 @@ try:
  names=[x for x in names if x not in ['main.c','syscall.c']]+['aros/guest_module.c']
  for name in names:
   stem=name[:-2].replace('/','-');obj=out/(stem+'.o');dep=out/(stem+'.d')
-  cmd=[str(clang),'--target=aarch64-windows','-c','-O2','-ffunction-sections','-fdata-sections','-fms-extensions','-fasync-exceptions',
+  cmd=[str(clang),'--target='+a.target,'-c','-O2','-ffunction-sections','-fdata-sections','-fms-extensions','-fasync-exceptions',
        '-D__WINESRC__','-D_WIN32U_','-D__WINE_PE_BUILD','-DWINE_AROS_GUEST','-include','stdarg.h',
        '-I'+str(wine/'dlls/win32u/aros/guest'),'-I'+str(headers),'-I'+str(generated),'-I'+str(wine/'include'),
        '-I'+str(wine/'include/msvcrt'),'-I'+str(wine/'dlls/win32u'),'-MD','-MF',str(dep),str(wine/'dlls/win32u'/name),'-o',str(obj)]
