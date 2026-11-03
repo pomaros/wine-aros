@@ -132,3 +132,9 @@
 0131-ntdll-aros-lazy-commit.patch
 0132-ntdll-aros-duplicate-object.patch
 0133-ntdll-aros-high-window.patch
+0134-ntdll-aros-next-thread.patch
+0135-ntdll-aros-delay-execution.patch
+0136-ntdll-aros-unix-call-debug.patch
+0137-ntdll-aros-device-information.patch
+0138-ntdll-aros-unwound-context.patch
+0139-ntdll-aros-chunked-write.patch

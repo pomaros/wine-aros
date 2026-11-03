@@ -1352,3 +1352,23 @@ covered by the EC code bitmap. HOST ledger tests pass with ASan/UBSan. The full
 133-patch replay on Wine 11.0 matches source tree
 098d25c85f757ad8df5255a52bb9314301a8803c. With it, unmodified FEX runs the
 W-CPU workload (ten threads, SIMD mask 1fff) on AROS/QEMU.
+
+## Venus guest services (patches134-139)
+
+Original LGPL-2.1-or-later Wine downstream additions, John Knipper; no upstream
+submission. A Windows program running Mesa's Venus driver, vkd3d-proton and
+DXVK needs them: patch134 serves NtGetNextThread from the thread registry
+(the loader walks threads to give a DLL loaded at run time its TLS block);
+patch135 parks relative NtDelayExecution in the guest with the restricted
+clock and WAIT_FOR; patch136 points ntdll's unix call dispatcher at a guest
+stub that carries __wine_dbg_write text to the controller and refuses every
+other unix call; patch137 answers FileFsDeviceInformation for files and bound
+output streams, which the C runtime's GetFileType needs to keep stdout open;
+patch138 admits NtContinue contexts marked CONTEXT_UNWOUND_TO_CALL, as C++
+exception unwinding leaves them; patch139 sends NtWriteFile requests over 128
+bytes in 128-byte chunks. HOST thread, context, output and file tests pass
+with ASan/UBSan (the 64-bit flag mask in patch138 is covered by the existing
+refusal of 0x100400007). The full 139-patch replay on Wine 11.0 matches source
+tree a83665e6ddb6bed697455aff3c5e6882f29a4513. With them, a Windows ARM64
+Vulkan triangle and a Direct3D 12 triangle render pixel-exact through Venus on
+AROS/QEMU (wincompat-aros W-GFX).

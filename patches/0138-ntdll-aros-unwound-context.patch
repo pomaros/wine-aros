@@ -1,0 +1,46 @@
+From 0cc117bedb76ce0fd473748c0ad935654a6695f2 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 3 Nov 2026 16:28:25 +0100
+Subject: [PATCH] ntdll: admit unwound-to-call contexts in AROS NtContinue
+
+Unwinding a C++ exception (DXVK throws one when instance creation fails)
+ends in NtContinue with CONTEXT_UNWOUND_TO_CALL set beside CONTEXT_FULL.
+The flag only marks Pc as a return address; the admission now ignores it,
+and the guest restore already selects registers bit by bit.
+---
+ dlls/ntdll/aros/context.c       | 4 +++-
+ dlls/ntdll/aros/tests/context.c | 3 +++
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/context.c b/dlls/ntdll/aros/context.c
+index 5dfcc121..fb3febcd 100644
+--- a/dlls/ntdll/aros/context.c
++++ b/dlls/ntdll/aros/context.c
+@@ -12,7 +12,9 @@ void wine_aros_context_dispatch(const struct wine_aros_context_ops *ops,uint64_t
+     if(get(message)==3 && get(message+8)==0x43 && get(message+16)==14) {
+         if(!channel || !address || (address&15) || address>UINT64_MAX-0x390)
+             status=0xc000000du; /* STATUS_INVALID_PARAMETER */
+-        else if(flags==0x400007 || flags==0x400017) {
++        /* CONTEXT_UNWOUND_TO_CALL only marks Pc as a return address, as
++         * unwinding a C++ exception leaves it */
++        else if((flags&~UINT64_C(0x20000000))==0x400007 || (flags&~UINT64_C(0x20000000))==0x400017) {
+             status=0;
+             if(get(message+40)&0xff)
+                 status=ops && ops->test_alert?ops->test_alert(ops->opaque,channel):0xc00000bbu;
+diff --git a/dlls/ntdll/aros/tests/context.c b/dlls/ntdll/aros/tests/context.c
+index e8667d33..dd717003 100644
+--- a/dlls/ntdll/aros/tests/context.c
++++ b/dlls/ntdll/aros/tests/context.c
+@@ -31,6 +31,9 @@ int main(void)
+  const struct wine_aros_context_ops ops={&calls,test_alert};
+  reset();run(&ops,7,0,1);
+  reset();put(96,0x400017);run(&ops,7,0,1);
++ reset();put(96,0x20400007);run(&ops,7,0,1); /* CONTEXT_UNWOUND_TO_CALL */
++ reset();put(96,0x20400017);run(&ops,7,0,1);
++ reset();put(96,0x40400007);run(&ops,7,0xc00000bbu,0);
+  reset();put(40,0);run(NULL,7,0,0);
+  reset();put(40,0x100);run(NULL,7,0,0); /* BOOLEAN is eight bits */
+  reset();put(40,0xff);run(&ops,7,0,1);
+-- 
+2.54.0 (Apple Git-157)
+

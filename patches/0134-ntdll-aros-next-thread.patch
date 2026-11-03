@@ -1,0 +1,170 @@
+From f925f84ce4712530a6baba22984a478b074dc923 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 3 Nov 2026 16:02:03 +0100
+Subject: [PATCH] ntdll: NtGetNextThread in the AROS process
+
+The loader walks every thread with NtGetNextThread when a DLL loaded at
+run time has a TLS directory, to give each thread the new TLS block. The
+controller now answers it from its thread registry: the process's bound,
+running threads in creation order, each step opening a new handle, then
+STATUS_NO_MORE_ENTRIES. The guest dispatcher passes the ULONG arguments
+zero-extended and stores the handle on success.
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 19 ++++++++++++++++
+ dlls/ntdll/aros/tests/thread.c   | 37 +++++++++++++++++++++++++++++++-
+ dlls/ntdll/aros/thread.c         | 30 ++++++++++++++++++++++++++
+ dlls/ntdll/aros/thread.h         |  5 +++++
+ 4 files changed, 90 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 8ebce75d..c7f43a01 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -578,6 +578,17 @@ __wine_aros_dispatcher:
+     str x10, [x20, #56]
+     b 6f
+ .Laros_not_thread_query:
++    cmp x8, #0x9a /* NtGetNextThread: ULONG access, attributes, flags; HANDLE output */
++    b.ne .Laros_not_next_thread
++    str x5, [sp, #48]
++    mov w10, w2
++    str x10, [x20, #48]
++    mov w10, w3
++    str x10, [x20, #56]
++    mov w10, w4
++    str x10, [x20, #64]
++    b 6f
++.Laros_not_next_thread:
+     cmp x8, #0x52 /* NtResumeThread, optional ULONG previous count. */
+     b.ne .Laros_not_resume_thread
+     str x1, [sp, #48]
+@@ -1689,6 +1700,14 @@ __wine_aros_dispatcher:
+     str x10, [x13]
+     b 4f
+ .Laros_not_io_reply:
++    cmp x8, #0x9a
++    b.ne .Laros_not_next_thread_reply
++    cbnz w0, 4f
++    ldr x12, [sp, #48]
++    ldr x10, [x20, #8]
++    str x10, [x12]
++    b 4f
++.Laros_not_next_thread_reply:
+     cmp x8, #0x52
+     b.eq .Laros_previous_ulong_reply
+     cmp x8, #0x85
+diff --git a/dlls/ntdll/aros/tests/thread.c b/dlls/ntdll/aros/tests/thread.c
+index 2fb30ecc..9f62654a 100644
+--- a/dlls/ntdll/aros/tests/thread.c
++++ b/dlls/ntdll/aros/tests/thread.c
+@@ -189,6 +189,41 @@ static void query_basic(void)
+ #undef QUERY_BASIC
+     puts("PASS basic thread query: actual exit records, provider scheduling metadata, self/retained handles, partial/null outputs and invalid ranges");
+ }
++static void next_thread(void)
++{
++    struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
++    struct wine_aros_thread *main_thread,*child,*pending,*held;uint64_t main_handle,child_handle,pending_handle;
++    assert(wine_aros_threads_init(&threads,&handles,1));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,0,&main_thread,&main_handle));
++    assert(wine_aros_thread_bind(&threads,main_thread,10,0x201000000));
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,SYNC,1,&child,&child_handle));
++    assert(wine_aros_thread_bind(&threads,child,11,0x201020000));
++    /* Not yet bound: not part of the walk */
++    assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,1,&pending,&pending_handle));
++    uint64_t request[32]={3,0x9a,1,0,UINT64_MAX,0,0x800,0,0},p[32];
++#define NEXT() do {memcpy(p,request,256);wine_aros_thread_next_dispatch(&threads,10,(void *)p);} while(0)
++    NEXT();assert(!p[0] && p[1]);uint64_t first=p[1];
++    assert(!wine_aros_thread_acquire(&threads,first,0x800,&held) && held==main_thread);wine_aros_thread_release(held);
++    request[5]=first;NEXT();assert(!p[0] && p[1] && p[1]!=first && p[1]!=child_handle);uint64_t second=p[1];
++    /* The requested access is granted on the process's own thread */
++    assert(!wine_aros_thread_acquire(&threads,second,0x800,&held) && held==child);wine_aros_thread_release(held);
++    request[5]=second;NEXT();assert(p[0]==0x8000001au && !p[1]);
++    request[5]=0;request[4]=0;NEXT();assert(p[0]==0xc000000du && !p[1]);
++    request[4]=UINT64_MAX;request[8]=1;NEXT();assert(p[0]==0xc000000du);
++    request[8]=0;request[7]=0x40;NEXT();assert(p[0]==0xc000000du);
++    request[7]=0;request[6]=0x200000;NEXT();assert(p[0]==0xc0000022u);
++    request[6]=0x800;request[5]=0x12345;NEXT();assert(p[0]==0xc0000008u);
++    request[5]=0;memcpy(p,request,256);wine_aros_thread_next_dispatch(&threads,99,(void *)p);assert(p[0]==0xc0000008u);
++    request[1]=0x25;NEXT();assert(p[0]==0xc00000bbu);
++    assert(wine_aros_thread_finish(&threads,child,0));
++    request[1]=0x9a;request[5]=first;NEXT();assert(p[0]==0x8000001au); /* exited threads are skipped */
++    for(uint64_t h=0;h<4;++h)assert(!wine_aros_handle_close(&handles,(uint64_t[]){first,second,child_handle,pending_handle}[h]));
++    assert(wine_aros_thread_abort(&threads,pending));
++    assert(wine_aros_thread_finish(&threads,main_thread,0) && wine_aros_threads_destroy(&threads));
++    assert(!handles.objects);
++#undef NEXT
++    puts("PASS next thread: creation order over bound live threads, new handles with requested access, end of walk and refusals");
++}
+ static void query_object_basic(void)
+ {
+     struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
+@@ -279,7 +314,7 @@ int main(void)
+     transport();
+     query_last();
+     terminate_self();
+-    query_basic();query_object_basic();native_thread_identities();
++    query_basic();query_object_basic();native_thread_identities();next_thread();
+     struct wine_aros_handles handles={0},foreign_handles={0};
+     struct wine_aros_threads threads={0},foreign={0};
+     struct wine_aros_events events={0};
+diff --git a/dlls/ntdll/aros/thread.c b/dlls/ntdll/aros/thread.c
+index 49c9a845..d3d9f252 100644
+--- a/dlls/ntdll/aros/thread.c
++++ b/dlls/ntdll/aros/thread.c
+@@ -224,6 +224,36 @@ done:
+     wine_aros_thread_release(held);put(packet,status);
+ }
+ 
++void wine_aros_thread_next_dispatch(struct wine_aros_threads *threads,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t op=get(packet),id=get(packet+8),protocol=get(packet+16);
++    uint64_t process=get(packet+32),previous=get(packet+40),access=get(packet+48);
++    uint64_t attributes=get(packet+56),flags=get(packet+64);
++    uint32_t status=0xc00000bbu;struct wine_aros_thread *held=NULL,*next=NULL;
++    memset(packet,0,256);
++    if(op!=3 || id!=0x9a || protocol!=1)goto done;
++    if(process!=UINT64_MAX || flags || (attributes&~0x2u)) {status=INVALID_PARAMETER;goto done;}
++    if(access&~THREAD_ALL_ACCESS) {status=ACCESS_DENIED;goto done;}
++    if(!wine_aros_thread_by_channel(threads,channel)) {status=INVALID_HANDLE;goto done;}
++    uint64_t after=0;
++    if(previous) {
++        if((status=wine_aros_thread_acquire(threads,previous,0,&held)))goto done;
++        after=held->info.thread_id;
++    }
++    for(struct wine_aros_thread *p=threads->live;p;p=p->next)
++        if(p->bound && !p->info.exited && p->info.thread_id>after && (!next || p->info.thread_id<next->info.thread_id))next=p;
++    if(!next) {status=0x8000001au;goto done;} /* STATUS_NO_MORE_ENTRIES */
++    if(next->references==UINT32_MAX) {status=NO_MEMORY;goto done;}
++    uint64_t handle=wine_aros_handle_add(threads->handles,WINE_AROS_THREAD,next,release_handle);
++    if(!handle) {status=NO_MEMORY;goto done;}
++    ++next->references;
++    /* The process's own threads grant any access */
++    next->access|=(uint32_t)access;
++    status=0;put(packet+8,handle);
++done:
++    wine_aros_thread_release(held);put(packet,status);
++}
++
+ void wine_aros_thread_terminate_dispatch(struct wine_aros_threads *threads,uint64_t channel,unsigned char packet[256])
+ {
+     uint64_t op=get(packet),id=get(packet+8),protocol=get(packet+16);
+diff --git a/dlls/ntdll/aros/thread.h b/dlls/ntdll/aros/thread.h
+index a3c1f7aa..005c3723 100644
+--- a/dlls/ntdll/aros/thread.h
++++ b/dlls/ntdll/aros/thread.h
+@@ -83,6 +83,11 @@ void wine_aros_thread_query_dispatch(struct wine_aros_threads *,uint64_t caller_
+  * status. Successful reply word1 is the native exit value. The guest must EXIT;
+  * the controller must finish the registry member only after actual native join.
+  * Other-thread termination is unsupported; no premature signal/retirement. */
++/* Protocol1 NtGetNextThread: word4 process (current only), word5 previous
++ * thread handle or zero, word6 access, word7 attributes, word8 flags (zero).
++ * Threads are visited in creation order; each reply opens a new handle.
++ * Reply word0 status, word1 handle; STATUS_NO_MORE_ENTRIES ends the walk. */
++void wine_aros_thread_next_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
+ void wine_aros_thread_terminate_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
+ 
+ /* Protocol1 NtQueryObject ObjectBasicInformation for actual thread objects.
+-- 
+2.54.0 (Apple Git-157)
+

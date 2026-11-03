@@ -1,0 +1,87 @@
+From d0fb908c36ed574b6f52c959c7a581bd8cf2e8e4 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 3 Nov 2026 16:06:26 +0100
+Subject: [PATCH] ntdll: relative NtDelayExecution in the AROS guest
+
+Sleep and SwitchToThread loops reach NtDelayExecution with a relative
+timeout. The guest dispatcher now serves it without the controller: it
+takes the monotonic deadline from the restricted clock and parks the
+thread with WAIT_FOR on its wake generation, waiting again after a wake
+that comes before the deadline. Alertable, infinite and absolute delays
+still go to the controller.
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 54 ++++++++++++++++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index c7f43a01..77f2eaf3 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -74,6 +74,8 @@ __wine_aros_dispatcher:
+     cbz x16, .Laros_flush_icache
+     sub x16, x8, #0x98 /* NtGetCurrentProcessorNumber: restricted thread info. */
+     cbz x16, .Laros_processor_number
++    sub x16, x8, #0x34 /* NtDelayExecution: relative delays park in the guest. */
++    cbz x16, .Laros_delay
+ .Laros_transport:
+     sub sp, sp, #224
+     stp x9, x30, [sp]
+@@ -1963,3 +1965,55 @@ __wine_aros_dispatcher:
+     mov x16, x30
+     mov x30, x9
+     ret x16
++/* NtDelayExecution(BOOLEAN alertable, LARGE_INTEGER *timeout) with a relative
++ * timeout: WAIT_FOR on this thread's generation until the monotonic deadline;
++ * a wake before it waits again. Alertable, infinite and absolute delays go to
++ * the controller. */
++.Laros_delay:
++    tst w0, #0xff
++    b.ne .Laros_transport
++    cbz x1, .Laros_transport
++    ldr x16, [x1]
++    cmp x16, #0
++    b.gt .Laros_transport
++    neg x16, x16
++    add x16, x16, #9
++    mov x17, #10
++    udiv x16, x16, x17 /* microseconds, rounded up */
++    sub sp, sp, #32
++    stp x9, x30, [sp]
++    str x16, [sp, #16]
++    svc #0xa54f
++    cmn x0, #1
++    b.eq 3f
++    ldr x16, [sp, #16]
++    adds x16, x0, x16
++    b.cs 3f
++    str x16, [sp, #16] /* deadline */
++1:
++    svc #0xa54b
++    cbz x0, 3f
++    str x1, [sp, #24] /* generation before the clock read */
++    svc #0xa54f
++    cmn x0, #1
++    b.eq 3f
++    ldr x16, [sp, #16]
++    cmp x0, x16
++    b.hs 2f
++    sub x1, x16, x0
++    ldr x0, [sp, #24]
++    svc #0xa54e
++    cbz x0, 3f
++    b 1b
++2:
++    mov w0, #0
++    b 4f
++3:
++    mov w0, #0x0001
++    movk w0, #0xc000, lsl #16 /* STATUS_UNSUCCESSFUL: no clock or wait refused */
++4:
++    ldp x9, x30, [sp]
++    add sp, sp, #32
++    mov x16, x30
++    mov x30, x9
++    ret x16
+-- 
+2.54.0 (Apple Git-157)
+

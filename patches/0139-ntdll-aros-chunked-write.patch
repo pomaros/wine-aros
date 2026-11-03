@@ -1,0 +1,133 @@
+From d9230d9538d4c0db960b51d846bae9b1fabdb839 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 3 Nov 2026 17:02:08 +0100
+Subject: [PATCH] ntdll: NtWriteFile longer than one AROS packet
+
+The guest dispatcher refused writes over 128 bytes, the payload one
+packet carries, so printf of a longer line wrote nothing. Such a write
+now goes out in 128-byte chunks: the reply path sends the next chunk at
+the following offset (or the current position) until the request is
+done, a chunk comes back short or fails, and the IO_STATUS_BLOCK reports
+the bytes written.
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 76 ++++++++++++++++++++++++++++++--
+ 1 file changed, 72 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 04e3f4eb..e950b3f2 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -699,10 +699,6 @@ __wine_aros_dispatcher:
+     orr x10, x1, x2
+     orr x10, x10, x3
+     cbnz x10, 10f /* No event/APC/asynchronous operation. */
+-    cmp x8, #6
+-    b.eq .Laros_io_length_ok
+-    cmp w6, #128
+-    b.hi 10f
+ .Laros_io_length_ok:
+     cbz w6, .Laros_io_buffer_ok
+     cbz x5, 7f
+@@ -733,6 +729,20 @@ __wine_aros_dispatcher:
+ .Laros_io_write_prepare:
+     cmp x8, #8
+     b.ne .Laros_io_submit
++    cmp w6, #128
++    b.ls .Laros_write_inline
++    /* Longer writes go out in 128-byte chunks at consecutive offsets (or the
++     * current position); the reply path sends the next chunk. */
++    mov x10, #2
++    str x10, [sp, #216] /* large write mode */
++    str xzr, [sp, #144] /* bytes written */
++    mov w10, w6
++    str x10, [sp, #152] /* requested length */
++    ldr x10, [x20, #96]
++    str x10, [sp, #160] /* first offset, -2 for the current position */
++    stp x0, x7, [sp, #168] /* handle, ByteOffset pointer */
++    b .Laros_write_chunk
++.Laros_write_inline:
+     mov x11, #0
+     add x12, x20, #128
+ .Laros_write_copy:
+@@ -742,6 +752,30 @@ __wine_aros_dispatcher:
+     strb w13, [x12, x11]
+     add x11, x11, #1
+     b .Laros_write_copy
++.Laros_write_chunk:
++    ldp x11, x12, [sp, #144]
++    sub x13, x12, x11
++    mov x14, #128
++    cmp x13, x14
++    csel x13, x13, x14, lo
++    str x13, [x20, #80]
++    ldr x10, [sp, #160]
++    cmn x10, #2
++    b.eq .Laros_write_chunk_offset
++    add x10, x10, x11
++.Laros_write_chunk_offset:
++    str x10, [x20, #96]
++    ldr x14, [sp, #56]
++    add x14, x14, x11
++    add x12, x20, #128
++    mov x11, #0
++.Laros_write_chunk_copy:
++    cmp x11, x13
++    b.hs .Laros_io_submit
++    ldrb w15, [x14, x11]
++    strb w15, [x12, x11]
++    add x11, x11, #1
++    b .Laros_write_chunk_copy
+ .Laros_io_submit:
+     mov x10, #15
+     str x10, [x20, #16]
+@@ -1622,6 +1656,8 @@ __wine_aros_dispatcher:
+     b .Laros_not_io_reply
+ .Laros_io_reply:
+     ldr x10, [sp, #216]
++    cmp x10, #2
++    b.eq .Laros_large_write_reply
+     cbnz x10, .Laros_large_read_reply
+     ldp x12, x13, [sp, #48]
+     ldr x10, [x20, #8]
+@@ -1691,6 +1727,38 @@ __wine_aros_dispatcher:
+     ldr x10, [sp, #144]
+     stp x0, x10, [x12]
+     b 4f
++.Laros_large_write_reply:
++    ldr x10, [x20, #8] /* this chunk's actual length */
++    ldp x11, x12, [sp, #144] /* written/requested */
++    sub x13, x12, x11
++    mov x14, #128
++    cmp x13, x14
++    csel x13, x13, x14, lo /* this chunk's length */
++    cmp x10, x13
++    b.hi 3f
++    add x11, x11, x10
++    str x11, [sp, #144]
++    cbnz w0, .Laros_large_read_finish
++    cmp x10, x13
++    b.lo .Laros_large_read_finish /* short write */
++    cmp x11, x12
++    b.hs .Laros_large_read_finish
++    mov x10, #0
++.Laros_large_write_clear:
++    add x11, x20, x10
++    stp xzr, xzr, [x11]
++    add x10, x10, #16
++    cmp x10, #256
++    b.lo .Laros_large_write_clear
++    mov x10, #3
++    mov x11, #8
++    stp x10, x11, [x20]
++    ldp x10, x11, [sp, #168]
++    str x10, [x20, #32] /* handle */
++    str x11, [x20, #88] /* ByteOffset pointer */
++    ldp x10, x11, [sp, #48]
++    stp x10, x11, [x20, #64] /* IoStatusBlock, Buffer */
++    b .Laros_write_chunk
+ .Laros_position_reply:
+     ldp x12, x13, [sp, #48]
+     ldr x10, [x20, #8]
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,97 @@
+From 64671b1ddd482a107ba60fe8698bac9de6afeeb6 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 3 Nov 2026 16:16:44 +0100
+Subject: [PATCH] ntdll: AROS unix call dispatcher for Wine debug output
+
+vkd3d-proton and DXVK write their logs through __wine_dbg_output, whose
+__wine_dbg_write reached a null __wine_unix_call_dispatcher on AROS and
+faulted at address zero. The controller now points the dispatcher at
+__wine_aros_unix_call: __wine_dbg_write sends its text to the controller
+in protocol 1 requests of private call 0x1001, 192 bytes at a time, and
+every other unix call returns STATUS_NOT_IMPLEMENTED. The stub avoids the
+registers ARM64EC reserves.
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 70 ++++++++++++++++++++++++++++++++
+ 1 file changed, 70 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 77f2eaf3..04e3f4eb 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -2017,3 +2017,73 @@ __wine_aros_dispatcher:
+     mov x16, x30
+     mov x30, x9
+     ret x16
++
++/* ntdll's unix call dispatcher on AROS. Only __wine_dbg_write exists: its
++ * text goes to the controller, which writes it to the debug log, in protocol 1
++ * requests of private call 0x1001 (word4 byte count, bytes 64..255 the text).
++ * Every other unix call is STATUS_NOT_IMPLEMENTED. Registers kept clear of
++ * those ARM64EC reserves, so EC code may call it too. */
++.balign 16
++.global __wine_aros_unix_call
++__wine_aros_unix_call:
++    cbnz x0, 9f /* ntdll's own calls use the null unixlib handle */
++    cmp w1, #2 /* unix_wine_dbg_write */
++    b.ne 9f
++    stp x19, x20, [sp, #-48]!
++    stp x21, x22, [sp, #16]
++    str x30, [sp, #32]
++    ldr x19, [x2] /* text */
++    ldr w20, [x2, #8] /* length */
++    mov w22, w20
++    ldr x21, [x18, #0x378] /* this thread's mailbox */
++    cbz x21, 8f
++1:
++    cbz w20, 8f
++    mov x10, #0
++2:
++    add x11, x21, x10
++    stp xzr, xzr, [x11]
++    add x10, x10, #16
++    cmp x10, #256
++    b.lo 2b
++    mov x10, #3
++    mov x11, #0x1001
++    stp x10, x11, [x21]
++    mov x10, #1
++    str x10, [x21, #16]
++    mov w12, #192
++    cmp w20, w12
++    csel w12, w20, w12, lo
++    str x12, [x21, #32]
++    mov x10, #0
++3:
++    ldrb w11, [x19, x10]
++    add x15, x21, #64
++    strb w11, [x15, x10]
++    add x10, x10, #1
++    cmp x10, x12
++    b.lo 3b
++    add x19, x19, x12
++    sub w20, w20, w12
++    mov x0, x21
++    mov x1, x21
++    mov x2, #256
++    mov x3, #0
++    svc #0xa542
++    cbz x0, 8f
++    mov x15, x0
++4:
++    mov x0, x15
++    svc #0xa543
++    cbz x0, 4b
++    b 1b
++8:
++    mov w0, w22
++    ldr x30, [sp, #32]
++    ldp x21, x22, [sp, #16]
++    ldp x19, x20, [sp], #48
++    ret
++9:
++    mov w0, #0x0002
++    movk w0, #0xc000, lsl #16 /* STATUS_NOT_IMPLEMENTED */
++    ret
+-- 
+2.54.0 (Apple Git-157)
+

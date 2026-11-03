@@ -1,0 +1,49 @@
+From 72dd429c1b96d16a47fdff4ca50f95f8cb8a699f Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 3 Nov 2026 16:23:23 +0100
+Subject: [PATCH] ntdll: device information for AROS files and output streams
+
+The C runtime calls GetFileType on its standard handles and treats an
+error as a closed stream: printf from a program whose stdout is a bound
+AROS output stream wrote nothing. NtQueryVolumeInformationFile's
+FileFsDeviceInformation now answers files and bound output streams as it
+answers directories, a mounted disk device.
+---
+ dlls/ntdll/aros/file.c              | 6 +++++-
+ dlls/ntdll/aros/tests/file-output.c | 3 +++
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/file.c b/dlls/ntdll/aros/file.c
+index b88b5fab..f53c0ac5 100644
+--- a/dlls/ntdll/aros/file.c
++++ b/dlls/ntdll/aros/file.c
+@@ -277,7 +277,11 @@ void wine_aros_files_dispatch(struct wine_aros_files *files,uint64_t channel,uns
+     } else if(words[1]==0xf && words[2]==1) {
+         status=wine_aros_handle_close(files->handles,words[4]);
+     } else if(words[1]==0x49 && words[2]==5) {
+-        if(!wine_aros_handle_get(files->handles,words[4],WINE_AROS_DIRECTORY)) {status=INVALID_HANDLE;goto done;}
++        /* Directories, files and bound output streams live on AROS volumes:
++         * mounted disk devices, as GetFileType and the C runtime expect */
++        if(!wine_aros_handle_get(files->handles,words[4],WINE_AROS_DIRECTORY) &&
++           !wine_aros_handle_get(files->handles,words[4],WINE_AROS_FILE) &&
++           !wine_aros_handle_get(files->handles,words[4],WINE_AROS_OUTPUT)) {status=INVALID_HANDLE;goto done;}
+         if(words[8]!=4)goto done; /* FileFsDeviceInformation */
+         if(words[7]<8) {status=0xc0000004u;goto done;}
+         if(!range(words[5],16) || !range(words[6],8)) {status=ACCESS_VIOLATION;goto done;}
+diff --git a/dlls/ntdll/aros/tests/file-output.c b/dlls/ntdll/aros/tests/file-output.c
+index 68d0cf9b..abe9e3cf 100644
+--- a/dlls/ntdll/aros/tests/file-output.c
++++ b/dlls/ntdll/aros/tests/file-output.c
+@@ -32,6 +32,9 @@ int main(void)
+     s.limit=2;request(p,handle,6);wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0] && p[1]==2 && s.length==8 && !memcmp(s.bytes,"abcdefab",8));
+     request(p,handle,0);p[9]=0;wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0] && !p[1] && s.length==8);
+     puts("PASS output stream: copied bytes, actual short counts, sequential provider and zero-length write");
++    memset(p,0,256);p[0]=3;p[1]=0x49;p[2]=5;p[4]=handle;p[5]=0x2000;p[6]=0x3000;p[7]=8;p[8]=4;
++    wine_aros_files_dispatch(&files,0,(void *)p);assert(!p[0] && p[1]==8 && p[2]==UINT64_C(0x2000000007));
++    puts("PASS output stream device: a mounted disk device, as GetFileType expects");
+     unsigned calls=s.calls;
+     for(unsigned i=0;i<10;++i) {
+         request(p,handle,4);
+-- 
+2.54.0 (Apple Git-157)
+
