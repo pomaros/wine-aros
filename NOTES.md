@@ -3,6 +3,24 @@
 
 # Journal
 
+## 2026-11-05 — Absent CRT inheritance diagnosed by real installer
+
+Independent breakpoint in the exact native dispatcher captures x86 EIP6b2b47,
+ECX5: installer's static CRT raises invalid-argument fastfail. Its real
+STARTUPINFO at1120e6c has cbReserved2=2 and lpReserved2=1260abe. GetStartupInfoW
+copies RuntimeInfo.MaximumLength; the backend fabricated an allocated two-byte
+empty string for an absent field. The CRT then reads an invalid inherited
+file-descriptor count. Queue159 preserves absent fields as zero Length,
+MaximumLength and Buffer in both layouts, retaining explicit empty text semantics.
+
+Sanitized process suite and pinned layout check pass; the new assertions reject
+the old serializer. Full159 replay matches tree
+ba356b7c9df54846d682176b8d8b11f7934bc66f (development4b1f9468).
+The first corrected installer retry failed the desktop barrier before Wine;
+its independently stopped CPU is idle, so it does not test this correction.
+Actual installer advancement is pending; no Battle.net UI, HTTPS or hardware claim.
+All changes remain local under the publication hold.
+
 ## 2026-11-05 — Bounded Winsock IPv4 resolver transport
 
 Queue158 adds opt-in WCON_NET_BSP request marshalling for real ws2_32

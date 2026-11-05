@@ -1,0 +1,72 @@
+From 4b1f9468aeb01bd73dbbe0435589f69db6cecee5 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 04:21:27 +0100
+Subject: [PATCH] ntdll: Keep absent startup strings and CRT inheritance empty
+
+---
+ dlls/ntdll/aros/process.c       | 7 ++++++-
+ dlls/ntdll/aros/tests/process.c | 9 +++++++++
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/process.c b/dlls/ntdll/aros/process.c
+index f093aaa2..a746b285 100644
+--- a/dlls/ntdll/aros/process.c
++++ b/dlls/ntdll/aros/process.c
+@@ -22,7 +22,7 @@ static size_t measure(const struct wine_aros_process_params *in, size_t *strings
+         const struct wine_aros_string *s=&in->strings[i];
+         if (s->length>32766 || (s->length && !s->text)) return 0;
+         for (size_t j=0;j<s->length;++j) if (!s->text[j]) return 0;
+-        size+=aligned((s->length+1)*2);
++        if(s->text)size+=aligned((s->length+1)*2);
+     }
+     if (in->environment[in->environment_units-1] ||
+         in->environment[in->environment_units-2]) return 0;
+@@ -59,6 +59,10 @@ size_t wine_aros_params_build(void *dst, size_t capacity, uint64_t base,
+     {
+         const struct wine_aros_string *s=&in->strings[i];
+         unsigned offset=string_offsets[i];
++        /* An absent optional string has no storage. RuntimeInfo.MaximumLength
++         * is GetStartupInfo.cbReserved2: a fabricated empty string becomes a
++         * malformed inherited CRT descriptor table. */
++        if(!s->text)continue;
+         put(buffer+offset,s->length*2,2);
+         put(buffer+offset+2,(s->length+1)*2,2);
+         put(buffer+offset+8,base+cursor,8);
+@@ -86,6 +90,7 @@ size_t wine_aros_params32_build(void *dst,size_t capacity,uint64_t base,
+     put(buffer+28,in->stdout_handle,4);put(buffer+32,in->stderr_handle,4);
+     for(unsigned i=0;i<WINE_AROS_PARAM_STRINGS;++i) {
+         const struct wine_aros_string *s=&in->strings[i];unsigned offset=offsets[i];
++        if(!s->text)continue;
+         put(buffer+offset,s->length*2,2);put(buffer+offset+2,(s->length+1)*2,2);
+         put(buffer+offset+4,base+cursor,4);
+         for(size_t j=0;j<s->length;++j)put(buffer+cursor+j*2,s->text[j],2);
+diff --git a/dlls/ntdll/aros/tests/process.c b/dlls/ntdll/aros/tests/process.c
+index 4530a42f..0ff95d08 100644
+--- a/dlls/ntdll/aros/tests/process.c
++++ b/dlls/ntdll/aros/tests/process.c
+@@ -32,6 +32,11 @@ int main(void)
+     assert(get(a+32,8)==0x10 && get(a+40,8)==0x14 && get(a+48,8)==0x18);
+     for(unsigned i=0;i<8;++i)
+     {
++        if(!in.strings[i].text) {
++            assert(!get(a+fields[i],4) && !get(a+fields[i]+8,8));
++            assert(!get(b+fields[i],4) && !get(b+fields[i]+8,8));
++            continue;
++        }
+         size_t offset=(size_t)(get(a+fields[i]+8,8)-base);
+         size_t units=in.strings[i].length;
+         assert(offset>=1040 && offset+(units+1)*2<=get(a,4) && !(offset&7));
+@@ -78,6 +83,10 @@ int main(void)
+     assert(get(a+28,4)==0x14 && get(a+32,4)==0x18);
+     const unsigned fields32[]={36,48,56,64,112,120,128,136};
+     for(unsigned i=0;i<8;++i) {
++        if(!in.strings[i].text) {
++            assert(!get(a+fields32[i],4) && !get(a+fields32[i]+4,4));
++            continue;
++        }
+         uint64_t address=get(a+fields32[i]+4,4);size_t offset=(size_t)(address-0x10000000);
+         assert(address>=0x10000000+676 && offset+(in.strings[i].length+1)*2<=get(a,4));
+         assert(get(a+fields32[i],2)==in.strings[i].length*2);
+-- 
+2.54.0 (Apple Git-157)
+

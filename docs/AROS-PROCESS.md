@@ -62,3 +62,11 @@ or service work, releases Wine objects and memory ledgers, closes the domain and
 requires zero live/pending contexts, backing, metadata/tables, shared objects,
 waits, deadlines and suspended threads. The native caller independently closes
 and rereads its redirected stdout after the process returns.
+
+Absent optional fields retain zero Length, MaximumLength and Buffer in both
+native64 and WoW64 parameters. In particular RuntimeInfo is absent unless
+provided: GetStartupInfo exposes its MaximumLength as cbReserved2, so a
+fabricated two-byte empty string is invalid inherited CRT state. Explicit
+empty strings with actual input storage remain distinct from absent fields.
+Inherited CRT descriptor blobs require a separate binary schema and are not
+supplied by this initial-process profile.
