@@ -1,0 +1,31 @@
+From a770d81d62019497ad3556ff641daf879595edcc Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 09:42:09 +0100
+Subject: [PATCH] ntdll: Normalize empty registry class descriptors in native
+ transport
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index a7f04c48..e7b2bf85 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -606,6 +606,13 @@ __wine_aros_dispatcher:
+     str x10, [x20, #56]
+     uxtw x10, w5
+     str x10, [x20, #72]
++    /* RegCreateKeyExW passes an empty UNICODE_STRING even for class=NULL.
++     * Its zero-length class is identical to no class. Never dereference a
++     * zero-length Buffer or pass a guest descriptor to the controller. */
++    cbz x4, .Laros_key_create_ready
++    ldrh w10, [x4]
++    cbnz w10, 10f /* Nonempty registry classes need their own copied protocol. */
++    str xzr, [x20, #64]
+ .Laros_key_create_ready:
+     cbz x2, 7f
+     ldr w10, [x2]
+-- 
+2.54.0 (Apple Git-157)
+

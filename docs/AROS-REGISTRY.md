@@ -240,3 +240,17 @@ The HOST fixture verifies those interleavings and failure cases. Actual Windows
 checks a260-byte counted name,513-byte data, case/default values, actual time
 bounds, rights/absence, and deleted-link behavior before the original console
 regressions. Key deletion is a separate operation.
+
+## Empty creation classes
+
+The Native NtCreateKey marshaller accepts NULL and zero-length UNICODE_STRING
+class descriptors. RegCreateKeyExW constructs an empty descriptor for a NULL
+Win32 class; RegCreateKeyExA constructs one for an empty ANSI class. The guest
+normalizes those cases to the existing classless copied protocol before name
+fragmentation. It reads the counted length, never a zero-length Buffer or a
+foreign descriptor in the controller. Nonempty classes remain unsupported.
+
+Real Windows class probes verify create/reopen, nonempty refusal without key
+creation, and closure of every public handle. Ordinary metadata belongs to the
+volatile prefix until its destruction. NtDeleteKey is a separate capability;
+no key-deletion semantics are implied by this class transport.
