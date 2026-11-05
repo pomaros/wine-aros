@@ -94,6 +94,13 @@ See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 
 The [native keyboard mapper check](tools/test-native-keyboard.py) verifies physical scan mapping on HOST and Windows syntax; runtime delivery evidence belongs to wincompat-aros.
 
+Patches0175–0177 extend the AROS backend for larger browser PE images,
+place overflow images in tracked free gaps of the low allocation pool, and copy
+NtAddAtom/NtFindAtom names through protocol35. Image snapshots are bounded at
+512MiB; raw/shared views keep their existing bounds. These changes are backend
+implementation work, not fixes to upstream Wine. Actual application, networking
+and browser acceptance is recorded separately in wincompat-aros.
+
 ## License
 
 Original standalone tooling and documentation use [MIT](LICENSE).

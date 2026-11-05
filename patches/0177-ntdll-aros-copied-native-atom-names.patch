@@ -1,0 +1,67 @@
+From f648ba3ff877624d1adae6197026cf5a8783c753 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 14:19:05 +0100
+Subject: [PATCH] Copy NtAddAtom and NtFindAtom names across the AROS boundary
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 37 ++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 532af1e4..9f020aa6 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -460,6 +460,32 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_atom_query:
++    cmp x8, #0x47 /* NtAddAtom / NtFindAtom: copied UTF16 name, USHORT result */
++    b.eq .Laros_atom_name
++    cmp x8, #0x14
++    b.ne .Laros_not_atom_name
++.Laros_atom_name:
++    str x2, [sp, #48]
++    uxtw x10, w1
++    str x10, [x20, #40]
++    mov x11, #35
++    str x11, [x20, #16]
++    cbz x0, 6f
++    cbz x2, 6f
++    cbz x10, 6f
++    tbnz x10, #0, 6f
++    cmp x10, #192
++    b.hi 6f
++    add x11, x20, #64
++    mov x12, #0
++.Laros_atom_name_copy:
++    ldrb w13, [x0, x12]
++    strb w13, [x11, x12]
++    add x12, x12, #1
++    cmp x12, x10
++    b.lo .Laros_atom_name_copy
++    b 6f
++.Laros_not_atom_name:
+     cmp x8, #0x20 /* NtReleaseMutant: copied optional LONG previous state */
+     b.ne .Laros_not_mutant_release
+     str x1, [sp, #48]
+@@ -1847,6 +1873,17 @@ __wine_aros_dispatcher:
+     str w10, [x13]
+     b .Laros_value_reply_setup
+ .Laros_not_atom_reply:
++    cmp x8, #0x47
++    b.eq .Laros_atom_name_reply
++    cmp x8, #0x14
++    b.ne .Laros_not_atom_name_reply
++.Laros_atom_name_reply:
++    cbnz w0, 4f
++    ldr x10, [sp, #48]
++    ldrh w11, [x20, #8]
++    strh w11, [x10]
++    b 4f
++.Laros_not_atom_name_reply:
+     cmp x8, #0x64
+     b.eq .Laros_name_reply
+ #ifdef WCON_NAMED_EVENTS
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,125 @@
+From f7a99e2a18bb72af0591df3ebda37c289ebbe6da Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 14:03:08 +0100
+Subject: [PATCH] Place large image views in shared low-address allocation gaps
+
+---
+ dlls/ntdll/aros/virtual.c | 37 ++++++++++++++++++++++++++++++-------
+ dlls/ntdll/aros/virtual.h |  5 +++++
+ 2 files changed, 35 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/ntdll/aros/virtual.c b/dlls/ntdll/aros/virtual.c
+index 99d0fae6..85da95bd 100644
+--- a/dlls/ntdll/aros/virtual.c
++++ b/dlls/ntdll/aros/virtual.c
+@@ -109,8 +109,12 @@ static int pool_overlaps(const struct wine_aros_vm *vm,uint64_t base,uint64_t si
+ static int choose_in(struct wine_aros_vm *vm,uint64_t wbegin,uint64_t wend,uint64_t size,uint64_t *base,uint64_t alignment)
+ {
+     uint64_t cursor=wbegin;
+-    for (struct wine_aros_vm_region *r=vm->regions;r;r=r->next)
++    struct wine_aros_vm_region *private=vm->regions,*image=vm->images;
++    while(private || image)
+     {
++        struct wine_aros_vm_region *r;
++        if(!image || (private && private->base<image->base)){r=private;private=private->next;}
++        else {r=image;image=image->next;}
+         if (r->base+r->size<=cursor) continue;
+         if (cursor<=r->base && size<=r->base-cursor) break;
+         if (r->base+r->size>UINT64_MAX-(alignment-1)) return 0;
+@@ -123,8 +127,12 @@ static int choose_in(struct wine_aros_vm *vm,uint64_t wbegin,uint64_t wend,uint6
+ static int choose_top_in(struct wine_aros_vm *vm,uint64_t wbegin,uint64_t wend,uint64_t size,uint64_t *base,uint64_t alignment)
+ {
+     uint64_t cursor=wbegin,found=0;int ok=0;
+-    for (struct wine_aros_vm_region *r=vm->regions;;r=r?r->next:NULL)
++    struct wine_aros_vm_region *private=vm->regions,*image=vm->images;
++    for (;;)
+     {
++        struct wine_aros_vm_region *r;
++        if(!image || (private && private->base<image->base)){r=private;if(private)private=private->next;}
++        else {r=image;image=image->next;}
+         if (r && r->base+r->size<=cursor) continue;
+         uint64_t gap_end=r && r->base<wend?r->base:wend;
+         if (gap_end>cursor && size<=gap_end-cursor)
+@@ -170,6 +178,8 @@ static uint32_t allocate(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_t *si
+         uint64_t wbegin,wend;
+         if (!base && !(top_down?choose_address_top(vm,size,&base,main_only,alignment):choose_address(vm,size,&base,main_only,alignment))) return NO_MEMORY;
+         if (!window_of(vm,base,&wbegin,&wend) || size>wend-base || (main_only && wbegin!=vm->begin)) return CONFLICT;
++        for(struct wine_aros_vm_region *image=vm->images;image;image=image->next)
++            if(base<image->base+image->size && image->base<base+size)return CONFLICT;
+         struct wine_aros_vm_region **link=&vm->regions;
+         while (*link && (*link)->base<base)
+         {
+@@ -346,12 +356,14 @@ uint32_t wine_aros_vm_protect(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_
+     free(before);return SUCCESS;
+ }
+ static int register_view(struct wine_aros_vm *vm,uint64_t base,uint64_t size,
+-                               const unsigned char *page_protections,uint32_t type)
++                               const unsigned char *page_protections,uint32_t type,int in_pool)
+ {
+     struct wine_aros_vm_region *r,**link;
+     if (!vm || !vm->begin || vm->poisoned || (!page_protections && type!=0x40000) || !base || !size ||
+         (base&(GRANULE-1)) || (size&(PAGE-1)) || size>UINT64_MAX-base ||
+-        pool_overlaps(vm,base,size) || size/PAGE>SIZE_MAX-sizeof(*r)) return 0;
++        (!in_pool && pool_overlaps(vm,base,size)) || size/PAGE>SIZE_MAX-sizeof(*r)) return 0;
++    for(r=vm->regions;r;r=r->next)
++        if(base<r->base+r->size && r->base<base+size)return 0;
+     link=&vm->images;
+     while (*link && (*link)->base<base) {
+         if (base-(*link)->base<(*link)->size) return 0;
+@@ -370,16 +382,26 @@ static int register_view(struct wine_aros_vm *vm,uint64_t base,uint64_t size,
+     r->next=*link;*link=r;return 1;
+ }
+ int wine_aros_vm_register_image(struct wine_aros_vm *vm,uint64_t base,uint64_t size,const unsigned char *pages)
+-{return register_view(vm,base,size,pages,0x1000000);}
++{return register_view(vm,base,size,pages,0x1000000,0);}
++int wine_aros_vm_image_address(struct wine_aros_vm *vm,uint64_t size,uint64_t *base)
++{
++    return vm && base && vm->begin && !vm->poisoned && size && !(size&(PAGE-1)) &&
++        choose_top_in(vm,vm->begin,vm->end,size,base,GRANULE);
++}
++int wine_aros_vm_register_pool_image(struct wine_aros_vm *vm,uint64_t base,uint64_t size,const unsigned char *pages)
++{
++    if(!vm || base<vm->begin || base>=vm->end || size>vm->end-base)return 0;
++    return register_view(vm,base,size,pages,0x1000000,1);
++}
+ int wine_aros_vm_register_mapped(struct wine_aros_vm *vm,uint64_t base,uint64_t size,uint32_t protection)
+ {
+     if(protection!=2 && protection!=4)return 0;
+-    if(!register_view(vm,base,size,NULL,0x40000))return 0;
++    if(!register_view(vm,base,size,NULL,0x40000,0))return 0;
+     struct wine_aros_vm_region *r=vm->images;while(r->base!=base)r=r->next;
+     r->allocation_protection=protection;memset(r->pages,protection,(size_t)(size/PAGE));return 1;
+ }
+ int wine_aros_vm_register_readonly(struct wine_aros_vm *vm,uint64_t base,uint64_t size)
+-{return register_view(vm,base,size,NULL,0x40000);}
++{return register_view(vm,base,size,NULL,0x40000,0);}
+ int wine_aros_vm_forget_image(struct wine_aros_vm *vm,uint64_t base)
+ {
+     if (!vm) return 0;
+@@ -412,6 +434,7 @@ uint32_t wine_aros_vm_query(struct wine_aros_vm *vm,uint64_t address,struct wine
+         uint64_t wbegin,end;
+         if (!window_of(vm,base,&wbegin,&end)) return NOT_SUPPORTED;
+         for (r=vm->regions;r;r=r->next) if (r->base>base) {if (r->base<end) end=r->base;break;}
++        for (r=vm->images;r;r=r->next) if (r->base>base) {if (r->base<end) end=r->base;break;}
+         info.size=end-base;info.state=0x10000;info.protection=1;info.type=0;
+     }
+     *output=info;return SUCCESS;
+diff --git a/dlls/ntdll/aros/virtual.h b/dlls/ntdll/aros/virtual.h
+index 9b0cfa34..20bd69c8 100644
+--- a/dlls/ntdll/aros/virtual.h
++++ b/dlls/ntdll/aros/virtual.h
+@@ -85,6 +85,11 @@ struct wine_aros_vm_basic
+  * Protection changes go through this ledger; unregister before unmapping. */
+ int wine_aros_vm_register_image(struct wine_aros_vm *, uint64_t base, uint64_t size,
+                                const unsigned char *page_protections);
++/* Controller-owned images may share the private allocation window. Placement
++ * is advisory until publication; the controller serializes reserve/publish. */
++int wine_aros_vm_image_address(struct wine_aros_vm *,uint64_t size,uint64_t *base);
++int wine_aros_vm_register_pool_image(struct wine_aros_vm *,uint64_t base,uint64_t size,
++                                   const unsigned char *page_protections);
+ /* Register a controller-owned read-only data view as MEM_MAPPED. Writable or
+  * executable protection upgrades are refused; ownership stays with controller. */
+ /* Register a non-executable mapped view, initial/max rights READONLY or READWRITE. */
+-- 
+2.54.0 (Apple Git-157)
+

@@ -173,3 +173,6 @@
 0172-ntdll-aros-process-error-mode.patch
 0173-ntdll-aros-native-directory-creation.patch
 0174-ntdll-aros-find-first-directory-records.patch
+0175-ntdll-aros-browser-image-capacity.patch
+0176-ntdll-aros-low-pool-image-placement.patch
+0177-ntdll-aros-copied-native-atom-names.patch
