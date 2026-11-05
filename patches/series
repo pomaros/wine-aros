@@ -170,3 +170,4 @@
 0169-ntdll-aros-directory-value-validation.patch
 0170-ntdll-aros-full-file-attributes.patch
 0171-ntdll-aros-empty-registry-class.patch
+0172-ntdll-aros-process-error-mode.patch

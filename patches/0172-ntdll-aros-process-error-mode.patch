@@ -1,0 +1,149 @@
+From 64e37b21071244d7fe27be16b2b6474b85493b22 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 10:17:34 +0100
+Subject: [PATCH] ntdll: Own process hard-error mode query and copied updates
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S     | 23 +++++++++++++++++++++
+ dlls/ntdll/aros/process_info.c       | 30 +++++++++++++++++++++++++++
+ dlls/ntdll/aros/process_info.h       | 16 ++++++++++++++
+ dlls/ntdll/aros/tests/process-info.c | 31 ++++++++++++++++++++++++++++
+ 4 files changed, 100 insertions(+)
+ create mode 100644 dlls/ntdll/aros/process_info.c
+ create mode 100644 dlls/ntdll/aros/process_info.h
+ create mode 100644 dlls/ntdll/aros/tests/process-info.c
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index e7b2bf85..8bbeefbd 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -357,8 +357,31 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_section_query:
++    cmp x8, #0x1c /* NtSetInformationProcess, owned process hard-error mode. */
++    b.ne .Laros_not_process_set
++    mov w10, w1
++    str x10, [x20, #40]
++    mov w10, w3
++    str x10, [x20, #56]
++    str xzr, [x20, #64]
++    cmp w1, #12
++    b.ne 10f
++    cmp w3, #4
++    b.ne .Laros_process_set_submit
++    cbz x2, 7f
++    ldr w10, [x2]
++    str x10, [x20, #64]
++.Laros_process_set_submit:
++    mov x10, #9
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_process_set:
+     cmp x8, #0x19 /* NtQueryInformationProcess, buffer=x2, optional ULONG length=x4 */
+     b.ne .Laros_not_process_info
++    mov w10, w1
++    str x10, [x20, #40]
++    mov w10, w3
++    str x10, [x20, #56]
+     stp x2, x4, [sp, #48]
+     mov x10, #9
+     str x10, [x20, #16]
+diff --git a/dlls/ntdll/aros/process_info.c b/dlls/ntdll/aros/process_info.c
+new file mode 100644
+index 00000000..cdb57777
+--- /dev/null
++++ b/dlls/ntdll/aros/process_info.c
+@@ -0,0 +1,30 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "process_info.h"
++#include <string.h>
++static uint64_t get(const unsigned char *p)
++{uint64_t v=0;for(unsigned i=0;i<8;++i)v|=(uint64_t)p[i]<<(8*i);return v;}
++static void put(unsigned char *p,uint64_t v,unsigned n)
++{for(unsigned i=0;i<n;++i)p[i]=(unsigned char)(v>>(8*i));}
++static int range(uint64_t p,unsigned n) {return p && p<=UINT64_MAX-n;}
++void wine_aros_process_info_dispatch(struct wine_aros_process_info *state,unsigned char packet[256])
++{
++    uint64_t h[9];for(unsigned i=0;i<9;++i)h[i]=get(packet+8*i);
++    memset(packet,0,256);uint32_t status=0xc00000bbu;
++    if(!state || h[0]!=3 || h[2]!=9 || h[5]!=12 || (h[1]!=0x19 && h[1]!=0x1c))goto done;
++    if(h[4]!=UINT64_MAX){status=0xc0000008u;goto done;}
++    if(h[1]==0x1c) {
++        /* NtSetInformationProcess uses INVALID_PARAMETER for this class's
++         * wrong length in pinned Wine, unlike the query size mismatch. */
++        if(h[7]!=4 || h[8]>UINT32_MAX){status=0xc000000du;goto done;}
++        if(!range(h[6],4)){status=0xc0000005u;goto done;}
++        state->error_mode=(uint32_t)h[8];status=0;goto done;
++    }
++    if(h[7]>UINT32_MAX){status=0xc000000du;goto done;}
++    if(h[8] && !range(h[8],4)){status=0xc0000005u;goto done;}
++    if(h[7]!=4){put(packet+8,4,8);status=0xc0000004u;goto done;}
++    if(!range(h[6],4)){status=0xc0000005u;goto done;}
++    if(h[8] && h[6]<h[8]+4 && h[8]<h[6]+4){status=0xc000000du;goto done;}
++    put(packet+8,4,8);put(packet+16,4,8);put(packet+24,state->error_mode,4);status=0;
++done:put(packet,status,8);
++}
+diff --git a/dlls/ntdll/aros/process_info.h b/dlls/ntdll/aros/process_info.h
+new file mode 100644
+index 00000000..878474c5
+--- /dev/null
++++ b/dlls/ntdll/aros/process_info.h
+@@ -0,0 +1,16 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_PROCESS_INFO_H
++#define WINE_AROS_PROCESS_INFO_H
++#include <stdint.h>
++/* One zeroed instance per Windows process; the native controller serializes
++ * requests from all its threads. Fresh mode0 matches pinned Wine's default. */
++struct wine_aros_process_info { uint32_t error_mode; };
++/* Protocol9, current process only. Query0x19 class12: words4..8=original
++ * handle/class/buffer/ULONG length/optional ULONG return-length pointer.
++ * Set0x1c class12: same first four arguments, word8=copied ULONG value.
++ * Query replies words0..2=status,required,copied; bytes24..27=actual state.
++ * The controller never dereferences a guest pointer. Set errors preserve state.
++ * This owns logical Windows process policy, not native AROS error dialogues. */
++void wine_aros_process_info_dispatch(struct wine_aros_process_info *,unsigned char packet[256]);
++#endif
+diff --git a/dlls/ntdll/aros/tests/process-info.c b/dlls/ntdll/aros/tests/process-info.c
+new file mode 100644
+index 00000000..1c9cb9c2
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/process-info.c
+@@ -0,0 +1,31 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../process_info.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static void request(uint64_t p[32],unsigned set,uint32_t value)
++{memset(p,0,256);p[0]=3;p[1]=set?0x1c:0x19;p[2]=9;p[4]=UINT64_MAX;p[5]=12;p[6]=0x2000;p[7]=4;p[8]=set?value:0x3000;}
++int main(void)
++{
++    struct wine_aros_process_info first={0},second={0};uint64_t p[32];
++    request(p,0,0);wine_aros_process_info_dispatch(&first,(void *)p);assert(!p[0] && p[1]==4 && p[2]==4 && !p[3]);
++    const uint32_t modes[]={1,0x8003,UINT32_MAX,0};
++    for(unsigned i=0;i<4;++i) {
++        request(p,1,modes[i]);wine_aros_process_info_dispatch(&first,(void *)p);assert(!p[0]);
++        request(p,0,0);wine_aros_process_info_dispatch(&first,(void *)p);assert(!p[0] && p[3]==modes[i]);
++        request(p,0,0);wine_aros_process_info_dispatch(&second,(void *)p);assert(!p[0] && !p[3]);
++    }
++    first.error_mode=0x8003;
++    for(unsigned test=0;test<7;++test) {
++        request(p,1,0x1234);
++        switch(test){case 0:p[4]=1;break;case 1:p[7]=3;break;case 2:p[7]=8;break;case 3:p[6]=0;break;case 4:p[6]=UINT64_MAX-3;break;case 5:p[8]=UINT64_C(0x100000000);break;case 6:p[2]=8;break;}
++        wine_aros_process_info_dispatch(&first,(void *)p);assert(p[0] && first.error_mode==0x8003);
++        for(unsigned i=1;i<32;++i)assert(!p[i]);
++    }
++    request(p,0,0);p[7]=3;wine_aros_process_info_dispatch(&first,(void *)p);assert(p[0]==0xc0000004u && p[1]==4 && !p[2]);
++    request(p,0,0);p[7]=8;wine_aros_process_info_dispatch(&first,(void *)p);assert(p[0]==0xc0000004u && p[1]==4 && !p[2]);
++    request(p,0,0);p[8]=p[6]+2;wine_aros_process_info_dispatch(&first,(void *)p);assert(p[0]==0xc000000du && first.error_mode==0x8003);
++    request(p,0,0);p[8]=UINT64_MAX-3;wine_aros_process_info_dispatch(&first,(void *)p);assert(p[0]==0xc0000005u);
++    puts("HOST_PROCESS_ERROR_MODE_PASS_NOT_EXECUTED");return 0;
++}
+-- 
+2.54.0 (Apple Git-157)
+
