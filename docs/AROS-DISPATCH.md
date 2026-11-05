@@ -98,3 +98,14 @@ provider when requested. After collection, the guest converts the Windows
 context and uses generic API30 restoration. Success transfers execution;
 partial/debug contexts and APC delivery remain unsupported.
 [Register selection, provider contract and tests](AROS-CONTEXT.md).
+
+## ntdll debug output
+
+The native ntdll Unix handle is0. The loader assigns the mapped x86 ntdll
+handle1, selecting its explicit32-bit parameter schema. These reserved handles
+are separate from tagged crypt32/ws2_32 helper capabilities. Operation2 copies
+debug text through protocol1/opcode0x1001 in192-byte chunks and returns the byte
+count; an empty write sends no chunk. Other ntdll Unix operations are refused.
+Native arguments contain pointer64/length@8; WoW64 arguments contain
+pointer32/length@4. The unmodified translator forwards the original arguments;
+neither pointer-value heuristics nor thread bitness choose the schema.

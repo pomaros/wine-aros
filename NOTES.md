@@ -3,6 +3,19 @@
 
 # Journal
 
+## 2026-11-05 — Explicit WoW64 ntdll diagnostic layout
+
+Queue165/bf8cd4ba reserves ntdll Unix handle1 for the mapped32-bit DLL; native
+ntdll retains handle0. FEX remains unmodified. The bootstrap decoder reads the
+explicit pointer32/length@4 layout instead of treating the length as pointer
+high bits. Independent installer capture proves that secondary defect and
+recovers the original null-execute message. Real Windows x86 AND ARM64 probes
+pass384 exact debug bytes, empty write,31-byte independently reread stdout,
+exit0 and zero pages/services. HOST helper tests and full165-patch replay pass
+(tree c6e298afcd4e44935bf4f6f4e33d8e5b7b1d76ed). Evidence is in
+wincompat-aros/docs/desktop/wow64-debug-write-evidence.json. The original
+installer failure, login/HTTPS and native hardware are not qualified.
+
 ## 2026-11-05 — Real Windows x86 window and thread timers
 
 Queue164/f4073287 owns real monotonic timer deadlines and QS_TIMER/event wakes,

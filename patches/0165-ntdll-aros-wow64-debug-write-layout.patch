@@ -1,0 +1,51 @@
+From bf8cd4ba0287ade21859ca0085bb5329794ac4b2 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 07:22:43 +0100
+Subject: [PATCH] ntdll: Decode debug output through an explicit WoW64 Unix
+ handle
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 1873aee6..a4dc1f51 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -2439,19 +2439,31 @@ __wine_aros_dispatcher:
+ .balign 16
+ .global __wine_aros_unix_call
+ __wine_aros_unix_call:
++    /* The loader assigns ntdll32 handle 1, distinct from native handle 0
++     * and the tagged module helpers. FEX forwards its argument pointer as-is. */
++    cmp x0, #1
++    b.eq .Laros_ntdll_debug
+ #ifdef WCON_UNIX_HELPERS
+     cbnz x0, .Laros_unix_helper
+ #else
+     cbnz x0, 9f
+ #endif
+     /* ntdll's own calls use the null unixlib handle */
++.Laros_ntdll_debug:
+     cmp w1, #2 /* unix_wine_dbg_write */
+     b.ne 9f
+     stp x19, x20, [sp, #-48]!
+     stp x21, x22, [sp, #16]
+     str x30, [sp, #32]
+-    ldr x19, [x2] /* text */
+-    ldr w20, [x2, #8] /* length */
++    cmp x0, #1
++    b.eq .Laros_ntdll_debug32
++    ldr x19, [x2] /* native text */
++    ldr w20, [x2, #8] /* native length */
++    b .Laros_ntdll_debug_ready
++.Laros_ntdll_debug32:
++    ldr w19, [x2] /* WoW64 text, explicitly zero extended */
++    ldr w20, [x2, #4] /* WoW64 length */
++.Laros_ntdll_debug_ready:
+     mov w22, w20
+     ldr x21, [x18, #0x378] /* this thread's mailbox */
+     cbz x21, 8f
+-- 
+2.54.0 (Apple Git-157)
+
