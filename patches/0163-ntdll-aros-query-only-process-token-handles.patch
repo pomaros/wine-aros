@@ -1,0 +1,148 @@
+From e6c554dddf6c9f09390d24d47fa5e11d71825f64 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 05:50:23 +0100
+Subject: [PATCH] ntdll: Own query-only current-process token handles in the
+ shared table
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S |  9 +++++++++
+ dlls/ntdll/aros/tests/token.c    | 29 +++++++++++++++++++++++++++++
+ dlls/ntdll/aros/token.c          | 29 ++++++++++++++++++++++++++---
+ dlls/ntdll/aros/token.h          |  6 +++++-
+ 4 files changed, 69 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index e21806b2..1873aee6 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -362,6 +362,13 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_process_info:
++    cmp x8, #0xb5 /* NtOpenProcessToken: owned query handle, output=x2 */
++    b.ne .Laros_not_token_open
++    str x2, [sp, #48]
++    mov x10, #8
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_token_open:
+     cmp x8, #0x21 /* NtQueryInformationToken: buffer=x2, ULONG length=x4 */
+     b.ne .Laros_not_token
+     stp x2, x4, [sp, #48]
+@@ -1715,6 +1722,8 @@ __wine_aros_dispatcher:
+     b.eq .Laros_system_reply
+     b 4f
+ .Laros_not_token_reply:
++    cmp x8, #0xb5
++    b.eq .Laros_key_reply /* success-only HANDLE copy from reply word1 */
+     cmp x8, #0xcb
+     b.ne .Laros_system_reply_class
+     cbz w0, .Laros_system_reply
+diff --git a/dlls/ntdll/aros/tests/token.c b/dlls/ntdll/aros/tests/token.c
+index c699192e..6b745866 100644
+--- a/dlls/ntdll/aros/tests/token.c
++++ b/dlls/ntdll/aros/tests/token.c
+@@ -28,5 +28,34 @@ int main(void)
+         else {assert(p[0] && !p[1] && !p[2]);if(!test)assert(p[0]==0xc000007cu);}
+     }
+     puts("PASS token refusals: absent impersonation, stale handle, unsupported class/protocol, pointer/size/alias");
++    struct wine_aros_handles handles={0};
++    assert(wine_aros_token_bind(&token,&handles));
++    assert(!wine_aros_token_bind(&token,&handles));
++    for(unsigned test=0;test<7;++test) {
++        memset(p,0,256);p[0]=3;p[1]=0xb5;p[2]=8;p[4]=UINT64_MAX;p[5]=8;p[6]=0x3000;
++        switch(test) {case 0:p[4]=7;break;case 1:p[5]=0x20;break;case 2:p[5]=UINT64_MAX;break;
++        case 3:p[6]=0;break;case 4:p[6]=UINT64_MAX-4;break;case 5:p[2]=1;break;case 6:token.handles=NULL;break;}
++        wine_aros_token_dispatch(&token,(void *)p);assert(p[0] && !p[1] && !handles.objects);
++        token.handles=&handles;
++    }
++    for(unsigned test=0;test<2;++test) {
++        memset(p,0,256);p[0]=3;p[1]=0xb5;p[2]=8;p[4]=UINT64_MAX;p[5]=test?8:0;p[6]=0x3000;
++        wine_aros_token_dispatch(&token,(void *)p);assert(!p[0] && p[1]);uint64_t id=p[1];
++        assert(wine_aros_handle_type(&handles,id)==WINE_AROS_TOKEN);
++        uint64_t copy=wine_aros_handle_duplicate(&handles,id);assert(copy && copy!=id);
++        assert(!wine_aros_handle_close(&handles,id));
++        for(unsigned which=0;which<2;++which) {
++            memset(p,0,256);p[0]=3;p[1]=0x21;p[2]=8;p[4]=which?copy:id;p[5]=1;p[6]=0x3000;p[7]=44;p[8]=0x4000;
++            wine_aros_token_dispatch(&token,(void *)p);
++            assert(p[0]==(!which?0xc0000008u:!test?0xc0000022u:0));
++            if(!p[0])assert(p[3]==0x3010);
++        }
++        assert(!wine_aros_handle_close(&handles,copy));assert(!handles.objects);
++    }
++    handles.next=UINT64_MAX;
++    memset(p,0,256);p[0]=3;p[1]=0xb5;p[2]=8;p[4]=UINT64_MAX;p[5]=8;p[6]=0x3000;
++    wine_aros_token_dispatch(&token,(void *)p);assert(p[0]==0xc0000017u && !p[1] && !handles.objects);
++    wine_aros_handles_destroy(&handles);
++    puts("PASS token handles: query rights, rejected authority, missing provider, bounds, duplicate/close/stale and exhausted allocation rollback");
+     return 0;
+ }
+diff --git a/dlls/ntdll/aros/token.c b/dlls/ntdll/aros/token.c
+index b935ae4e..f8dff58c 100644
+--- a/dlls/ntdll/aros/token.c
++++ b/dlls/ntdll/aros/token.c
+@@ -2,8 +2,12 @@
+  * SPDX-License-Identifier: LGPL-2.1-or-later */
+ #include "token.h"
+ #include <string.h>
++#include <stdlib.h>
++struct token_handle { uint32_t uid,access; };
+ void wine_aros_token_init(struct wine_aros_token *token,uint32_t uid)
+-{ token->native_uid=uid;token->initialized=1; }
++{ token->native_uid=uid;token->initialized=1;token->handles=NULL; }
++int wine_aros_token_bind(struct wine_aros_token *t,struct wine_aros_handles *h)
++{ if(!t || !t->initialized || !h || t->handles)return 0;t->handles=h;return 1; }
+ static uint64_t get(const unsigned char *p)
+ { uint64_t v=0;for(unsigned i=0;i<8;++i)v|=(uint64_t)p[i]<<(8*i);return v; }
+ static void put(unsigned char *p,uint64_t v,unsigned n)
+@@ -13,9 +17,28 @@ void wine_aros_token_dispatch(const struct wine_aros_token *token,unsigned char
+ {
+     uint64_t h[9];for(unsigned i=0;i<9;++i)h[i]=get(packet+i*8);
+     uint32_t status=0xc00000bbu;memset(packet,0,256);
+-    if(!token || !token->initialized || h[0]!=3 || h[1]!=0x21 || h[2]!=8)goto done;
++    if(!token || !token->initialized || h[0]!=3 || h[2]!=8)goto done;
++    if(h[1]==0xb5) {
++        if(h[4]!=UINT64_MAX) {status=0xc0000008u;goto done;}
++        if(h[5]>UINT32_MAX) {status=0xc000000du;goto done;}
++        /* Query-only profile: no authority to adjust/duplicate/impersonate. */
++        if(h[5]&~UINT64_C(8)) {status=0xc0000022u;goto done;}
++        if(!range(h[6],8)) {status=0xc0000005u;goto done;}
++        if(!token->handles)goto done;
++        struct token_handle *o=malloc(sizeof(*o));
++        if(!o) {status=0xc0000017u;goto done;}
++        o->uid=token->native_uid;o->access=(uint32_t)h[5];
++        uint64_t id=wine_aros_handle_add(token->handles,WINE_AROS_TOKEN,o,free);
++        if(!id) {free(o);status=0xc0000017u;goto done;}
++        put(packet+8,id,8);status=0;goto done;
++    }
++    if(h[1]!=0x21)goto done;
+     if(h[4]==UINT64_MAX-4) {status=0xc000007cu;goto done;} /* -5, no impersonation */
+-    if(h[4]!=UINT64_MAX-3 && h[4]!=UINT64_MAX-5) {status=0xc0000008u;goto done;}
++    if(h[4]!=UINT64_MAX-3 && h[4]!=UINT64_MAX-5) {
++        struct token_handle *o=token->handles?wine_aros_handle_get(token->handles,h[4],WINE_AROS_TOKEN):NULL;
++        if(!o || o->uid!=token->native_uid) {status=0xc0000008u;goto done;}
++        if(!(o->access&8)) {status=0xc0000022u;goto done;}
++    }
+     if(h[5]!=1)goto done;
+     if(h[7]>UINT32_MAX) {status=0xc000000du;goto done;}
+     if(!range(h[8],4)) {status=0xc0000005u;goto done;}
+diff --git a/dlls/ntdll/aros/token.h b/dlls/ntdll/aros/token.h
+index bb32cb80..4097983c 100644
+--- a/dlls/ntdll/aros/token.h
++++ b/dlls/ntdll/aros/token.h
+@@ -3,10 +3,14 @@
+ #ifndef WINE_AROS_TOKEN_H
+ #define WINE_AROS_TOKEN_H
+ #include <stdint.h>
++#include "object.h"
++#define WINE_AROS_TOKEN 14
+ /* Matches the pinned Wine local_user_sid mapping of the current native user.
+  * Identity only: no administrator group, privileges or ACL enforcement implied. */
+ #define WINE_AROS_USER_KEY "\\Registry\\User\\S-1-5-21-0-0-0-1000"
+-struct wine_aros_token { uint32_t native_uid; unsigned initialized; };
++struct wine_aros_token { uint32_t native_uid; unsigned initialized; struct wine_aros_handles *handles; };
++/* Optional real handle table, shared with NtClose; controller serialized. */
++int wine_aros_token_bind(struct wine_aros_token *,struct wine_aros_handles *);
+ void wine_aros_token_init(struct wine_aros_token *,uint32_t native_uid);
+ /* Protocol8 NtQueryInformationToken, TokenUser for current-process/effective
+  * token pseudo-handles. No impersonation token exists; current-thread token
