@@ -1,0 +1,321 @@
+From 26a16bc7501bac2a7506c4c6f079b1a552f17086 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 03:07:47 +0100
+Subject: [PATCH] ntdll: Add opt-in typed host-helper query and root transfer
+ backend
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 42 ++++++++++++++
+ dlls/ntdll/aros/tests/unixlib.c  | 92 ++++++++++++++++++++++++++++++
+ dlls/ntdll/aros/unixlib.c        | 97 ++++++++++++++++++++++++++++++++
+ dlls/ntdll/aros/unixlib.h        | 34 +++++++++++
+ 4 files changed, 265 insertions(+)
+ create mode 100644 dlls/ntdll/aros/tests/unixlib.c
+ create mode 100644 dlls/ntdll/aros/unixlib.c
+ create mode 100644 dlls/ntdll/aros/unixlib.h
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 2f4b0f4f..642bfe6a 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -1061,7 +1061,22 @@ __wine_aros_dispatcher:
+     cmp x8, #0x23 /* NtQueryVirtualMemory: output=x3, optional length=x5 */
+     b.ne 9f
+     stp x3, x5, [sp, #48]
++    str xzr, [sp, #112]
++#ifdef WCON_UNIX_HELPERS
++    cmp x2, #1000 /* Wine native Unix helper handle */
++    b.eq .Laros_unix_query
++    cmp x2, #1001 /* Wine WoW64 Unix helper handle */
++    b.ne .Laros_basic_query
++.Laros_unix_query:
++    mov x10, #1
++    str x10, [sp, #112]
++    str xzr, [x20, #24]
++    mov x10, #0x554e /* Typed Unix helper query; no function pointers. */
++    b .Laros_query_protocol
++.Laros_basic_query:
++#endif
+     mov x10, #3
++.Laros_query_protocol:
+     str x10, [x20, #16]
+     b 6f
+ 9:
+@@ -1164,6 +1179,33 @@ __wine_aros_dispatcher:
+     cbz x0, 2b
+     ldr w0, [x20]
+     ldr x8, [sp, #64]
++#ifdef WCON_UNIX_HELPERS
++    cmp x8, #0x23
++    b.ne .Laros_not_unix_query_reply
++    ldr x10, [sp, #112]
++    cbz x10, .Laros_not_unix_query_reply
++    cbz w0, .Laros_unix_query_success
++    mov w10, #4
++    movk w10, #0xc000, lsl #16 /* INFO_LENGTH_MISMATCH */
++    cmp w0, w10
++    b.ne 4f
++    b .Laros_unix_query_length
++.Laros_unix_query_success:
++    ldr x10, [x20, #8]
++    cmp x10, #8
++    b.ne 3f
++    ldr x12, [sp, #48]
++    ldr x10, [x20, #16]
++    cbz x10, 3f
++    str x10, [x12]
++.Laros_unix_query_length:
++    ldr x12, [sp, #56]
++    cbz x12, 4f
++    ldr x10, [x20, #8]
++    str x10, [x12]
++    b 4f
++.Laros_not_unix_query_reply:
++#endif
+     cmp x8, #0xd
+     b.eq .Laros_tls_reply
+     cmp x8, #0x2c
+diff --git a/dlls/ntdll/aros/tests/unixlib.c b/dlls/ntdll/aros/tests/unixlib.c
+new file mode 100644
+index 00000000..28992b2a
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/unixlib.c
+@@ -0,0 +1,92 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../unixlib.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static unsigned calls,wanted_wow=1;
++static uint32_t lookup_status;
++static uint64_t provided=0x4352595000000001ull;
++static uint32_t lookup(void *opaque,uint64_t module,unsigned wow64,uint64_t *handle)
++{
++    assert(opaque==&calls && module==0x31450000 && wow64==wanted_wow);
++    ++calls;*handle=provided;return lookup_status;
++}
++static uint64_t h[32];
++static void request(void)
++{
++    memset(h,0,sizeof(h));h[0]=3;h[1]=0x23;h[2]=WINE_AROS_UNIX_PROTOCOL;
++    h[4]=UINT64_MAX;h[5]=0x31450000;h[6]=1001;h[7]=0x1000;h[8]=8;h[9]=0x2000;
++    calls=lookup_status=0;provided=0x4352595000000001ull;wanted_wow=1;
++}
++static void run(const struct wine_aros_unix_ops *ops,uint64_t channel,uint32_t status,unsigned count)
++{
++    wine_aros_unix_query(ops,channel,(void *)h);assert(h[0]==status && calls==count);
++    if(!status)assert(h[1]==8 && h[2]==provided);
++    else {assert(!h[2]);assert(h[1]==(status==0xc0000004u?8:0));}
++    for(unsigned i=3;i<32;++i)assert(!h[i]);
++}
++static unsigned char certificate[513];
++static unsigned root_index;
++static uint32_t peek(void *opaque,uint64_t handle,const unsigned char **bytes,uint32_t *size)
++{
++    assert(opaque==&root_index);
++    if(handle!=0x4352595000000001ull)return 0xc0000008u;
++    if(root_index)return 0x8000001au;
++    *bytes=certificate;*size=sizeof(certificate);return 0;
++}
++static void advance(void *opaque,uint64_t handle)
++{assert(opaque==&root_index && handle==0x4352595000000001ull && !root_index);++root_index;}
++static void call(unsigned op,uint64_t token,uint64_t cursor)
++{
++    memset(h,0,sizeof(h));h[0]=3;h[1]=0x1002;h[2]=WINE_AROS_UNIX_PROTOCOL;
++    h[3]=op;h[4]=0x4352595000000001ull;h[5]=6;h[6]=0x1000;h[7]=sizeof(certificate);h[8]=0x2000;h[9]=token;h[10]=cursor;
++}
++static void root_transfers(void)
++{
++    for(size_t i=0;i<sizeof(certificate);++i)certificate[i]=(unsigned char)i;
++    struct wine_aros_unix_state s={.ops={.opaque=&root_index,.root_peek=peek,.root_advance=advance}};
++    call(0,0,0);h[7]=0;h[6]=0;wine_aros_unix_dispatch(&s,7,(void *)h);
++    assert(!h[0] && h[1]==513 && !h[3] && !s.transfers && !root_index);
++    call(0,0,0);h[8]=h[6]+2;wine_aros_unix_dispatch(&s,7,(void *)h);assert(h[0]==0xc000000du && !s.transfers);
++    call(0,0,0);h[4]++;wine_aros_unix_dispatch(&s,7,(void *)h);assert(h[0]==0xc0000008u);
++    call(0,0,0);h[5]=2;wine_aros_unix_dispatch(&s,7,(void *)h);assert(h[0]==0xc00000bbu);
++    call(0,0,0);wine_aros_unix_dispatch(&s,7,(void *)h);assert(h[0]==0x103 && h[1]==513 && h[3]);uint64_t token=h[3];
++    call(1,token,0);wine_aros_unix_dispatch(&s,8,(void *)h);assert(h[0]==0xc0000008u);
++    call(1,token,1);wine_aros_unix_dispatch(&s,7,(void *)h);assert(h[0]==0xc000000du);
++    call(2,token,0);wine_aros_unix_dispatch(&s,7,(void *)h);assert(h[0]==0xc000000du && !root_index);
++    call(0,0,0);wine_aros_unix_dispatch(&s,7,(void *)h);assert(h[0]==0xc000009eu);
++    for(size_t cursor=0;cursor<513;) {
++        call(1,token,cursor);wine_aros_unix_dispatch(&s,7,(void *)h);
++        assert(!h[0] && h[1]==513 && h[2] && h[2]<=192 && h[3]==token && h[4]==cursor);
++        assert(!memcmp((unsigned char *)h+64,certificate+cursor,(size_t)h[2]));cursor+=(size_t)h[2];
++    }
++    assert(!root_index);call(2,token,513);wine_aros_unix_dispatch(&s,7,(void *)h);assert(!h[0] && root_index==1 && !s.transfers);
++    call(2,token,513);wine_aros_unix_dispatch(&s,7,(void *)h);assert(h[0]==0xc0000008u && root_index==1);
++    call(0,0,0);wine_aros_unix_dispatch(&s,7,(void *)h);assert(h[0]==0x8000001au);
++    root_index=0;call(0,0,0);wine_aros_unix_dispatch(&s,7,(void *)h);assert(h[0]==0x103 && h[3]>token);
++    wine_aros_unix_cancel(&s,0x4352595000000001ull);assert(!s.transfers && !root_index);
++    call(0,0,0);wine_aros_unix_dispatch(&s,7,(void *)h);assert(h[0]==0x103);
++    wine_aros_unix_destroy(&s);assert(!s.transfers && !root_index && !s.ops.root_peek);
++}
++int main(void)
++{
++    const struct wine_aros_unix_ops ops={.opaque=&calls,.lookup=lookup};
++    request();run(&ops,7,0,1);
++    request();h[6]=1000;wanted_wow=0;run(&ops,7,0,1);
++    request();run(NULL,7,0xc00000bbu,0);
++    request();lookup_status=0xc0000135u;run(&ops,7,lookup_status,1);
++    request();provided=0;run(&ops,7,0xc0000001u,1);
++    request();h[8]=7;run(&ops,7,0xc0000004u,0);
++    request();h[7]=0;run(&ops,7,0xc0000005u,0);
++    request();h[7]=UINT64_MAX-3;run(&ops,7,0xc0000005u,0);
++    request();h[9]=UINT64_MAX-3;run(&ops,7,0xc0000005u,0);
++    request();h[9]=h[7]+4;run(&ops,7,0xc000000du,0);
++    request();h[4]=7;run(&ops,7,0xc0000008u,0);
++    request();h[5]++;run(&ops,7,0xc000000du,0);
++    request();run(&ops,0,0xc000000du,0);
++    request();h[6]=2;run(&ops,7,0xc0000003u,0);
++    request();h[3]=1;run(&ops,7,0xc00000bbu,0);
++    root_transfers();
++    puts("HOST_UNIX_QUERY_PASS_NOT_EXECUTED");return 0;
++}
+diff --git a/dlls/ntdll/aros/unixlib.c b/dlls/ntdll/aros/unixlib.c
+new file mode 100644
+index 00000000..38bbc916
+--- /dev/null
++++ b/dlls/ntdll/aros/unixlib.c
+@@ -0,0 +1,97 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "unixlib.h"
++#include <string.h>
++#include <stdlib.h>
++static uint64_t get(const unsigned char *p)
++{uint64_t x=0;for(unsigned i=0;i<8;++i)x|=(uint64_t)p[i]<<(8*i);return x;}
++static void put(unsigned char *p,uint64_t x)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(x>>(8*i));}
++static int range(uint64_t p,uint64_t n) {return p && n<=UINT64_MAX-p;}
++void wine_aros_unix_query(const struct wine_aros_unix_ops *ops,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t h[10];for(unsigned i=0;i<10;++i)h[i]=get(packet+8*i);
++    uint32_t status=0xc00000bbu;uint64_t handle=0,required=0;
++    if(h[0]!=3 || h[1]!=0x23 || h[2]!=WINE_AROS_UNIX_PROTOCOL || h[3])goto done;
++    if(h[6]!=1000 && h[6]!=1001){status=0xc0000003u;goto done;}
++    if(h[4]!=UINT64_MAX){status=0xc0000008u;goto done;}
++    if(!channel || !h[5] || (h[5]&65535)){status=0xc000000du;goto done;}
++    required=8;
++    if(h[8]<8){status=0xc0000004u;goto done;}
++    if(!range(h[7],8) || (h[9] && !range(h[9],8))){status=0xc0000005u;goto done;}
++    if(h[9] && h[7]<h[9]+8 && h[9]<h[7]+8){status=0xc000000du;goto done;}
++    if(!ops || !ops->lookup)goto done;
++    status=ops->lookup(ops->opaque,h[5],h[6]==1001,&handle);
++    if(!status && !handle)status=0xc0000001u;
++done:
++    memset(packet,0,256);put(packet,status);
++    if(!status){put(packet+8,8);put(packet+16,handle);}
++    else if(status==0xc0000004u)put(packet+8,required);
++}
++
++struct wine_aros_unix_transfer {
++    struct wine_aros_unix_transfer *next;
++    uint64_t token,channel,handle;
++    const unsigned char *bytes;
++    uint32_t size,cursor;
++};
++void wine_aros_unix_cancel(struct wine_aros_unix_state *s,uint64_t handle)
++{
++    struct wine_aros_unix_transfer **slot=&s->transfers;
++    while(*slot) {
++        struct wine_aros_unix_transfer *t=*slot;
++        if(!handle || t->handle==handle){*slot=t->next;free(t);}else slot=&t->next;
++    }
++}
++void wine_aros_unix_destroy(struct wine_aros_unix_state *s)
++{if(s){wine_aros_unix_cancel(s,0);memset(s,0,sizeof(*s));}}
++void wine_aros_unix_dispatch(struct wine_aros_unix_state *s,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t h[11];for(unsigned i=0;i<11;++i)h[i]=get(packet+8*i);
++    uint32_t status=0xc00000bbu;memset(packet,0,256);
++    if(!s || !channel || h[0]!=3 || h[1]!=0x1002 || h[2]!=WINE_AROS_UNIX_PROTOCOL)goto done;
++    if(!s->ops.root_peek || !s->ops.root_advance)goto done;
++    if(h[3]) {
++        struct wine_aros_unix_transfer **slot=&s->transfers;
++        while(*slot && ((*slot)->token!=h[9] || (*slot)->channel!=channel || (*slot)->handle!=h[4]))slot=&(*slot)->next;
++        if(!*slot || h[5]!=6){status=0xc0000008u;goto done;}
++        struct wine_aros_unix_transfer *t=*slot;
++        if(h[3]==1) {
++            if(h[10]!=t->cursor || t->cursor==t->size){status=0xc000000du;goto done;}
++            uint32_t bytes=t->size-t->cursor;if(bytes>192)bytes=192;
++            memcpy(packet+64,t->bytes+t->cursor,bytes);
++            put(packet+8,t->size);put(packet+16,bytes);put(packet+24,t->token);put(packet+32,t->cursor);
++            t->cursor+=bytes;status=0;goto done;
++        }
++        if(h[3]!=2 || h[10]!=t->cursor || t->cursor!=t->size){status=0xc000000du;goto done;}
++        s->ops.root_advance(s->ops.opaque,t->handle);*slot=t->next;free(t);status=0;goto done;
++    }
++    /* Validate the live provider/handle even for attach/detach; returning a
++     * forged nonzero handle is never sufficient to admit a host operation. */
++    const unsigned char *bytes=NULL;uint32_t size=0;
++    status=s->ops.root_peek(s->ops.opaque,h[4],&bytes,&size);
++    if(status && status!=0x8000001au)goto done; /* NO_MORE_ENTRIES still validates the helper. */
++    if(h[5]<=1) {
++        if(h[5]==1)wine_aros_unix_cancel(s,h[4]);
++        status=0;goto done;
++    }
++    if(h[5]!=6){status=0xc00000bbu;goto done;}
++    if(status)goto done;
++    if(!bytes || !size || size>65536){status=0xc0000001u;goto done;}
++    if(h[7]>UINT32_MAX || !range(h[8],4) ||
++       (h[7] && !range(h[6],h[7]))){status=0xc0000005u;goto done;}
++    if(h[7] && h[6]<h[8]+4 && h[8]<h[6]+h[7]){status=0xc000000du;goto done;}
++    unsigned live=0;
++    for(struct wine_aros_unix_transfer *t=s->transfers;t;t=t->next) {
++        ++live;
++        if(t->handle==h[4] || t->channel==channel){status=0xc000009eu;goto done;} /* DEVICE_BUSY */
++    }
++    if(live>=32){status=0xc0000017u;goto done;}
++    if(h[7]<size){put(packet+8,size);status=0;goto done;}
++    if(s->next==UINT64_MAX){status=0xc0000017u;goto done;}
++    struct wine_aros_unix_transfer *t=calloc(1,sizeof(*t));
++    if(!t){status=0xc0000017u;goto done;}
++    *t=(struct wine_aros_unix_transfer){s->transfers,++s->next,channel,h[4],bytes,size,0};s->transfers=t;
++    put(packet+8,size);put(packet+24,t->token);status=0x103;
++done:put(packet,status);
++}
+diff --git a/dlls/ntdll/aros/unixlib.h b/dlls/ntdll/aros/unixlib.h
+new file mode 100644
+index 00000000..fbcc3c78
+--- /dev/null
++++ b/dlls/ntdll/aros/unixlib.h
+@@ -0,0 +1,34 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_UNIXLIB_H
++#define WINE_AROS_UNIXLIB_H
++#include <stdint.h>
++/* Numeric per-process helper IDs, never Unix function pointers. The provider
++ * must admit an actual published module and supply its typed implementation. */
++#define WINE_AROS_UNIX_PROTOCOL 0x554eu
++struct wine_aros_unix_ops {
++    void *opaque;
++    uint32_t (*lookup)(void *,uint64_t module,unsigned wow64,uint64_t *handle);
++    /* A registered crypt32 helper offers read-only public roots. No PFX or
++     * general native-library execution is implied by this capability. */
++    uint32_t (*root_peek)(void *,uint64_t handle,const unsigned char **,uint32_t *);
++    void (*root_advance)(void *,uint64_t handle);
++};
++/* NtQueryVirtualMemory current-process class1000/1001 request. Successful
++ * reply words1/2 contain length8 and a nonzero opaque helper ID. Guest output
++ * copies remain in EL0. Unsupported/missing providers never fabricate IDs. */
++void wine_aros_unix_query(const struct wine_aros_unix_ops *,uint64_t channel,unsigned char packet[256]);
++struct wine_aros_unix_transfer;
++struct wine_aros_unix_state {
++    struct wine_aros_unix_ops ops;
++    struct wine_aros_unix_transfer *transfers;
++    uint64_t next;
++};
++/* Opcode0x1002/protocolUN: function0 attach,1 detach,6 root enumeration.
++ * Other functions fail. Transfer chunks are192 bytes and bound to a native
++ * channel, module handle, monotonic token and exact cursor. Only final ack
++ * advances the root provider. Teardown cancels without consuming a root. */
++void wine_aros_unix_dispatch(struct wine_aros_unix_state *,uint64_t channel,unsigned char packet[256]);
++void wine_aros_unix_cancel(struct wine_aros_unix_state *,uint64_t handle);
++void wine_aros_unix_destroy(struct wine_aros_unix_state *);
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

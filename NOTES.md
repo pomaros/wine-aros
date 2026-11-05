@@ -3,6 +3,21 @@
 
 # Journal
 
+## 2026-11-05 — Typed public-root helper transfers actual x86 data
+
+Queue156/157 adds opt-in helper queries and a bounded root-transfer protocol.
+HOST sanitizer checks and both ARM64 assembly variants pass. QEMU's unchanged
+x86 transport fixture reads all118 configured roots, writes127103 DER bytes,
+checks crc32=315475cc, revokes its helper by module unmap and exits0 with no owned
+resources. Independent mtools reread exactly matches Python decoding, SHA256
+7a713f238d42397d0360c7f8523d45bedee6824f583372d6afd96a129ea5c1f1.
+The same PE rejects a117-root bundle with exit90. The first attempted run failed
+the desktop barrier before Wine; its stopped CPU/stack capture is retained,
+and a fresh identical-input profile passes. No speculative kernel change.
+This qualifies private helper transport, not crypt32 public APIs, X.509, HTTPS,
+Battle.net login or native M1. Actual installer retry with the provider is active.
+All work stays local under John's publication hold.
+
 ## 2026-11-05 — Real NLS tables and owned NtTestAlert provider
 
 Queue154 maps actual sort keys and five normalization forms. A debugger stopped

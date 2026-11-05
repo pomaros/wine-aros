@@ -1,0 +1,175 @@
+From fa766b493105c2cd12bb90aa076e311ebedc5475 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 03:12:29 +0100
+Subject: [PATCH] ntdll: Marshal typed public-root calls in the restricted
+ ARM64 guest
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 147 ++++++++++++++++++++++++++++++-
+ 1 file changed, 146 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 642bfe6a..b3ac6e67 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -2379,7 +2379,12 @@ __wine_aros_dispatcher:
+ .balign 16
+ .global __wine_aros_unix_call
+ __wine_aros_unix_call:
+-    cbnz x0, 9f /* ntdll's own calls use the null unixlib handle */
++#ifdef WCON_UNIX_HELPERS
++    cbnz x0, .Laros_unix_helper
++#else
++    cbnz x0, 9f
++#endif
++    /* ntdll's own calls use the null unixlib handle */
+     cmp w1, #2 /* unix_wine_dbg_write */
+     b.ne 9f
+     stp x19, x20, [sp, #-48]!
+@@ -2440,3 +2445,143 @@ __wine_aros_unix_call:
+     mov w0, #0x0002
+     movk w0, #0xc000, lsl #16 /* STATUS_NOT_IMPLEMENTED */
+     ret
++
++#ifdef WCON_UNIX_HELPERS
++/* Typed crypt32 public-root transport. Opaque helper bit0 selects WoW64
++ * parameter layout; the native provider validates the actual live handle.
++ * PFX functions have no admitted argument schema and return explicit failure. */
++.Laros_unix_helper:
++    stp x19, x20, [sp, #-112]!
++    stp x21, x22, [sp, #16]
++    stp x23, x24, [sp, #32]
++    stp x25, x26, [sp, #48]
++    stp x27, x28, [sp, #64]
++    str x30, [sp, #80]
++    mov x19, x0
++    mov w20, w1
++    mov x21, x2
++    ldr x22, [x18, #0x378]
++    cbz x22, .Laros_unix_bad_reply
++    mov x23, #0
++    mov x24, #0
++    mov x25, #0
++    mov x26, #0
++    mov x27, #0
++    mov x28, #0
++    str xzr, [sp, #96] /* suboperation0 begin,1 chunk,2 final ack */
++    cmp w20, #6
++    b.ne .Laros_unix_packet
++    cbz x21, .Laros_unix_bad_pointer
++    tbz x19, #0, .Laros_unix_params64
++    ldr w23, [x21]
++    ldr w24, [x21, #4]
++    ldr w25, [x21, #8]
++    b .Laros_unix_packet
++.Laros_unix_params64:
++    ldr x23, [x21]
++    ldr w24, [x21, #8]
++    ldr x25, [x21, #16]
++.Laros_unix_packet:
++    mov x10, #0
++.Laros_unix_clear:
++    add x11, x22, x10
++    stp xzr, xzr, [x11]
++    add x10, x10, #16
++    cmp x10, #256
++    b.lo .Laros_unix_clear
++    mov x10, #3
++    mov x11, #0x1002
++    stp x10, x11, [x22]
++    mov x10, #0x554e
++    ldr x11, [sp, #96]
++    stp x10, x11, [x22, #16]
++    stp x19, x20, [x22, #32]
++    stp x23, x24, [x22, #48]
++    stp x25, x26, [x22, #64]
++    str x27, [x22, #80]
++    mov x0, x22
++    mov x1, x22
++    mov x2, #256
++    mov x3, #0
++    svc #0xa542
++    cbz x0, .Laros_unix_bad_reply
++    mov x21, x0
++.Laros_unix_collect:
++    mov x0, x21
++    svc #0xa543
++    cbz x0, .Laros_unix_collect
++    ldr w0, [x22]
++    ldr x10, [sp, #96]
++    cbnz x10, .Laros_unix_continuation
++    cmp w20, #6
++    b.ne .Laros_unix_return
++    cbz w0, .Laros_unix_short_buffer
++    cmp w0, #0x103
++    b.ne .Laros_unix_return
++    ldr x28, [x22, #8]
++    cbz x28, .Laros_unix_bad_reply
++    cmp x28, #16, lsl #12
++    b.hi .Laros_unix_bad_reply
++    cmp x28, x24
++    b.hi .Laros_unix_bad_reply
++    ldr x26, [x22, #24]
++    cbz x26, .Laros_unix_bad_reply
++    str w28, [x25]
++    mov x10, #1
++    str x10, [sp, #96]
++    b .Laros_unix_packet
++.Laros_unix_short_buffer:
++    ldr w10, [x22, #8]
++    str w10, [x25]
++    b .Laros_unix_return
++.Laros_unix_continuation:
++    cbnz w0, .Laros_unix_return
++    cmp x10, #2
++    b.eq .Laros_unix_return
++    ldr x10, [x22, #8]
++    cmp x10, x28
++    b.ne .Laros_unix_bad_reply
++    ldr x10, [x22, #24]
++    cmp x10, x26
++    b.ne .Laros_unix_bad_reply
++    ldr x10, [x22, #32]
++    cmp x10, x27
++    b.ne .Laros_unix_bad_reply
++    ldr x10, [x22, #16]
++    cbz x10, .Laros_unix_bad_reply
++    cmp x10, #192
++    b.hi .Laros_unix_bad_reply
++    sub x11, x28, x27
++    cmp x10, x11
++    b.hi .Laros_unix_bad_reply
++    add x12, x23, x27
++    add x13, x22, #64
++    mov x14, #0
++.Laros_unix_copy:
++    ldrb w15, [x13, x14]
++    strb w15, [x12, x14]
++    add x14, x14, #1
++    cmp x14, x10
++    b.lo .Laros_unix_copy
++    add x27, x27, x10
++    cmp x27, x28
++    b.lo .Laros_unix_packet
++    mov x10, #2
++    str x10, [sp, #96]
++    b .Laros_unix_packet
++.Laros_unix_bad_pointer:
++    mov w0, #5
++    movk w0, #0xc000, lsl #16
++    b .Laros_unix_return
++.Laros_unix_bad_reply:
++    mov w0, #1
++    movk w0, #0xc000, lsl #16
++.Laros_unix_return:
++    ldr x30, [sp, #80]
++    ldp x27, x28, [sp, #64]
++    ldp x25, x26, [sp, #48]
++    ldp x23, x24, [sp, #32]
++    ldp x21, x22, [sp, #16]
++    ldp x19, x20, [sp], #112
++    ret
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

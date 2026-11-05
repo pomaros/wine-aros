@@ -154,3 +154,5 @@
 0153-ntdll-aros-wow64-image-view-constraints.patch
 0154-ntdll-aros-sort-normalization-nls.patch
 0155-ntdll-aros-test-alert-provider.patch
+0156-ntdll-aros-typed-unix-helper-protocol.patch
+0157-ntdll-aros-guest-root-transfer.patch
