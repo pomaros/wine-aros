@@ -1,0 +1,83 @@
+From 292459c89c5d89f46772515e3073461453b2cb14 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 02:38:33 +0100
+Subject: [PATCH] ntdll: Map actual sort and normalization NLS sections on AROS
+
+---
+ dlls/ntdll/aros/tests/view.c | 28 +++++++++++++++++++++++++++-
+ dlls/ntdll/aros/view.c       | 13 ++++++++++++-
+ 2 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/aros/tests/view.c b/dlls/ntdll/aros/tests/view.c
+index ca9fab42..1b9d1f3c 100644
+--- a/dlls/ntdll/aros/tests/view.c
++++ b/dlls/ntdll/aros/tests/view.c
+@@ -76,6 +76,32 @@ static void writable_shared_views(struct wine_aros_views *views,struct wine_aros
+     assert(!wine_aros_handle_close(handles,all) && !wine_aros_handle_close(handles,ro) && shared_closed==closed);
+     assert(wine_aros_views_destroy(views) && shared_closed==closed+1 && !alive && !handles->objects);
+ }
++static const char *expected_nls;
++static unsigned data_calls;
++static uint32_t begin_nls(void *p,const char *name,uint64_t *base,uint64_t *size,void **object)
++{
++    assert(!strcmp(name,expected_nls));++data_calls;
++    return begin_view(p,image,512,base,size,object);
++}
++static void nls_views(struct wine_aros_views *views)
++{
++    const struct {unsigned type,id;const char *name;} cases[]={
++        {9,0,"sortdefault.nls"},{10,0,"l_intl.nls"},{11,1252,"c_1252.nls"},
++        {12,1,"normnfc.nls"},{12,2,"normnfd.nls"},{12,5,"normnfkc.nls"},
++        {12,6,"normnfkd.nls"},{12,13,"normidna.nls"}};
++    views->lcid=0x409;views->ops.begin_data=begin_nls;
++    for(unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
++        uint64_t p[32]={3,0x9b,12,0,cases[i].type,cases[i].id,0,0x1000,0x2000};
++        expected_nls=cases[i].name;wine_aros_views_dispatch(views,17,(void *)p);
++        assert(p[0]==0x103 && p[1]==provider_base && p[2]==4096 && data_calls==i+1);
++        assert(wine_aros_views_destroy(views) && !alive);
++    }
++    for(unsigned id=0;id<15;++id)if(id!=1 && id!=2 && id!=5 && id!=6 && id!=13) {
++        uint64_t p[32]={3,0x9b,12,0,12,id,0,0x1000,0x2000};
++        unsigned before=data_calls;wine_aros_views_dispatch(views,17,(void *)p);
++        assert(p[0]==0xc00000bbu && !p[1] && !alive && data_calls==before);
++    }
++}
+ int main(void)
+ {
+     section_object_tests();closes=reads=0;
+@@ -159,7 +185,7 @@ int main(void)
+     transfer(&views,token);continuation(p,token,2,0);wine_aros_views_dispatch(&views,17,(void *)p);assert(!p[0]);
+     memset(p,0,256);p[0]=3;p[1]=0x2a;p[2]=12;p[4]=UINT64_MAX;p[5]=0x240000123;
+     wine_aros_views_dispatch(&views,17,(void *)p);assert(!p[0] && !alive && !views.views);
+-    shared_views(&views,&handles);writable_shared_views(&views,&handles);
++    shared_views(&views,&handles);writable_shared_views(&views,&handles);nls_views(&views);
+     puts("PASS view failures: copy/publication rollback, retained ownership on failed release, teardown retry and unique tokens");
+     return 0;
+ }
+diff --git a/dlls/ntdll/aros/view.c b/dlls/ntdll/aros/view.c
+index d42bf4d0..2fdf5d4d 100644
+--- a/dlls/ntdll/aros/view.c
++++ b/dlls/ntdll/aros/view.c
+@@ -122,7 +122,18 @@ void wine_aros_views_dispatch(struct wine_aros_views *s,uint64_t channel,unsigne
+                 strcpy(name,"locale.nls");
+             } else {
+                 ptr=h[7];extent=h[8];if(h[6])goto done;
+-                if(h[4]==10 && !h[5])strcpy(name,"l_intl.nls");
++                if(h[4]==9 && !h[5])strcpy(name,"sortdefault.nls");
++                else if(h[4]==12) {
++                    switch(h[5]) {
++                    case 1:strcpy(name,"normnfc.nls");break;
++                    case 2:strcpy(name,"normnfd.nls");break;
++                    case 5:strcpy(name,"normnfkc.nls");break;
++                    case 6:strcpy(name,"normnfkd.nls");break;
++                    case 13:strcpy(name,"normidna.nls");break;
++                    default:goto done;
++                    }
++                }
++                else if(h[4]==10 && !h[5])strcpy(name,"l_intl.nls");
+                 else if(h[4]==11 && h[5] && h[5]<=65535)snprintf(name,sizeof(name),"c_%03u.nls",(unsigned)h[5]);
+                 else goto done;
+                 if(!extent) {status=0xc0000005u;goto done;}
+-- 
+2.54.0 (Apple Git-157)
+

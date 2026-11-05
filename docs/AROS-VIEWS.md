@@ -95,3 +95,11 @@ The controller attaches the actual shared backing, commits pages with Native
 read or read/write access, and registers MEM_MAPPED metadata. Writable mappings
 may switch between no-access, read and read/write; executable promotion is
 refused. The readonly session mappings cannot gain write rights.
+
+## NLS sort and normalization data
+
+NtGetNlsSectionPtr maps sortdefault.nls for type9/id0 and normalization files
+for type12/forms1,2,5,6,13. Each mapping follows the same copied snapshot and
+publication protocol as locale/case/codepage data. Unknown forms are refused
+before invoking the data provider. Files come from the pinned Wine NLS source;
+missing data produces a failure rather than a synthetic table.

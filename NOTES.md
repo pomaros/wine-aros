@@ -3,6 +3,19 @@
 
 # Journal
 
+## 2026-11-05 — Real NLS tables and owned NtTestAlert provider
+
+Queue154 maps actual sort keys and five normalization forms. A debugger stopped
+at native KernelBase init_locale after a low data view exposed its unchecked
+sort-table request; the earlier unsupported response left an invalid table.
+The expanded view suite passes sanitizer/layout checks. Queue155 routes
+NtTestAlert through the existing owned-channel APC provider; absent provider,
+pending unsupported work and inactive-channel status pass HOST controls.
+Full155-patch replay matches development treebded1962a654b361c6674ac9df9927e39a2d0e47.
+QEMU advances beyond NLS and the alert check, then the x86 smoke profile still
+terminates with c0000005 before stdout. An exception debugger follow-up is active.
+No application completion or Battle.net UI claim. No publication.
+
 ## 2026-11-05 — Experimental WoW64 metadata and low-address mapping
 
 Queue147–153 adds PE32 section metadata, normalized32-bit parameters, configured

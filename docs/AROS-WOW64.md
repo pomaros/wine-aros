@@ -29,6 +29,14 @@ floating-point, debug and extended-register groups through staged storage, and
 marks set-context state for emulator reload. Foreign-thread context and child
 thread initialization require separate implementation and runtime acceptance.
 
+Sort keys and all five normalization forms map their real pinned NLS files.
+The original bootstrap's WoW64 data arena keeps these snapshots below4GiB for
+both architectures. Native data pointers must survive32-bit thunk conversion.
+NtTestAlert uses the same owned-channel APC provider as alertable NtContinue;
+an absent provider, inactive channel or unsupported pending APC fails explicitly.
+The selected profile admits no APC producers; adding one requires a real queue
+and delivery implementation before the empty-queue provider can be retained.
+
 The HOST image, process, system, VM and view tools exercise these components
 with sanitizers and Windows ABI layout assertions. They do not execute x86.
 The exact guest progress and application evidence belong to the

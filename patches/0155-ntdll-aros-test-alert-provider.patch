@@ -1,0 +1,45 @@
+From ff0b4fec8eff0ba8afc290877d2b1a2492255402 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 02:41:10 +0100
+Subject: [PATCH] ntdll: Test alerts through the owned AROS channel provider
+
+---
+ dlls/ntdll/aros/context.c       | 5 +++++
+ dlls/ntdll/aros/tests/context.c | 6 ++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/dlls/ntdll/aros/context.c b/dlls/ntdll/aros/context.c
+index fb3febcd..cbcfc42a 100644
+--- a/dlls/ntdll/aros/context.c
++++ b/dlls/ntdll/aros/context.c
+@@ -20,6 +20,11 @@ void wine_aros_context_dispatch(const struct wine_aros_context_ops *ops,uint64_t
+                 status=ops && ops->test_alert?ops->test_alert(ops->opaque,channel):0xc00000bbu;
+         }
+     }
++    /* NtTestAlert inspects the same live-channel APC provider as alertable
++     * NtContinue. Missing providers and pending unsupported APCs fail closed. */
++    if(get(message)==3 && get(message+8)==0xf8 && get(message+16)==1)
++        status=!channel?0xc000000du:
++            ops && ops->test_alert?ops->test_alert(ops->opaque,channel):0xc00000bbu;
+     memset(message,0,256);
+     for(unsigned i=0;i<4;++i)message[i]=(unsigned char)(status>>(i*8));
+ }
+diff --git a/dlls/ntdll/aros/tests/context.c b/dlls/ntdll/aros/tests/context.c
+index dd717003..13eb68ce 100644
+--- a/dlls/ntdll/aros/tests/context.c
++++ b/dlls/ntdll/aros/tests/context.c
+@@ -50,5 +50,11 @@ int main(void)
+  reset();put(8,0x44);run(&ops,7,0xc00000bbu,0);
+  reset();put(16,1);run(&ops,7,0xc00000bbu,0);
+  reset();put(0,0);run(&ops,7,0xc00000bbu,0);
++ reset();put(8,0xf8);put(16,1);run(&ops,7,0,1);
++ reset();put(8,0xf8);put(16,1);run(NULL,7,0xc00000bbu,0);
++ reset();put(8,0xf8);put(16,1);pending=1;run(&ops,7,0xc00000bbu,1);assert(pending);
++ reset();put(8,0xf8);put(16,1);alert_status=0xc000004bu;run(&ops,7,alert_status,1);
++ reset();put(8,0xf8);put(16,1);run(&ops,0,0xc000000du,0);
++ reset();put(8,0xf8);run(&ops,7,0xc00000bbu,0);
+  puts("PASS context admission and explicit alert provider; no guest restore executed");return 0;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

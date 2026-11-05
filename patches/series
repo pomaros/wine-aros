@@ -152,3 +152,5 @@
 0151-ntdll-aros-wow64-allocation-constraints.patch
 0152-ntdll-aros-current-wow64-context.patch
 0153-ntdll-aros-wow64-image-view-constraints.patch
+0154-ntdll-aros-sort-normalization-nls.patch
+0155-ntdll-aros-test-alert-provider.patch
