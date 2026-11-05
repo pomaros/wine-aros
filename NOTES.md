@@ -3,6 +3,22 @@
 
 # Journal
 
+## 2026-11-05 — Bounded Winsock IPv4 resolver transport
+
+Queue158 adds opt-in WCON_NET_BSP request marshalling for real ws2_32
+getaddrinfo/gethostbyname/gethostname. Windows32/64 parameters and hints are
+copied into a bounded typed packet; responses use the owned chunk/ack engine.
+The helper-disabled network dispatcher is byte-identical to queue157's accepted
+root dispatcher. All three assembly profiles and existing sanitized helper
+lifetime checks pass. Full158 replay matches tree
+b88d512f83aaa16110f3705ed45c7012a41dad65 (developmentc1c79528).
+
+The public Windows x86 Winsock workload passes on QEMU with actual native
+DHCP/DNS, independent stdout reread and clean exit. CPU0-only networking,
+IPv4-only resolver scope; no AFD/TCP/HTTPS or M1 acceptance. The real installer
+passes the former DLL-initialization failure and terminates withc0000409;
+its independent debugger reproduction is pending. No publication.
+
 ## 2026-11-05 — Typed public-root helper transfers actual x86 data
 
 Queue156/157 adds opt-in helper queries and a bounded root-transfer protocol.

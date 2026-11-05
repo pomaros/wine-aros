@@ -38,3 +38,22 @@ independent disk reread and the unchanged-PE negative control are recorded in
 [program evidence](https://github.com/pomaros/wincompat-aros/blob/main/docs/desktop/CERTIFICATES.md).
 Native64 helper calls, public crypto APIs, encrypted transport and physical M1
 execution require separate qualification.
+
+## IPv4 resolver helper
+
+The additional WCON_NET_BSP diagnostic admits actual ws2_32.dll images and
+uses a separate WS-tagged numeric capability. ProtocolWN (0x574e), opcode0x1003,
+marshals getaddrinfo, gethostbyname and gethostname through the existing native
+bsdsocket provider. No native pointer enters the Windows address space. The
+controller serializes Windows32/64 addrinfo and hostent layouts using addresses
+in the caller's actual output buffer, then uses the bounded transfer/acknowledgement
+engine. A short buffer reports required capacity without committing a transfer.
+Unload and teardown cancel pending data and retire the per-image result.
+
+The initial request carries at most127 hostname and31 service bytes, plus
+explicit presence bits and scalar hints. Oversized inputs fail explicitly.
+Only IPv4 is admitted; reverse lookup, nameinfo and other helper functions return
+unsupported errors. The stack and controller use CPU0 affinity in this diagnostic;
+this does not qualify unpinned SMP networking. DNS provides no AFD socket, TCP,
+Schannel or encrypted TLS implementation. Public Windows x86 resolver execution
+is recorded by wincompat-aros in docs/desktop/winsock-dns-evidence.json.

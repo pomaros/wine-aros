@@ -156,3 +156,4 @@
 0155-ntdll-aros-test-alert-provider.patch
 0156-ntdll-aros-typed-unix-helper-protocol.patch
 0157-ntdll-aros-guest-root-transfer.patch
+0158-ntdll-aros-winsock-resolver-codec.patch
