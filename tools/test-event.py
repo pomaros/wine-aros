@@ -8,21 +8,27 @@ p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--wine',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
 p.add_argument('--sdk',type=Path);p.add_argument('--cross',type=Path)
 p.add_argument('--windows-clang',type=Path,required=True)
+p.add_argument('--named',action='store_true',help='test controller-local named event state, rights and owned namespace paths')
 a=p.parse_args();source=a.wine.resolve();out=a.out.resolve()
 if out.exists():p.error('fresh output required')
 if bool(a.sdk)!=bool(a.cross):p.error('--sdk and --cross must be supplied together')
 if subprocess.check_output(['git','status','--porcelain'],cwd=source):p.error('commit the Wine candidate before recording evidence')
 files=[source/'dlls/ntdll/aros'/name for name in ['event.c','event.h','tests/event.c','tests/event-layout.c','object.c','object.h']]
 extra_sources=files[4::2]
+if a.named:
+ files[2]=source/'dlls/ntdll/aros/tests/event-named.c'
+ for name in ['event_named.c','namespace.c','namespace.h','section.c','section.h','file.c','file.h','image_info.c','image_info.h','name.h']:
+  file=source/'dlls/ntdll/aros'/name;files.append(file)
+  if file.suffix=='.c':extra_sources.append(file)
 files.append(source/'dlls/ntdll/aros/dispatch_arm64.S')
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
-result={'result':'FAIL','scope':__doc__,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip(),'inputs':{str(f):sha(f) for f in files},'commands':[], 'tool_sha256':sha(Path(__file__).resolve()), 'host_compiler':subprocess.check_output(['clang','--version'],text=True).splitlines()[0]}
+result={'result':'FAIL','scope':__doc__,'named':a.named,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip(),'inputs':{str(f):sha(f) for f in files},'commands':[], 'tool_sha256':sha(Path(__file__).resolve()), 'host_compiler':subprocess.check_output(['clang','--version'],text=True).splitlines()[0]}
 result['wine_headers']={str(f):sha(f) for f in sorted((source/'include').rglob('*')) if f.is_file()}
 result['windows_compiler_sha256']=sha(a.windows_clang.resolve())
 out.mkdir(parents=True)
 try:
  commands=[['clang','-std=c11','-Wall','-Wextra','-Werror','-g','-fsanitize=address,undefined',str(files[0]),*[str(f) for f in extra_sources],str(files[2]),'-o',str(out/'test')],[str(out/'test')],[str(a.windows_clang.resolve()),'--target=aarch64-windows-gnu','-fsyntax-only','-Werror','-I'+str(source/'include'),'-I'+str(source/'include/msvcrt'),str(files[3])]]
- commands.append([str(a.windows_clang.resolve()),'--target=aarch64-unknown-aros','-c',str(files[-1]),'-o',str(out/'dispatcher.o')])
+ commands.append([str(a.windows_clang.resolve()),'--target=aarch64-unknown-aros',*(['-DWCON_NAMED_EVENTS'] if a.named else []),'-c',str(files[-1]),'-o',str(out/'dispatcher.o')])
  if a.sdk:
   sdk=a.sdk.resolve();cross=a.cross.resolve()
   result['cross_sha256']=sha(cross)

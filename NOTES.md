@@ -3,6 +3,28 @@
 
 # Journal
 
+## 2026-11-05 — Actual Windows x86 named event lifecycle
+
+Queue160 follows an independent capture of the real installer NtOpenEvent:
+root350, access100002,140-byte Local\{C15730E2-145C-4c5e-B005-3BC753F42475}
+-once-flag name. Per-open handle rights wrap retained signal state. The opt-in
+controller-local ASCII event provider handles Local aliases, fragmented names,
+OPENIF, real missing-name errors, manual/auto wait state, reset and closure.
+
+The genuine public Windows x86 event probe passes QEMU: multi-fragment names,
+existing-object return, rights, Set/Reset/Wait/Close, last-handle name retirement
+and recreation;81 stdout bytes independently reread, exit0 and zero resources.
+Event/wait/thread HOST regressions pass, including bounded4096-object teardown.
+The thread tool expected eight markers although its unchanged test prints nine;
+its count is corrected. Full160 replay matches tree
+bafc0c202718a35e4a792b006a09e367cbed98a4 (developmentceaf2665).
+Actual ARM64 CPU/exception/console regression is terminal DIAGNOSTIC_PASS:
+10 joined workers,105 stdout bytes independently reread and zero resources.
+
+This is not a shared event broker: cross-process/global/inherited events,
+non-ASCII names and event/mutant cross-type coalescing need W-OBJ. No Battle.net
+window, encrypted TLS or M1 acceptance. Work remains local, no publication.
+
 ## 2026-11-05 — Absent CRT inheritance diagnosed by real installer
 
 Independent breakpoint in the exact native dispatcher captures x86 EIP6b2b47,

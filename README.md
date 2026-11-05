@@ -46,6 +46,8 @@ remain separate from these scripted qualification profiles.
 - Independent compatibility-process services belong in wincompat-aros.
 - Apple platform code belongs in the private native product.
 
+See [retained/named events](docs/AROS-EVENTS.md) for controller-local event rights and explicit shared-broker limits.
+
 See [typed host helpers](docs/AROS-UNIXLIB.md) for the opt-in public-root transport and its explicit limits.
 
 See the [experimental WoW64 backend](docs/AROS-WOW64.md) for the32-bit process and mapping profile.

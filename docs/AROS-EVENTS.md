@@ -3,48 +3,63 @@
 
 # Retained event objects
 
-The Wine-side event object layer is controller-serialized and process-local.
-It owns unnamed manual-reset and auto-reset state, concrete access masks and
-references retained by a future wait coordinator. Its typed handles use the
-same monotonically allocated table as file and registry objects. Numeric IDs
-are interpreted in their process table; they are not global object identities.
+The Wine event layer is controller-serialized and process-local. It owns manual
+and auto-reset state. A typed handle has its own concrete access mask and a
+reference to the shared event state. Reopening an event can grant different
+rights without changing another handle's rights. Numeric IDs belong to the
+owning process table and expose no native pointer.
 
-Create accepts event types0/1, initial state0/1 and concrete EVENT_ALL_ACCESS
-bits. Set/reset require EVENT_MODIFY_STATE and optionally return the previous
-state. Acquiring a wait reference requires SYNCHRONIZE. Closing a handle or
-closing all event handles releases table ownership; retained references keep
-state alive until their final release. Failed creation leaves the caller's
-output untouched, including handle exhaustion.
+Create accepts types0/1, initial state0/1 and concrete EVENT_ALL_ACCESS bits.
+Set/reset require EVENT_MODIFY_STATE; acquiring a wait reference requires
+SYNCHRONIZE. Duplicate handles retain their original rights. Closing public
+handles releases table ownership; retained wait references keep the old state
+alive until their final release. Failed creation/open leaves output untouched.
 
-Readiness inspection does not consume state. Successful wait consumption clears
-an auto-reset event and leaves a manual-reset event signaled. A WaitAll
-coordinator must check every retained object first, then consume the satisfied
-set within the same serialized operation. The object layer does not perform waits, timeouts, native wakeups or APC
-delivery. The transport below exposes creation and signaling.
-It is not proof of two Windows threads or of scheduling fairness.
+Readiness does not consume state. Successful wait consumption clears an auto
+reset event and leaves a manual event signaled. The wait coordinator tests a
+WaitAll set before consuming it within the same serialized operation. Scheduling,
+timeouts and native wakeups belong to the coordinator, not the state object.
 
-`tools/test-event.py` exercises the actual object code with ASan/UBSan, checks
-pinned Windows event types/access bits and optionally compiles AROS objects.
-It checks state transitions, repeated manual consumption, one-shot automatic
-consumption, rights, invalid/exhausted handles, stale IDs and retained state
-after table teardown. Scheduler races and WaitAll completion require their own
-coordinator and native tests. See the wincompat-aros thread plan for that work.
+## Unnamed transport
 
-## Unnamed event transport
+Protocol17 marshals NtCreateEvent: output handle, concrete access, event type,
+initial BOOLEAN and optional48-byte OBJECT_ATTRIBUTES with no root/name/security/
+QoS. Flags0/OBJ_OPENIF are admitted. Protocol1 NtSetEvent and NtResetEvent carry
+a typed handle and an optional numeric previous-state pointer; the guest stores
+only four bytes. The native controller never dereferences a guest pointer.
+NtClose uses the shared handle table.
 
-Protocol17 marshals NtCreateEvent, including output handle, concrete access,
-event type and initial BOOLEAN. It admits null OBJECT_ATTRIBUTES or a48-byte
-unnamed structure with no root/security/QoS and flags0 or OBJ_OPENIF. Kernelbase
-sets OBJ_OPENIF even for unnamed CreateEventW; this does not open a named object.
-Names, inherited handles and other attribute flags are explicitly refused.
+## Named diagnostic profile
 
-Protocol1 NtSetEvent accepts a typed event handle and optional numeric pointer
-to the previous LONG state. The guest stores only four bytes there. The native
-backend never dereferences guest pointers. Creation copies its handle back only
-on success. NtClose uses the shared handle table and releases event ownership.
+WCON_NAMED_EVENTS routes NtOpenEvent and named NtCreateEvent through protocol6.
+The existing owned counted-UTF16 upload engine copies at most128 name bytes per
+fragment, bound to its native channel and unchanged request header. The provider
+resolves a valid directory capability, validates parent permissions and admits
+ASCII event paths in the fixed session-zero namespace. Local\name and name
+resolve to the same session object. OBJ_CASE_INSENSITIVE uses ASCII folding.
 
-HOST tests check these request shapes, refusals before allocation and previous
-state replies, and compile the ARM64 transport. The native process controller
-links the backend; execution is a separate debugger observation. Signaling does
-not yet wake Windows waiters: the wait coordinator is unfinished. Reset is an
-internal object operation, not a claimed NtResetEvent syscall implementation.
+Create without OBJ_OPENIF rejects an existing name. With OBJ_OPENIF it returns
+STATUS_OBJECT_NAME_EXISTS and a real handle without changing type or signal
+state. Open of an absent object returns STATUS_OBJECT_NAME_NOT_FOUND. Each
+opened handle owns its own rights. Last public-handle closure removes the name
+from lookup; outstanding wait references keep the retired event state while a
+subsequent create can establish an independent object with the same name.
+
+At most4096 named live objects and1MiB of copied names are owned by a controller.
+Teardown closes public handles and checks that names and wait references retire.
+Global/cross-process events, inherited handles, security descriptors, non-ASCII
+names and generic access mappings are outside this diagnostic. Event/mutant
+stores do not coalesce their names; cross-type collision handling across those
+stores and shared process identity require a common typed namespace/broker.
+No process-local handle is advertised as a cross-process event.
+
+## Verification
+
+`tools/test-event.py` runs sanitized unnamed state/lifetime/transport checks,
+pinned Windows layouts and ARM64 assembly; `--named` adds named state, alias,
+rights, OPENIF, retained-reference/recreation, refusals and4096-object exhaustion.
+Thread and wait regressions cover existing event consumers. Compilation/HOST
+checks are separate from execution. The wincompat-aros public Windows x86 probe
+uses CreateEventW/OpenEventW/SetEvent/ResetEvent/WaitForSingleObject/CloseHandle,
+including a multi-fragment name and exact independently reread stdout. Its
+program-level evidence records QEMU execution and explicit scope.
