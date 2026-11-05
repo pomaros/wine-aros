@@ -26,8 +26,10 @@ before any guest copy or publication. The provider selects the placement.
 The ARM64 dispatcher supports ThreadWow64Context only for the current thread
 with an owned I386 CPU area. It copies the requested control, integer, segment,
 floating-point, debug and extended-register groups through staged storage, and
-marks set-context state for emulator reload. Foreign-thread context and child
-thread initialization require separate implementation and runtime acceptance.
+marks set-context state for emulator reload. Foreign-thread context remains unsupported. Same-process initially suspended
+x86 children now receive owned low TEB64/TEB32, CPU context and guarded stacks
+through the original controller. Two real x86 workers execute, synchronize and
+join through unmodified FEX in QEMU; mixed-bitness child processes remain pending.
 
 Sort keys and all five normalization forms map their real pinned NLS files.
 The original bootstrap's WoW64 data arena keeps these snapshots below4GiB for

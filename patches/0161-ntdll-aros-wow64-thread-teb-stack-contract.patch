@@ -1,0 +1,265 @@
+From a8cfacce9f13ec6f1470c00e8579d0cd9b8c1af2 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 05:20:18 +0100
+Subject: [PATCH] ntdll: Admit explicit WoW64 thread masks and build owned low
+ TEB snapshots
+
+---
+ dlls/ntdll/aros/tests/thread.c           |  7 +++
+ dlls/ntdll/aros/tests/wow64-teb-layout.c | 23 ++++++++++
+ dlls/ntdll/aros/tests/wow64-teb.c        | 58 ++++++++++++++++++++++++
+ dlls/ntdll/aros/thread.c                 |  6 ++-
+ dlls/ntdll/aros/thread.h                 |  2 +-
+ dlls/ntdll/aros/virtual.c                |  3 ++
+ dlls/ntdll/aros/virtual.h                |  4 ++
+ dlls/ntdll/aros/wow64_teb.c              | 36 +++++++++++++++
+ dlls/ntdll/aros/wow64_teb.h              | 15 ++++++
+ 9 files changed, 151 insertions(+), 3 deletions(-)
+ create mode 100644 dlls/ntdll/aros/tests/wow64-teb-layout.c
+ create mode 100644 dlls/ntdll/aros/tests/wow64-teb.c
+ create mode 100644 dlls/ntdll/aros/wow64_teb.c
+ create mode 100644 dlls/ntdll/aros/wow64_teb.h
+
+diff --git a/dlls/ntdll/aros/tests/thread.c b/dlls/ntdll/aros/tests/thread.c
+index 9f62654a..27620ba9 100644
+--- a/dlls/ntdll/aros/tests/thread.c
++++ b/dlls/ntdll/aros/tests/thread.c
+@@ -48,6 +48,13 @@ static void transport(void)
+     wine_aros_thread_create_reply((void *)w,0xc0000017u,12,&info);assert(w[0]==0xc0000017u && !w[1] && !w[2]);
+     wine_aros_thread_create_reply((void *)w,0,0,&info);assert(w[0] && !w[1]);
+     info.exited=1;wine_aros_thread_create_reply((void *)w,0,12,&info);assert(w[0] && !w[1]);
++    const uint64_t accepted_masks[]={0x7fffffffu,0xffffffffu};
++    for(unsigned i=0;i<2;++i) {
++        request(w);w[11]=accepted_masks[i];
++        assert(!wine_aros_thread_parse_create((void *)w,&r) && r.zero_bits==accepted_masks[i]);
++        saved=r;w[11]=0x7ffeffffu;
++        assert(wine_aros_thread_parse_create((void *)w,&r) && !memcmp(&r,&saved,sizeof(r)));
++    }
+     puts("PASS thread create transport: copied ABI, reversed attributes, scope/rights/pointer refusals, output overlap and successful reply records");
+ 
+     struct wine_aros_handles handles={0};struct wine_aros_threads threads={0};
+diff --git a/dlls/ntdll/aros/tests/wow64-teb-layout.c b/dlls/ntdll/aros/tests/wow64-teb-layout.c
+new file mode 100644
+index 00000000..e0bd821a
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/wow64-teb-layout.c
+@@ -0,0 +1,23 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include <stdarg.h>
++#include <stddef.h>
++#include "windef.h"
++#include "winternl.h"
++#define FIELD(t,n,o) _Static_assert(offsetof(t,n)==(o),#t "." #n)
++FIELD(TEB64,WowTebOffset,0x180c);
++_Static_assert(offsetof(TEB64,TlsSlots)+WOW64_TLS_CPURESERVED*8==0x1488,"native CPU-reserved slot");
++FIELD(TEB32,Tib.ExceptionList,0);FIELD(TEB32,Tib.StackBase,4);
++FIELD(TEB32,Tib.StackLimit,8);FIELD(TEB32,Tib.Self,0x18);
++FIELD(TEB32,ClientId,0x20);FIELD(TEB32,Peb,0x30);
++FIELD(TEB32,ActivationContextStack,0x184);FIELD(TEB32,ActivationContextStackPointer,0x1a8);
++FIELD(TEB32,GdiBatchCount,0xf70);FIELD(TEB32,WowTebOffset,0xfdc);
++_Static_assert(sizeof(WOW64_CPURESERVED)==4,"CPU header");FIELD(WOW64_CPURESERVED,Machine,2);
++_Static_assert(sizeof(WOW64_CONTEXT)==716,"context32 size");
++FIELD(WOW64_CONTEXT,ContextFlags,0);FIELD(WOW64_CONTEXT,FloatSave.ControlWord,0x1c);
++FIELD(WOW64_CONTEXT,FloatSave.TagWord,0x24);FIELD(WOW64_CONTEXT,ExtendedRegisters,0xcc);
++FIELD(WOW64_CONTEXT,SegGs,0x8c);FIELD(WOW64_CONTEXT,SegFs,0x90);
++FIELD(WOW64_CONTEXT,SegEs,0x94);FIELD(WOW64_CONTEXT,SegDs,0x98);
++FIELD(WOW64_CONTEXT,Ebx,0xa4);FIELD(WOW64_CONTEXT,Eax,0xb0);
++FIELD(WOW64_CONTEXT,Eip,0xb8);FIELD(WOW64_CONTEXT,SegCs,0xbc);
++FIELD(WOW64_CONTEXT,EFlags,0xc0);FIELD(WOW64_CONTEXT,Esp,0xc4);FIELD(WOW64_CONTEXT,SegSs,0xc8);
+diff --git a/dlls/ntdll/aros/tests/wow64-teb.c b/dlls/ntdll/aros/tests/wow64-teb.c
+new file mode 100644
+index 00000000..5bf1b28a
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/wow64-teb.c
+@@ -0,0 +1,58 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../wow64_teb.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static uint64_t get(const unsigned char *p,unsigned n)
++{uint64_t v=0;for(unsigned i=0;i<n;++i)v|=(uint64_t)p[i]<<(i*8);return v;}
++int main(void)
++{
++    union {max_align_t align;unsigned char bytes[WINE_AROS_WOW64_TEB_BYTES+64];} u;
++    unsigned char *b=u.bytes,before[sizeof(u.bytes)];
++    struct wine_aros_wow64_start s={0x20000000,0x30100000,0x10010000,0x0ff10000,0x401230,42,0x3804d060};
++    memset(b,0xa5,sizeof(u.bytes));assert(wine_aros_wow64_teb_build(b,sizeof(u.bytes),&s));
++    assert(get(b+0x180c,4)==0x2000 && get(b+0x1488,8)==s.teb+0x5000);
++    assert(get(b+0x2018,4)==s.teb+0x2000 && get(b+0x2030,4)==s.peb+4096);
++    assert(get(b+0x2000,4)==UINT32_MAX && get(b+0x2f70,4)==s.teb);
++    assert(get(b+0x2fdc,4)==(uint32_t)-0x2000);
++    assert(get(b+0x2004,4)==s.stack_base && get(b+0x2008,4)==s.stack_limit);
++    assert(get(b+0x21a8,4)==s.teb+0x2184);
++    assert(get(b+0x2188,4)==s.teb+0x2188 && get(b+0x218c,4)==s.teb+0x2188);
++    assert(get(b+0x5000,2)==0 && get(b+0x5002,2)==0x14c);
++    const unsigned char *c=b+0x5004;
++    assert(get(c,4)==0x1003f && get(c+0xb8,4)==s.rtl_start);
++    assert(get(c+0xb0,4)==s.entry && get(c+0xa4,4)==s.argument);
++    assert(get(c+0xc4,4)==s.stack_base-16 && get(c+0xc4,4)+12<s.stack_base);
++    assert(get(c+0xbc,4)==0x23 && get(c+0x90,4)==0x53);
++    assert(get(c+0x8c,4)==0x2b && get(c+0x94,4)==0x2b && get(c+0x98,4)==0x2b && get(c+0xc8,4)==0x2b);
++    assert(get(c+0xc0,4)==0x202 && get(c+0x1c,4)==0x27f && get(c+0xcc,2)==0x27f);
++    assert(get(c+0x24,4)==0xffff && get(c+0xe4,4)==0x1f80 && get(c+0xe8,4)==0xffff);
++    assert(!get(b+0x2020,8)); /* PID/TID are published by the real bootstrap. */
++    for(size_t i=WINE_AROS_WOW64_TEB_BYTES;i<sizeof(u.bytes);++i)assert(b[i]==0xa5);
++    puts("HOST_WOW64_TEB_LAYOUT_PASS_NOT_EXECUTED");
++    memcpy(before,b,sizeof(u.bytes));
++    assert(!wine_aros_wow64_teb_build(b,WINE_AROS_WOW64_TEB_BYTES-1,&s));
++    for(unsigned field=0;field<7;++field) {
++        struct wine_aros_wow64_start bad=s;
++        switch(field) {
++        case 0:bad.teb=0x100000000ull;break;
++        case 1:bad.peb=0xfffff000;break;
++        case 2:bad.stack_base=0x100000000ull;break;
++        case 3:bad.stack_limit=s.stack_base;break;
++        case 4:bad.entry=0x100000000ull;break;
++        case 5:bad.argument=0x100000000ull;break;
++        case 6:bad.rtl_start=0;break;
++        }
++        assert(!wine_aros_wow64_teb_build(b,sizeof(u.bytes),&bad));
++        assert(!memcmp(before,b,sizeof(u.bytes)));
++    }
++    struct wine_aros_wow64_start *alias=(void *)(b+0x100);memcpy(alias,&s,sizeof(s));
++    assert(wine_aros_wow64_teb_build(b,sizeof(u.bytes),alias));
++    assert(!memcmp(before,b,sizeof(u.bytes)));
++    s.teb=0xfffe0000;s.stack_base=0xfffd0000;s.stack_limit=0xffed0000;
++    assert(wine_aros_wow64_teb_build(b,sizeof(u.bytes),&s));
++    assert(get(b+0x1488,8)==0xfffe5000 && get(b+0x5004+0xc4,4)==0xfffcfff0);
++    puts("HOST_WOW64_TEB_BOUNDS_ALIAS_PASS_NOT_EXECUTED");
++    return 0;
++}
+diff --git a/dlls/ntdll/aros/thread.c b/dlls/ntdll/aros/thread.c
+index d3d9f252..bac72c67 100644
+--- a/dlls/ntdll/aros/thread.c
++++ b/dlls/ntdll/aros/thread.c
+@@ -136,7 +136,9 @@ uint32_t wine_aros_thread_parse_create(const unsigned char packet[256],struct wi
+     for(unsigned i=0;i<32;++i)w[i]=get(packet+8*i);
+     if(w[0]!=3 || w[1]!=0x85 || w[2]!=18)return 0xc00000bbu;
+     if(!range(w[4],8) || !range(w[8],4) || !range(w[14],72) || (w[6] && !range(w[6],48)))return 0xc0000005u;
+-    if(w[7]!=UINT64_MAX || w[10]!=1 || w[11] || w[12] || w[13] || w[15]!=72)return 0xc00000bbu;
++    if(w[7]!=UINT64_MAX || w[10]!=1 ||
++       (w[11] && w[11]!=0x7fffffffu && w[11]!=0xffffffffu) ||
++       w[12] || w[13] || w[15]!=72)return 0xc00000bbu;
+     if(w[16] || w[17] || w[18] || w[19]!=(w[6]?48:0))return 0xc00000bbu;
+     if(w[5]>UINT32_MAX || (w[5]&~THREAD_ALL_ACCESS))return ACCESS_DENIED;
+     if(w[28] || w[29] || w[30] || w[31])return INVALID_PARAMETER;
+@@ -153,7 +155,7 @@ uint32_t wine_aros_thread_parse_create(const unsigned char packet[256],struct wi
+     if(!r.client_id_output || !r.teb_output)return INVALID_PARAMETER;
+     if(overlaps(w[4],8,r.client_id_output,16) || overlaps(w[4],8,r.teb_output,8) ||
+        overlaps(r.client_id_output,16,r.teb_output,8))return INVALID_PARAMETER;
+-    r.entry=w[8];r.argument=w[9];r.access=(uint32_t)w[5];r.handle_output=w[4];*out=r;return 0;
++    r.entry=w[8];r.argument=w[9];r.zero_bits=w[11];r.access=(uint32_t)w[5];r.handle_output=w[4];*out=r;return 0;
+ }
+ void wine_aros_thread_create_reply(unsigned char packet[256],uint32_t status,uint64_t handle,const struct wine_aros_thread_info *info)
+ {
+diff --git a/dlls/ntdll/aros/thread.h b/dlls/ntdll/aros/thread.h
+index 005c3723..ba388cde 100644
+--- a/dlls/ntdll/aros/thread.h
++++ b/dlls/ntdll/aros/thread.h
+@@ -59,7 +59,7 @@ int wine_aros_threads_destroy(struct wine_aros_threads *);
+  * unnamed, initially suspended threads with default stack sizes are admitted.
+  * Parse validates copied scalars/pointer ranges, not mapped-memory access. */
+ struct wine_aros_thread_request {
+-    uint64_t entry,argument,handle_output,client_id_output,teb_output;
++    uint64_t entry,argument,handle_output,client_id_output,teb_output,zero_bits;
+     uint32_t access;
+ };
+ uint32_t wine_aros_thread_parse_create(const unsigned char packet[256],struct wine_aros_thread_request *);
+diff --git a/dlls/ntdll/aros/virtual.c b/dlls/ntdll/aros/virtual.c
+index 6bf4e59c..99d0fae6 100644
+--- a/dlls/ntdll/aros/virtual.c
++++ b/dlls/ntdll/aros/virtual.c
+@@ -247,6 +247,9 @@ static uint32_t allocate_limited(struct wine_aros_vm *vm,uint64_t *base,uint64_t
+     uint32_t status=allocate(&limited,base,size,type,protection,main_only,alignment);
+     vm->regions=limited.regions;vm->poisoned=limited.poisoned;return status;
+ }
++uint32_t wine_aros_vm_allocate_bounded(struct wine_aros_vm *vm,uint64_t *base,uint64_t *size,
++    uint32_t type,uint32_t protection,uint64_t low,uint64_t high,uint64_t alignment)
++{return allocate_limited(vm,base,size,type,protection,0,low,high,alignment);}
+ uint32_t wine_aros_vm_free(struct wine_aros_vm *vm,uint64_t *base_ptr,uint64_t *size_ptr,uint32_t type)
+ {
+     uint64_t base,size;struct wine_aros_vm_region *r;
+diff --git a/dlls/ntdll/aros/virtual.h b/dlls/ntdll/aros/virtual.h
+index 92b4fbbd..9b0cfa34 100644
+--- a/dlls/ntdll/aros/virtual.h
++++ b/dlls/ntdll/aros/virtual.h
+@@ -52,6 +52,10 @@ int wine_aros_vm_init(struct wine_aros_vm *, const struct wine_aros_vm_ops *, ui
+  * inclusive bounds and power-of-two alignment. Unsupported flags never succeed. */
+ uint32_t wine_aros_vm_allocate(struct wine_aros_vm *, uint64_t *base, uint64_t *size,
+                               uint32_t type, uint32_t protection);
++/* Trusted controller placement with inclusive bounds. Uses the same owned
++ * ledger and failure-atomic provider operations as NT constrained allocation. */
++uint32_t wine_aros_vm_allocate_bounded(struct wine_aros_vm *,uint64_t *base,uint64_t *size,
++    uint32_t type,uint32_t protection,uint64_t low,uint64_t high,uint64_t alignment);
+ uint32_t wine_aros_vm_free(struct wine_aros_vm *, uint64_t *base, uint64_t *size, uint32_t type);
+ /* Page-rounded committed range in one reservation/image. Supports NOACCESS,
+  * READONLY, READWRITE and EXECUTE_READ. Private RWX is a native JIT page when
+diff --git a/dlls/ntdll/aros/wow64_teb.c b/dlls/ntdll/aros/wow64_teb.c
+new file mode 100644
+index 00000000..277d6878
+--- /dev/null
++++ b/dlls/ntdll/aros/wow64_teb.c
+@@ -0,0 +1,36 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "wow64_teb.h"
++#include <string.h>
++static void put(unsigned char *p,uint64_t v,unsigned bytes)
++{for(unsigned i=0;i<bytes;++i)p[i]=(unsigned char)(v>>(i*8));}
++int wine_aros_wow64_teb_build(void *output,size_t capacity,const struct wine_aros_wow64_start *s)
++{
++    if(!output || !s || capacity<WINE_AROS_WOW64_TEB_BYTES || !s->teb ||
++       (s->teb&65535) || s->teb>UINT32_MAX-(WINE_AROS_WOW64_TEB_BYTES-1) ||
++       !s->peb || (s->peb&4095) || s->peb>UINT32_MAX-4096 ||
++       !s->stack_limit || (s->stack_limit&4095) || (s->stack_base&4095) ||
++       s->stack_base>UINT32_MAX || s->stack_base<=s->stack_limit ||
++       s->stack_base-s->stack_limit<4096 || !s->entry || s->entry>UINT32_MAX-3 ||
++       s->argument>UINT32_MAX || !s->rtl_start || s->rtl_start>UINT32_MAX-3)return 0;
++    /* Copy scalar inputs before zeroing: input storage may alias output. */
++    struct wine_aros_wow64_start start=*s;s=&start;
++    unsigned char *b=output;memset(b,0,WINE_AROS_WOW64_TEB_BYTES);
++    put(b+0x180c,0x2000,4);
++    put(b+0x2030,s->peb+4096,4);put(b+0x2018,s->teb+0x2000,4);
++    put(b+0x2000,UINT32_MAX,4);put(b+0x2f70,s->teb,4);
++    put(b+0x2fdc,(uint32_t)-0x2000,4);
++    put(b+0x2004,s->stack_base,4);put(b+0x2008,s->stack_limit,4);
++    put(b+0x21a8,s->teb+0x2184,4);
++    put(b+0x2188,s->teb+0x2188,4);put(b+0x218c,s->teb+0x2188,4);
++    put(b+0x1488,s->teb+0x5000,8);put(b+0x5000,0x14c0000,4);
++    unsigned char *c=b+0x5004;
++    put(c,0x1003f,4);put(c+0x1c,0x27f,4);put(c+0xcc,0x27f,2);
++    put(c+0x24,0xffff,4);put(c+0xe8,0xffff,4);put(c+0xe4,0x1f80,4);
++    put(c+0xbc,0x23,4);
++    put(c+0x8c,0x2b,4);put(c+0x94,0x2b,4);put(c+0x98,0x2b,4);put(c+0xc8,0x2b,4);
++    put(c+0x90,0x53,4);put(c+0xc0,0x202,4);
++    put(c+0xc4,s->stack_base-16,4); /* RtlUserThreadStart writes ESP+4/+8. */
++    put(c+0xb0,s->entry,4);put(c+0xa4,s->argument,4);put(c+0xb8,s->rtl_start,4);
++    return 1;
++}
+diff --git a/dlls/ntdll/aros/wow64_teb.h b/dlls/ntdll/aros/wow64_teb.h
+new file mode 100644
+index 00000000..ae532384
+--- /dev/null
++++ b/dlls/ntdll/aros/wow64_teb.h
+@@ -0,0 +1,15 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_WOW64_TEB_H
++#define WINE_AROS_WOW64_TEB_H
++#include <stdint.h>
++#include <stddef.h>
++#define WINE_AROS_WOW64_TEB_BYTES (6u*4096u)
++/* Owned zero-filled initial TEB64/TEB32 and Wine CPU-reserved snapshot. All
++ * addresses are numeric guest VAs, never native pointers. No thread is exposed
++ * until the snapshot and ordinary bootstrap fields have been published. */
++struct wine_aros_wow64_start {
++    uint64_t teb,peb,stack_base,stack_limit,entry,argument,rtl_start;
++};
++int wine_aros_wow64_teb_build(void *,size_t,const struct wine_aros_wow64_start *);
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,248 @@
+From 254bfde1c5fab1aeb5c98069a6d93b0e9b8b26f9 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 05:32:50 +0100
+Subject: [PATCH] ntdll: Copy and validate owned thread-alert batches before
+ signaling
+
+---
+ dlls/ntdll/aros/alert_many.c       | 22 +++++++++
+ dlls/ntdll/aros/alert_many.h       | 17 +++++++
+ dlls/ntdll/aros/dispatch_arm64.S   | 22 +++++++++
+ dlls/ntdll/aros/name.c             |  5 +-
+ dlls/ntdll/aros/name.h             |  5 +-
+ dlls/ntdll/aros/tests/alert-many.c | 77 ++++++++++++++++++++++++++++++
+ dlls/ntdll/aros/thread.h           |  2 +
+ 7 files changed, 148 insertions(+), 2 deletions(-)
+ create mode 100644 dlls/ntdll/aros/alert_many.c
+ create mode 100644 dlls/ntdll/aros/alert_many.h
+ create mode 100644 dlls/ntdll/aros/tests/alert-many.c
+
+diff --git a/dlls/ntdll/aros/alert_many.c b/dlls/ntdll/aros/alert_many.c
+new file mode 100644
+index 00000000..104237c1
+--- /dev/null
++++ b/dlls/ntdll/aros/alert_many.c
+@@ -0,0 +1,22 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "alert_many.h"
++static uint64_t get(const unsigned char *p)
++{uint64_t v=0;for(unsigned i=0;i<8;++i)v|=(uint64_t)p[i]<<(i*8);return v;}
++uint32_t wine_aros_alert_many(const struct wine_aros_alert_ops *ops,const struct wine_aros_name *in)
++{
++    if(!ops || !ops->resolve || !ops->signal || !in)return 0xc00000bbu;
++    const uint64_t *h=in->header;
++    if(h[0]!=3 || h[1]!=0x64 || h[2]!=6 || h[6] || h[7])return 0xc00000bbu;
++    if(h[5]>WINE_AROS_ALERT_MAX_IDS || h[14]!=h[5]*8 || in->length!=h[14] ||
++       (in->length && (!in->bytes || !h[4] || h[4]>UINT64_MAX-in->length)))return 0xc000000du;
++    uint64_t events[WINE_AROS_ALERT_MAX_IDS];
++    for(size_t i=0;i<h[5];++i) {
++        uint64_t tid=get(in->bytes+i*8);
++        if(!tid || tid>UINT32_MAX || !(events[i]=ops->resolve(ops->opaque,tid)))return 0xc000000bu;
++    }
++    for(size_t i=0;i<h[5];++i) {
++        uint32_t status=ops->signal(ops->opaque,events[i]);if(status)return status;
++    }
++    return 0;
++}
+diff --git a/dlls/ntdll/aros/alert_many.h b/dlls/ntdll/aros/alert_many.h
+new file mode 100644
+index 00000000..e531c9aa
+--- /dev/null
++++ b/dlls/ntdll/aros/alert_many.h
+@@ -0,0 +1,17 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef WINE_AROS_ALERT_MANY_H
++#define WINE_AROS_ALERT_MANY_H
++#include "name.h"
++#define WINE_AROS_ALERT_MAX_IDS 256u
++struct wine_aros_alert_ops {
++    void *opaque;
++    /* Resolve only a controller-owned Windows TID to an opaque event handle.
++     * Callbacks are serialized and cannot retire/reenter this provider. */
++    uint64_t (*resolve)(void *,uint64_t);
++    uint32_t (*signal)(void *,uint64_t);
++};
++/* The owned protocol6 payload is an array of copied little-endian64-bit TIDs.
++ * Validate all IDs before signaling any; no native guest-pointer dereference. */
++uint32_t wine_aros_alert_many(const struct wine_aros_alert_ops *,const struct wine_aros_name *);
++#endif
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 2c82e946..e21806b2 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -517,6 +517,24 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_system_ex:
++    cmp x8, #0x64 /* NtAlertMultipleThreadByThreadId: owned copied TID array. */
++    b.ne .Laros_not_alert_many
++    cbnz x2, 10f
++    cbnz x3, 10f
++    cmp w1, #256
++    b.hi 10f
++    mov w10, w1
++    str x10, [x20, #40]
++    lsl x11, x10, #3
++    str x11, [x20, #112]
++    str xzr, [x20, #120]
++    mov x12, x0
++    cbz x11, .Laros_name_length_ready
++    cbz x12, 7f
++    adds x15, x12, x11
++    b.cs 7f
++    b .Laros_name_length_ready
++.Laros_not_alert_many:
+     cmp x8, #0x60 /* NtSetValueKey: concatenate counted name and raw value bytes */
+     b.ne .Laros_not_value_set
+     uxtw x10, w2
+@@ -1782,6 +1800,8 @@ __wine_aros_dispatcher:
+     str w10, [x13]
+     b .Laros_value_reply_setup
+ .Laros_not_atom_reply:
++    cmp x8, #0x64
++    b.eq .Laros_name_reply
+ #ifdef WCON_NAMED_EVENTS
+     cmp x8, #0x40
+     b.eq .Laros_name_reply
+@@ -1824,6 +1844,8 @@ __wine_aros_dispatcher:
+     str x10, [sp, #216]
+     b .Laros_name_fragment
+ .Laros_name_complete:
++    cmp x8, #0x64
++    b.eq 4f /* No output buffer or handle for an alert batch. */
+ #ifdef WCON_NAMED_EVENTS
+     cmp x8, #0x40
+     b.eq .Laros_mutant_handle_reply
+diff --git a/dlls/ntdll/aros/name.c b/dlls/ntdll/aros/name.c
+index 992d39ab..b7e5acd3 100644
+--- a/dlls/ntdll/aros/name.c
++++ b/dlls/ntdll/aros/name.c
+@@ -31,7 +31,10 @@ uint32_t wine_aros_name_push(struct wine_aros_names *names,uint64_t channel,
+     struct wine_aros_name_transfer **p=find(names,channel),*t=*p;
+     for(unsigned i=0;i<16;++i)for(unsigned j=0;j<8;++j)h[i]|=(uint64_t)packet[i*8+j]<<(j*8);
+     if(!channel || h[0]!=3 || h[2]!=6 || h[15]>h[14])goto error;
+-    if(h[1]==0x60) {
++    if(h[1]==0x64) {
++        if(h[5]>256 || h[14]!=h[5]*8 || h[6] || h[7] ||
++           (h[14] && (!h[4] || h[4]>UINT64_MAX-h[14])))goto error;
++    } else if(h[1]==0x60) {
+         if(h[11]>65534 || (h[11]&1) || h[9]>65534 || h[11]+h[9]!=h[14])goto error;
+     } else if(h[14]>65534 || (h[14]&1))goto error;
+     if(!t) {
+diff --git a/dlls/ntdll/aros/name.h b/dlls/ntdll/aros/name.h
+index 94ffda5f..6433ecf7 100644
+--- a/dlls/ntdll/aros/name.h
++++ b/dlls/ntdll/aros/name.h
+@@ -10,7 +10,10 @@ struct wine_aros_name { uint64_t header[16]; unsigned char *bytes; size_t length
+ /* Protocol6 carries a counted UTF16 name as <=128-byte fragments. Words0..14
+  * repeat the immutable operation header; word14=total bytes, word15=offset.
+  * Bytes128..255 contain min(128,total-offset) bytes. At most64 active channels,
+- * each <=65534 name bytes. NtSetValueKey concatenates name and <=65534 raw
++ * each <=65534 name bytes. NtAlertMultipleThreadByThreadId carries a
++ * copied array of at most256 little-endian64-bit TIDs, with word5=count and
++ * total=count*8; nonzero reserved arguments and malformed shapes are refused
++ * before allocating a transfer. NtSetValueKey concatenates name and <=65534 raw
+  * data bytes (word11=name length, word9=data length); the combined length may
+  * be odd and is bounded to131068 bytes. Channel identity comes from admitted native work, never
+  * from the request. Sequential offsets and identical headers are required.
+diff --git a/dlls/ntdll/aros/tests/alert-many.c b/dlls/ntdll/aros/tests/alert-many.c
+new file mode 100644
+index 00000000..d40b3416
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/alert-many.c
+@@ -0,0 +1,77 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "../alert_many.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++struct state {unsigned resolved,signaled,fail_at;uint64_t deny,last;};
++static uint64_t resolve(void *opaque,uint64_t tid)
++{
++    struct state *s=opaque;++s->resolved;
++    return tid && tid<=256 && tid!=s->deny?0x1000+tid:0;
++}
++static uint32_t signal_event(void *opaque,uint64_t event)
++{
++    struct state *s=opaque;assert(event>0x1000 && event<=0x1100);
++    ++s->signaled;s->last=event;
++    return s->fail_at==s->signaled?0xc0000001u:0;
++}
++static void put(unsigned char *p,uint64_t v)
++{for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(v>>(8*i));}
++static struct wine_aros_name input(unsigned char *data,unsigned count)
++{
++    struct wine_aros_name in={.bytes=data,.length=count*8};
++    in.header[0]=3;in.header[1]=0x64;in.header[2]=6;in.header[4]=0x10000;
++    in.header[5]=count;in.header[14]=count*8;
++    for(unsigned i=0;i<count;++i)put(data+i*8,i+1);
++    return in;
++}
++int main(void)
++{
++    unsigned char data[2048];struct state s={0};
++    const struct wine_aros_alert_ops ops={&s,resolve,signal_event};
++    struct wine_aros_name in=input(data,256);
++    assert(!wine_aros_alert_many(&ops,&in) && s.resolved==256 && s.signaled==256 && s.last==0x1100);
++    s=(struct state){0};in=input(data,2);put(data+8,1);
++    assert(!wine_aros_alert_many(&ops,&in) && s.signaled==2);
++    s=(struct state){0};in=input(data,0);in.header[4]=0;in.bytes=NULL;
++    assert(!wine_aros_alert_many(&ops,&in) && !s.resolved && !s.signaled);
++    s=(struct state){.deny=2};in=input(data,2);
++    assert(wine_aros_alert_many(&ops,&in)==0xc000000bu && s.resolved==2 && !s.signaled);
++    s=(struct state){0};in=input(data,2);put(data+8,UINT64_MAX);
++    assert(wine_aros_alert_many(&ops,&in)==0xc000000bu && s.resolved==1 && !s.signaled);
++    s=(struct state){0};in=input(data,1);in.header[6]=1;
++    assert(wine_aros_alert_many(&ops,&in)==0xc00000bbu && !s.resolved && !s.signaled);
++    in=input(data,1);in.header[4]=UINT64_MAX-3;
++    assert(wine_aros_alert_many(&ops,&in)==0xc000000du && !s.resolved);
++    in=input(data,1);in.header[5]=257;
++    assert(wine_aros_alert_many(&ops,&in)==0xc000000du && !s.resolved);
++    in=input(data,1);in.length=7;
++    assert(wine_aros_alert_many(&ops,&in)==0xc000000du && !s.resolved);
++    s=(struct state){.fail_at=1};in=input(data,2);
++    assert(wine_aros_alert_many(&ops,&in)==0xc0000001u && s.resolved==2 && s.signaled==1);
++    puts("HOST_ALERT_MANY_VALIDATION_PASS_NOT_EXECUTED");
++
++    struct wine_aros_names names={0};struct wine_aros_name out={0};
++    unsigned char packet[256];in=input(data,256);uint32_t status=0;
++    for(unsigned offset=0;offset<2048;offset+=128) {
++        memset(packet,0,sizeof(packet));
++        for(unsigned i=0;i<16;++i)put(packet+i*8,in.header[i]);
++        put(packet+120,offset);memcpy(packet+128,data+offset,128);
++        status=wine_aros_name_push(&names,7,packet,&out);
++        if(offset+128<2048)assert(status==0x103 && names.count==1);
++    }
++    assert(!status && !names.count && out.length==2048 && !memcmp(out.bytes,data,2048));
++    s=(struct state){0};assert(!wine_aros_alert_many(&ops,&out) && s.signaled==256);free(out.bytes);out=(struct wine_aros_name){0};
++    /* Reject malformed shape before allocating a transfer. */
++    put(packet+40,257);assert(wine_aros_name_push(&names,7,packet,&out)==0xc000000du && !names.count);
++    memset(packet,0,256);in=input(data,20);
++    for(unsigned i=0;i<16;++i)put(packet+i*8,in.header[i]);
++    memcpy(packet+128,data,128);assert(wine_aros_name_push(&names,7,packet,&out)==0x103);
++    put(packet+120,128);put(packet+40,19);
++    assert(wine_aros_name_push(&names,7,packet,&out)==0xc000000du && !names.count && !out.bytes);
++    wine_aros_names_destroy(&names);assert(!names.pending);
++    puts("HOST_ALERT_MANY_FRAGMENT_LIFETIME_PASS_NOT_EXECUTED");
++    return 0;
++}
+diff --git a/dlls/ntdll/aros/thread.h b/dlls/ntdll/aros/thread.h
+index ba388cde..4b696c4e 100644
+--- a/dlls/ntdll/aros/thread.h
++++ b/dlls/ntdll/aros/thread.h
+@@ -57,6 +57,8 @@ int wine_aros_threads_destroy(struct wine_aros_threads *);
+  * words16..19=object root/flags/name/Length,20..27=two PS_ATTRIBUTE records.
+  * Security/QoS refused by the guest before submission. Only current-process,
+  * unnamed, initially suspended threads with default stack sizes are admitted.
++ * ZeroBits is retained as0 or an explicit contiguous WoW64 2/4GiB mask; the
++ * native controller must establish matching architecture/stack/TEB bounds.
+  * Parse validates copied scalars/pointer ranges, not mapped-memory access. */
+ struct wine_aros_thread_request {
+     uint64_t entry,argument,handle_output,client_id_output,teb_output,zero_bits;
+-- 
+2.54.0 (Apple Git-157)
+

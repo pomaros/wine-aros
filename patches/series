@@ -159,3 +159,5 @@
 0158-ntdll-aros-winsock-resolver-codec.patch
 0159-ntdll-aros-absent-startup-strings.patch
 0160-ntdll-aros-owned-named-events.patch
+0161-ntdll-aros-wow64-thread-teb-stack-contract.patch
+0162-ntdll-aros-owned-thread-alert-batches.patch

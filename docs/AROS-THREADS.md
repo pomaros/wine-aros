@@ -45,7 +45,9 @@ Protocol18 transports NtCreateThreadEx (pinned ARM64 syscall0x85). It copies
 ULONG access/create flags without stack/structure padding, two stack sizes and
 the72-byte PS_ATTRIBUTE_LIST. Unnamed OBJECT_ATTRIBUTES may be null or48 bytes;
 security descriptors, QoS, roots, names and flags are refused. Only current
-process(-1), CREATE_SUSPENDED1, default stack sizes and zero ZeroBits are admitted.
+process(-1), CREATE_SUSPENDED1, default stack sizes and ZeroBits0/0x7fffffff/0xffffffff are admitted by the
+parser. The controller admits nonzero masks only for supported WoW64 x86
+children and bounds every low TEB/stack allocation accordingly.
 The two required attributes are CLIENT_ID(size16) and TEB_ADDRESS(size8), in either
 order, with null ReturnLength. Output address ranges must be nonnull and disjoint;
 actual loads/stores occur in the guest, so unmapped pointers still fault.
@@ -144,3 +146,17 @@ sequence. Main/child TEB client IDs, thread queries and USER owner metadata use
 the supplied TID; Native domain channels remain separate scoped execution keys.
 Host fixtures supply explicit deterministic IDs, including interleaved IDs from
 a shared sequence across two registries, to check the provider boundary.
+
+## WoW64 worker and alert-array qualification
+
+Queue161 owns six-page TEB snapshots and guarded low stacks; child bootstrap
+copies the entire snapshot before publishing readiness and handles. Joined
+shutdown retires both allocations through the existing VM ledger. HOST tests
+validate snapshots against pinned32/64-bit Windows layouts and failure bounds.
+Queue162 transports at most256 copied64-bit TIDs through owned fragments for
+NtAlertMultipleThreadByThreadId. All TIDs resolve before any real alert event
+is signaled. Unknown IDs and nonzero reserved arguments fail explicitly.
+The actual x86 two-worker and ARM64 ten-worker QEMU diagnostics pass with clean
+rundown; these supersede the earlier first-worker-only observation above.
+Cross-process alerts, mixed-bitness children, nondefault stack hints and native
+ARM64 helper threads within a WoW64 profile remain outside this qualification.
