@@ -21,13 +21,13 @@ root = source / 'dlls/ntdll/aros'
 out.mkdir(parents=True)
 receipt = {'result': 'FAIL', 'scope': __doc__, 'source_commit': head, 'commands': []}
 inputs = [Path(__file__).resolve(), root/'file.c', root/'file.h', root/'object.c', root/'object.h',
-          root/'tests/file.c', root/'tests/directory.c', root/'dispatch_arm64.S']
+          root/'tests/file.c', root/'tests/directory.c', root/'tests/directory-create.c', root/'dispatch_arm64.S']
 hash_file = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
 frozen = {str(f): hash_file(f) for f in inputs}
 try:
     receipt['compiler_version'] = subprocess.check_output([str(a.clang), '--version'], text=True).splitlines()[0]
     commands = []
-    for name in ('file', 'directory'):
+    for name in ('file', 'directory', 'directory-create'):
         commands.append([str(a.clang), '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-g',
                          '-MD', '-MF', str(out/(name+'.d')), str(root/('tests/'+name+'.c')),
                          str(root/'file.c'), str(root/'object.c'), '-o', str(out/name)])
@@ -41,7 +41,7 @@ try:
         receipt['commands'].append({'argv': command, 'exit': result.returncode, 'log_sha256': hash_file(log)})
         if result.returncode:
             raise RuntimeError(f'step{i} failed')
-    for name in ('file', 'directory'):
+    for name in ('file', 'directory', 'directory-create'):
         for dep in (out/(name+'.d')).read_text().replace('\\\n', '').split(': ', 1)[1].split():
             f = Path(dep).resolve(strict=True)
             frozen[str(f)] = hash_file(f)
@@ -50,7 +50,7 @@ try:
     if head != subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip() or subprocess.check_output(['git', 'status', '--porcelain'], cwd=source):
         raise RuntimeError('source changed during check')
     receipt.update(result='HOST_DIRECTORY_METADATA_PASS_NOT_EXECUTED', input_hashes=frozen,
-                   binary_hashes={name: hash_file(out/name) for name in ('file', 'directory', 'dispatch.o')})
+                   binary_hashes={name: hash_file(out/name) for name in ('file', 'directory', 'directory-create', 'dispatch.o')})
 except Exception as error:
     receipt['error'] = str(error)
 (out/'result.json').write_text(json.dumps(receipt, indent=2)+'\n')

@@ -171,3 +171,4 @@
 0170-ntdll-aros-full-file-attributes.patch
 0171-ntdll-aros-empty-registry-class.patch
 0172-ntdll-aros-process-error-mode.patch
+0173-ntdll-aros-native-directory-creation.patch

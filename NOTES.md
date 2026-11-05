@@ -3,6 +3,19 @@
 
 # Journal
 
+## 2026-11-05 — Native create-new directories
+
+Queue173 provides real native directory creation with owned leases and preallocated
+handle/object state. Genuine ARM64 and x86 Windows CreateDirectory probes pass
+under QEMU: exact73-byte stdout, collision/parent/regular-file preservation,
+actual child enumeration, closed handles, exit0 and zero pending/pages. Owner
+HOST sanitizers and AROS file-object compilation pass. Full173-patch isolated-index
+replay matches source93d6bdb0; this is not a new git-am history replay.
+The actual installer now creates its cache directories and then reaches the
+separate non-NULL security-descriptor boundary for ProgramData/Battle.net.
+Evidence: wincompat-aros/docs/desktop/directory-create-evidence.json.
+No kernel/FEX edit, publication or native hardware qualification.
+
 ## 2026-11-05 — Owned process hard-error mode
 
 The actual installer independently calls NtSetInformationProcess class12,

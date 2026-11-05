@@ -1,0 +1,155 @@
+From 93d6bdb0fa34ac63055c5338130087745e71f526 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 10:46:58 +0100
+Subject: [PATCH] ntdll: Admit native create-new directory requests with owned
+ leases
+
+---
+ dlls/ntdll/aros/file.c                   | 27 ++++++++----
+ dlls/ntdll/aros/file.h                   |  3 ++
+ dlls/ntdll/aros/tests/directory-create.c | 52 ++++++++++++++++++++++++
+ dlls/ntdll/aros/tests/directory.c        |  2 +-
+ 4 files changed, 74 insertions(+), 10 deletions(-)
+ create mode 100644 dlls/ntdll/aros/tests/directory-create.c
+
+diff --git a/dlls/ntdll/aros/file.c b/dlls/ntdll/aros/file.c
+index 34f70ee2..bea448e4 100644
+--- a/dlls/ntdll/aros/file.c
++++ b/dlls/ntdll/aros/file.c
+@@ -56,7 +56,7 @@ int wine_aros_files_init(struct wine_aros_files *files,const struct wine_aros_fi
+ }
+ int wine_aros_files_bind_directory(struct wine_aros_files *f,const struct wine_aros_directory_ops *ops)
+ {
+-    if(!f || !f->handles || !ops || !ops->next || f->directory_ops.next)return 0;
++    if(!f || !f->handles || !ops || (!ops->next && !ops->create_directory) || f->directory_ops.next || f->directory_ops.create_directory)return 0;
+     f->directory_ops=*ops;return 1;
+ }
+ void wine_aros_file_release(struct wine_aros_file *o)
+@@ -282,14 +282,20 @@ void wine_aros_files_dispatch(struct wine_aros_files *files,uint64_t channel,uns
+         if(!range(words[4],8) || !range(words[7],16)) {status=ACCESS_VIOLATION;goto done;}
+         if(overlap(words[4],8,words[7],16)) {status=INVALID_PARAMETER;goto done;}
+         if(words[12] || words[13]!=0x40 || words[15]!=48)goto done;
+-        unsigned type;int create=words[1]==0x55,overwrite=0;
++        unsigned type;int create=words[1]==0x55,overwrite=0,make_directory=0;
+         if(create) {
+-            if(words[8] || words[9]!=0x80 || words[3]!=0x60)goto done;
+-            if((words[5]==0xc0100080 || words[5]==0x40100080) && !words[10] &&
+-               words[11]==5 && files->ops.overwrite_file)overwrite=1;
+-            else if(words[5]!=0x80100080 || words[10]!=1 || words[11]!=1 ||
+-                    !files->ops.open_file)goto done;
+-            type=WINE_AROS_FILE;
++            if(words[8] || words[9]!=0x80)goto done;
++            if(words[5]==0x80100000 && words[10]==1 && words[11]==2 &&
++               (words[3]==0x21 || words[3]==0x200021) && files->directory_ops.create_directory) {
++                make_directory=1;type=WINE_AROS_DIRECTORY;
++            } else {
++                if(words[3]!=0x60)goto done;
++                if((words[5]==0xc0100080 || words[5]==0x40100080) && !words[10] &&
++                   words[11]==5 && files->ops.overwrite_file)overwrite=1;
++                else if(words[5]!=0x80100080 || words[10]!=1 || words[11]!=1 ||
++                        !files->ops.open_file)goto done;
++                type=WINE_AROS_FILE;
++            }
+         }
+         else if(words[8]<=7 &&
+                 ((words[5]==0x100020 && words[9]==0x21) ||
+@@ -305,7 +311,10 @@ void wine_aros_files_dispatch(struct wine_aros_files *files,uint64_t channel,uns
+          * until success. An unopened object's destructor only frees memory. */
+         uint64_t handle=wine_aros_handle_add(files->handles,type,o,destroy_file),information=1;
+         if(!handle) {destroy_file(o);status=0xc0000017u;goto done;}
+-        if(overwrite)status=files->ops.overwrite_file(files->ops.opaque,relative,&o->native,&o->size,&information);
++        if(make_directory) {
++            status=files->directory_ops.create_directory(files->directory_ops.opaque,relative,&o->native);
++            information=2; /* FILE_CREATED only when the native create succeeds. */
++        } else if(overwrite)status=files->ops.overwrite_file(files->ops.opaque,relative,&o->native,&o->size,&information);
+         else status=type==WINE_AROS_FILE?files->ops.open_file(files->ops.opaque,relative,&o->native,&o->size):
+                                         files->ops.open_directory(files->ops.opaque,relative,&o->native);
+         if(!status) {
+diff --git a/dlls/ntdll/aros/file.h b/dlls/ntdll/aros/file.h
+index 95350b45..9dc09f09 100644
+--- a/dlls/ntdll/aros/file.h
++++ b/dlls/ntdll/aros/file.h
+@@ -19,6 +19,9 @@ struct wine_aros_directory_ops {
+     void *opaque;
+     /* Restart a real iterator when requested; return NO_MORE_FILES at end. */
+     uint32_t (*next)(void *,uint64_t native,int restart,struct wine_aros_directory_entry *);
++    /* Atomic create-new directory. Success transfers a native directory lease
++     * compatible with file_ops.close_directory; collisions preserve contents. */
++    uint32_t (*create_directory)(void *,const char *relative,uint64_t *native);
+ };
+ struct wine_aros_file_ops
+ {
+diff --git a/dlls/ntdll/aros/tests/directory-create.c b/dlls/ntdll/aros/tests/directory-create.c
+new file mode 100644
+index 00000000..0a476f66
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/directory-create.c
+@@ -0,0 +1,52 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#define _DARWIN_C_SOURCE
++#define _POSIX_C_SOURCE 200809L
++#include "../file.h"
++#include <assert.h>
++#include <dirent.h>
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++struct provider {char root[256];unsigned calls,opened,closed;};
++static uint32_t open_dir(void *p,const char *relative,uint64_t *native)
++{struct provider *v=p;char path[512];assert(snprintf(path,sizeof(path),"%s/%s",v->root,relative)>0);DIR *d=opendir(path);if(!d)return 0xc0000034u;*native=(uintptr_t)d;++v->opened;return 0;}
++static void close_dir(void *p,uint64_t native)
++{struct provider *v=p;assert(!closedir((DIR *)(uintptr_t)native));++v->closed;}
++static uint32_t create_dir(void *p,const char *relative,uint64_t *native)
++{
++    struct provider *v=p;char path[512];++v->calls;assert(snprintf(path,sizeof(path),"%s/%s",v->root,relative)>0);
++    if(mkdir(path,0700))return errno==EEXIST?0xc0000035u:errno==ENOENT || errno==ENOTDIR?0xc000003au:0xc0000022u;
++    return open_dir(p,relative,native);
++}
++static void request(uint64_t h[32],const char *relative)
++{
++    memset(h,0,256);h[0]=3;h[1]=0x55;h[2]=4;h[3]=0x200021;h[4]=0x1000;h[5]=0x80100000;h[7]=0x2000;h[9]=0x80;h[10]=1;h[11]=2;h[13]=0x40;h[15]=48;
++    char name[64];assert(snprintf(name,sizeof(name),"\\??\\C:\\%s",relative)>0);h[14]=strlen(name)*2;assert(h[14]<=128);
++    for(size_t i=0;i<strlen(name);++i)((unsigned char *)h)[128+i*2]=(unsigned char)(name[i]=='/'?'\\':name[i]);
++}
++int main(void)
++{
++    struct provider p={0};strcpy(p.root,"/tmp/aros-dir-create-XXXXXX");assert(mkdtemp(p.root));
++    struct wine_aros_handles handles={0};struct wine_aros_files f={0};
++    struct wine_aros_file_ops ops={.opaque=&p,.open_directory=open_dir,.close_directory=close_dir};
++    struct wine_aros_directory_ops dirs={.opaque=&p,.create_directory=create_dir};
++    assert(wine_aros_files_init(&f,&ops,&handles));assert(wine_aros_files_bind_directory(&f,&dirs));assert(!wine_aros_files_bind_directory(&f,&dirs));
++    uint64_t h[32];
++    for(unsigned test=0;test<6;++test) {
++        request(h,"refused");switch(test){case 0:h[11]=3;break;case 1:h[10]=3;break;case 2:h[3]=0x60;break;case 3:h[9]=0x10;break;case 4:h[4]=0;break;case 5:h[7]=h[4];break;}
++        wine_aros_files_dispatch(&f,1,(void *)h);assert(h[0] && !p.calls);
++    }
++    request(h,"new");wine_aros_files_dispatch(&f,1,(void *)h);assert(!h[0] && h[1] && h[2]==2 && p.opened==1);uint64_t id=h[1],copy=wine_aros_handle_duplicate(&handles,id);assert(copy);
++    request(h,"new");wine_aros_files_dispatch(&f,1,(void *)h);assert(h[0]==0xc0000035u && !h[1] && p.opened==1 && !p.closed);
++    request(h,"missing/child");wine_aros_files_dispatch(&f,1,(void *)h);assert(h[0]==0xc000003au);
++    char path[512];assert(snprintf(path,sizeof(path),"%s/file",p.root)>0);FILE *file=fopen(path,"wb");assert(file && fwrite("keep",1,4,file)==4 && !fclose(file));
++    request(h,"file");wine_aros_files_dispatch(&f,1,(void *)h);assert(h[0]==0xc0000035u);file=fopen(path,"rb");char text[4];assert(file && fread(text,1,4,file)==4 && !memcmp(text,"keep",4) && !fclose(file));
++    unsigned calls=p.calls;handles.next=UINT64_MAX;request(h,"exhausted");wine_aros_files_dispatch(&f,1,(void *)h);assert(h[0]==0xc0000017u && p.calls==calls);
++    assert(!wine_aros_handle_close(&handles,id) && !p.closed);assert(!wine_aros_handle_close(&handles,copy) && p.closed==1);
++    wine_aros_files_destroy(&f);assert(!handles.objects && p.opened==p.closed);assert(!unlink(path));snprintf(path,sizeof(path),"%s/new",p.root);assert(!rmdir(path) && !rmdir(p.root));
++    puts("HOST_DIRECTORY_CREATE_PASS_NOT_EXECUTED");return 0;
++}
+diff --git a/dlls/ntdll/aros/tests/directory.c b/dlls/ntdll/aros/tests/directory.c
+index 8ea5ee06..76e72aa7 100644
+--- a/dlls/ntdll/aros/tests/directory.c
++++ b/dlls/ntdll/aros/tests/directory.c
+@@ -24,7 +24,7 @@ int main(void)
+ {
+     struct provider p={0};struct wine_aros_files f={0};struct wine_aros_handles handles={0};
+     struct wine_aros_file_ops ops={0};ops.opaque=&p;ops.open_directory=open_dir;ops.close_directory=close_dir;
+-    struct wine_aros_directory_ops dirs={&p,next};assert(wine_aros_files_init(&f,&ops,&handles));assert(wine_aros_files_bind_directory(&f,&dirs));
++    struct wine_aros_directory_ops dirs={.opaque=&p,.next=next};assert(wine_aros_files_init(&f,&ops,&handles));assert(wine_aros_files_bind_directory(&f,&dirs));
+     uint64_t h[32]={3,0x33,4};h[4]=0x1000;h[5]=0x100001;h[7]=0x2000;h[8]=3;h[9]=0x21;h[13]=0x40;h[14]=14;h[15]=48;
+     static const unsigned char name[]={'\\',0,'?',0,'?',0,'\\',0,'C',0,':',0,'\\',0};memcpy((unsigned char *)h+128,name,14);
+     wine_aros_files_dispatch(&f,1,(void *)h);assert(!h[0]);uint64_t handle=h[1],copy=wine_aros_handle_duplicate(&handles,handle);assert(copy);
+-- 
+2.54.0 (Apple Git-157)
+

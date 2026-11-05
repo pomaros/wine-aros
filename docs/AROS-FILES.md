@@ -235,3 +235,21 @@ full-width metadata checks plus ARM64 assembly compilation. `tools/test-file.py`
 adds pinned Windows layouts and optional AROS-object compilation. These checks
 do not establish AROS runtime support. Genuine Windows directory/GDI integration
 and actual application results are recorded by wincompat-aros.
+
+## Create-new directories
+
+Protocol4 admits synchronous NtCreateFile FILE_CREATE directory requests with
+FILE_ATTRIBUTE_NORMAL, read/synchronize access, read sharing, and options0x21
+or0x200021. The optional directory provider creates a real native directory and
+returns an owned close-compatible lease. Handles and objects are reserved before
+the provider mutates the filesystem. Success reports FILE_CREATED; a collision
+preserves the existing file or directory, and missing parents report PATH_NOT_FOUND.
+No directory is precreated to satisfy an application request. Non-NULL security
+descriptors, arbitrary access/dispositions, deletion and asynchronous requests
+require separate support.
+
+The native provider preallocates its cursor/FIB before DOS CreateDir and uses the
+same close and enumeration lifetime as opened directories. HOST checks cover
+creation/collision, preserved file bytes, absent parents, rejected request shapes,
+handle exhaustion without mutation and duplicate-handle close ownership. Actual
+ARM64/x86 Windows creation evidence belongs to wincompat-aros.
