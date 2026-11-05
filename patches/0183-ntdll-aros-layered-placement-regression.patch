@@ -1,0 +1,31 @@
+From 1fcc0b8d55efd715e3711fd82758dc93a0edac40 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 16:54:11 +0100
+Subject: [PATCH] ntdll: Check layered placement and pixel-format failure
+ preservation
+
+---
+ dlls/ntdll/aros/tests/server_desktop.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/tests/server_desktop.c b/dlls/ntdll/aros/tests/server_desktop.c
+index ee9d3680..9bba68be 100644
+--- a/dlls/ntdll/aros/tests/server_desktop.c
++++ b/dlls/ntdll/aros/tests/server_desktop.c
+@@ -608,7 +608,12 @@ static void layered_checks(void)
+     assert(rpc(&f,0,11,275,0xdeadbeef,0,0,0,NULL,reply)==0xc0010578u);
+     assert(!metadata_rpc(&f,148,main,-20,0,0x80000,reply));
+     struct wine_aros_window_rect wr={80,60,560,380},cr={90,80,550,370},cw={8,8,108,58};
+-    assert(!placement_rpc(&f,main,0,0x40,1,wr,cr,reply) && !f.paints[0]); /* unset layered suppresses placement repaint */
++    assert(!placement_rpc(&f,main,0,0x40,5,wr,cr,reply) && !f.paints[0]); /* unset layered suppresses placement repaint */
++    struct wine_aros_root_info layered_info;
++    assert(wine_aros_desktop_root_info(&f.desktops,main,&layered_info) && (layered_info.paint_flags&7)==5);
++    struct wine_aros_window_rect refused=wr;refused.right++;
++    assert(placement_rpc(&f,main,0,4,2,refused,cr,reply)==0xc00000bbu);
++    assert(!rectangle_rpc(&f,main,3,96,reply));expect_rect(reply+8,80,60,560,380);
+     assert(!placement_rpc(&f,child,0,0x48,1,cw,cw,reply) && !f.paints[0]);
+     assert(!rpc(&f,0,11,276,main,0x12345678,99,1,NULL,reply) && f.paints[0]==2);
+     assert(!rpc(&f,0,11,275,main,0,0,0,NULL,reply) && get(reply+8)==0x12345678 && !get(reply+12) && get(reply+16)==1);
+-- 
+2.54.0 (Apple Git-157)
+

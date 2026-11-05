@@ -1,0 +1,142 @@
+From 8c9e394ffb7ff302592368894444d91b1b6b9df5 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 15:43:58 +0100
+Subject: [PATCH] Open existing process threads by their copied client identity
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 33 ++++++++++++++++++++++++++++++++
+ dlls/ntdll/aros/tests/thread.c   | 18 +++++++++++++++++
+ dlls/ntdll/aros/thread.c         | 19 ++++++++++++++++++
+ dlls/ntdll/aros/thread.h         |  4 ++++
+ 4 files changed, 74 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index a764064e..6a519834 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -838,6 +838,36 @@ __wine_aros_dispatcher:
+     str x10, [x20, #56]
+     b 6f
+ .Laros_not_thread_query:
++    cmp x8, #0xb8 /* NtOpenThread: copied ID and optional unnamed attributes. */
++    b.ne .Laros_not_open_thread
++    cbz x0, 7f
++    adds x10, x0, #8
++    b.cs 7f
++    cbz x3, 7f
++    adds x10, x3, #16
++    b.cs 7f
++    str xzr, [x0]
++    str x0, [sp, #48]
++    mov w10, w1
++    str x10, [x20, #40]
++    ldp x10, x11, [x3]
++    stp x10, x11, [x20, #96]
++    cbz x2, .Laros_open_thread_submit
++    adds x10, x2, #48
++    b.cs 7f
++    ldr w10, [x2]
++    str x10, [x20, #112]
++    ldp x10, x11, [x2, #8]
++    stp x10, x11, [x20, #120]
++    ldr w10, [x2, #24]
++    str x10, [x20, #136]
++    ldp x10, x11, [x2, #32]
++    stp x10, x11, [x20, #144]
++.Laros_open_thread_submit:
++    mov x10, #37
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_open_thread:
+     cmp x8, #0x9a /* NtGetNextThread: ULONG access, attributes, flags; HANDLE output */
+     b.ne .Laros_not_next_thread
+     str x5, [sp, #48]
+@@ -2202,8 +2232,11 @@ __wine_aros_dispatcher:
+     str x10, [x13]
+     b 4f
+ .Laros_not_io_reply:
++    cmp x8, #0xb8
++    b.eq .Laros_existing_thread_reply
+     cmp x8, #0x9a
+     b.ne .Laros_not_next_thread_reply
++.Laros_existing_thread_reply:
+     cbnz w0, 4f
+     ldr x12, [sp, #48]
+     ldr x10, [x20, #8]
+diff --git a/dlls/ntdll/aros/tests/thread.c b/dlls/ntdll/aros/tests/thread.c
+index 27620ba9..173f7e63 100644
+--- a/dlls/ntdll/aros/tests/thread.c
++++ b/dlls/ntdll/aros/tests/thread.c
+@@ -205,6 +205,24 @@ static void next_thread(void)
+     assert(wine_aros_thread_bind(&threads,main_thread,10,0x201000000));
+     assert(!wine_aros_thread_prepare(&threads,threads.next_id,SYNC,1,&child,&child_handle));
+     assert(wine_aros_thread_bind(&threads,child,11,0x201020000));
++    /* Open the existing process-owned child by its actual ID, without
++     * creating another execution or losing its registry reference on close. */
++    uint64_t open_request[32]={3,0xb8,37,0,0x1000,0x800,0,0x3000},opened[32];
++    open_request[12]=1;open_request[13]=wine_aros_thread_id(child);
++    memcpy(opened,open_request,256);wine_aros_thread_open_dispatch(&threads,10,(void *)opened);
++    assert(!opened[0] && opened[1] && opened[1]!=child_handle);
++    assert(!wine_aros_thread_acquire(&threads,opened[1],0x800,&held) && held==child);wine_aros_thread_release(held);
++    assert(!wine_aros_handle_close(&handles,opened[1]) && wine_aros_thread_by_id(&threads,open_request[13])==child);
++    for(unsigned bad=0;bad<4;++bad) {
++        memcpy(opened,open_request,256);
++        if(bad==0)opened[12]=2;
++        if(bad==1)opened[13]=0;
++        if(bad==2){opened[6]=0x4000;opened[14]=48;opened[16]=0x5000;}
++        if(bad==3)opened[5]=0x200000;
++        wine_aros_thread_open_dispatch(&threads,10,(void *)opened);assert(opened[0] && !opened[1]);
++    }
++    memcpy(opened,open_request,256);wine_aros_thread_open_dispatch(&threads,99,(void *)opened);
++    assert(opened[0]==0xc0000008u && !opened[1]);
+     /* Not yet bound: not part of the walk */
+     assert(!wine_aros_thread_prepare(&threads,threads.next_id,ALL,1,&pending,&pending_handle));
+     uint64_t request[32]={3,0x9a,1,0,UINT64_MAX,0,0x800,0,0},p[32];
+diff --git a/dlls/ntdll/aros/thread.c b/dlls/ntdll/aros/thread.c
+index bac72c67..71cb2625 100644
+--- a/dlls/ntdll/aros/thread.c
++++ b/dlls/ntdll/aros/thread.c
+@@ -226,6 +226,25 @@ done:
+     wine_aros_thread_release(held);put(packet,status);
+ }
+ 
++void wine_aros_thread_open_dispatch(struct wine_aros_threads *threads,uint64_t channel,unsigned char packet[256])
++{
++    uint64_t w[32];memcpy(w,packet,256);memset(packet,0,256);
++    uint32_t status=0xc00000bbu;struct wine_aros_thread *thread=NULL;
++    if(w[0]!=3 || w[1]!=0xb8 || w[2]!=37)goto done;
++    if(!threads || !threads->handles || !wine_aros_thread_by_channel(threads,channel)) {status=INVALID_HANDLE;goto done;}
++    if(!range(w[4],8) || !range(w[7],16)) {status=0xc0000005u;goto done;}
++    if(w[5]>UINT32_MAX || (w[5]&~THREAD_ALL_ACCESS)) {status=ACCESS_DENIED;goto done;}
++    if(w[6] && (w[14]!=48 || w[15] || w[16] || w[17])) {status=INVALID_PARAMETER;goto done;}
++    if(w[18] || w[19])goto done; /* Security/QoS are not this process-local provider. */
++    if((w[12] && w[12]!=threads->process_id) || !w[13] || w[13]>UINT32_MAX ||
++        !(thread=wine_aros_thread_by_id(threads,w[13]))) {status=0xc000000bu;goto done;}
++    if(thread->references==UINT32_MAX) {status=NO_MEMORY;goto done;}
++    uint64_t handle=wine_aros_handle_add(threads->handles,WINE_AROS_THREAD,thread,release_handle);
++    if(!handle) {status=NO_MEMORY;goto done;}
++    ++thread->references;thread->access|=(uint32_t)w[5];put(packet+8,handle);status=0;
++done:put(packet,status);
++}
++
+ void wine_aros_thread_next_dispatch(struct wine_aros_threads *threads,uint64_t channel,unsigned char packet[256])
+ {
+     uint64_t op=get(packet),id=get(packet+8),protocol=get(packet+16);
+diff --git a/dlls/ntdll/aros/thread.h b/dlls/ntdll/aros/thread.h
+index 4b696c4e..8d062794 100644
+--- a/dlls/ntdll/aros/thread.h
++++ b/dlls/ntdll/aros/thread.h
+@@ -89,6 +89,10 @@ void wine_aros_thread_query_dispatch(struct wine_aros_threads *,uint64_t caller_
+  * thread handle or zero, word6 access, word7 attributes, word8 flags (zero).
+  * Threads are visited in creation order; each reply opens a new handle.
+  * Reply word0 status, word1 handle; STATUS_NO_MORE_ENTRIES ends the walk. */
++/* Protocol37 NtOpenThread: copied CLIENT_ID in words12/13; optional
++ * OBJECT_ATTRIBUTES length/root/name/flags in14..17. Current process only.
++ * Return word1 is an owned handle to the existing bound thread object. */
++void wine_aros_thread_open_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
+ void wine_aros_thread_next_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
+ void wine_aros_thread_terminate_dispatch(struct wine_aros_threads *,uint64_t caller_channel,unsigned char packet[256]);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -258,3 +258,23 @@ same close and enumeration lifetime as opened directories. HOST checks cover
 creation/collision, preserved file bytes, absent parents, rejected request shapes,
 handle exhaustion without mutation and duplicate-handle close ownership. Actual
 ARM64/x86 Windows creation evidence belongs to wincompat-aros.
+
+## Directory creation security in the single-user profile
+
+An absolute revision1 descriptor with no owner, group or SACL can be normalized
+when its DACL is equivalent to the profile's default full access for its current
+local user. Accepted revision2 ACLs contain only inheritable full-control grants
+to Builtin Users, Builtin Administrators, Creator Owner or Everyone, and include
+a full-control Users/Everyone grant. Both GENERIC_ALL and FILE_ALL_ACCESS are
+accepted. This does not infer Administrators membership or support impersonation.
+Deny ACEs, partial rights, other subjects, self-relative descriptors, missing
+applicable grants and malformed bounds are refused before directory creation.
+Descriptors requiring distinct access for multiple Windows users need an ACL
+provider; this normalization makes no such claim.
+
+The guest validates the descriptor in its own root, then uses the existing
+Native directory-creation operation. No descriptor pointer reaches Native and
+no ACL is silently discarded when it would restrict the supported local user.
+[The assembly execution check](../tools/test-directory-security.py) executes the
+same validator on an AArch64 Darwin host, including reordered grants and
+negative cases. Actual installer evidence belongs to wincompat-aros.

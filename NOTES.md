@@ -3,6 +3,22 @@
 
 # Journal
 
+## 2026-11-05 — Direct Battle.net setup and directory creation descriptors
+
+Queues178–184 carry the redirected device-control failure status, bounded page
+commit alignment, real current-process thread opens, layered software surfaces
+and placement, and representable directory-creation security. The actual official
+setup runs directly in a clean AROS/HVF profile with4096MiB; the former copied
+macOS-installed client is not its installation source. The real request for
+ProgramData/Battle.net contains an absolute DACL granting inheritable full
+control to Users, Administrators and Creator Owner. Its validated normalization
+allows the official setup to create that directory and Setup/bna_2/Logs in AROS.
+The assembly validator executes on the host; the desktop backend's existing
+sanitizer/layout checks pass with layered-placement failure-preservation cases.
+Delta replay and runtime scope are recorded in wincompat-aros. Installation,
+Windows networking and visible native alpha composition are not qualified.
+No upstream submission or push.
+
 ## 2026-11-05 — Public Windows FindFirstFile over real native entries
 
 Queue174 admits a genuine single-star all-files search and class63 extended

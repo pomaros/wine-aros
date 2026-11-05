@@ -221,8 +221,9 @@ exposure algorithm, but preserves pixels requiring repaint. Pending regions use
 window coordinates and are cropped to window/ancestor client bounds; a temporary
 small surface does not discard pending window pixels. NOREDRAW suppresses fresh
 exposure while retaining/cropping owned updates. Hiding a parent validates its
-newly hidden descendants. Custom pixel-format and layered surface placement are
-explicitly unsupported until their producers/composition semantics are supplied.
+newly hidden descendants. Layered software placement admits paint flag4 only on WS_EX_LAYERED windows,
+and retains it with the geometry transaction. Custom pixel-format placement
+remains unsupported.
 
 Native region update/validation APIs retain per-window paint ownership. The queue
 manager publishes QS_PAINT from the thread's actual pending window/internal-paint

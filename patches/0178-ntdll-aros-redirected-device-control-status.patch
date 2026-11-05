@@ -1,0 +1,49 @@
+From a9c6377b170f9af2eb000cafb3221dab8d2cd420 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 15:29:05 +0100
+Subject: [PATCH] Marshal device control failure status for redirected file
+ handles
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 9f020aa6..a764064e 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -108,6 +108,18 @@ __wine_aros_dispatcher:
+     mov x10, #1
+     add x11, sp, #224
+     stp x10, x11, [x20, #16]
++    /* Device controls on the regular/redirected handles supported by AROS
++     * complete synchronously with a real failure, never a console reply. */
++    cmp x8, #7 /* NtDeviceIoControlFile */
++    b.ne .Laros_not_device_control
++    cbz x4, 7f
++    adds x10, x4, #16
++    b.cs 7f
++    str x4, [sp, #48]
++    mov x10, #36
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_device_control:
+     /* The current thread's x86 context is already owned in its low TEB.
+      * Copy selected groups in the guest root; no native controller pointer
+      * dereference or foreign-thread access is involved. */
+@@ -1310,6 +1322,12 @@ __wine_aros_dispatcher:
+     b 4f
+ .Laros_not_unix_query_reply:
+ #endif
++    cmp x8, #7
++    b.ne .Laros_not_device_control_reply
++    ldr x12, [sp, #48]
++    stp x0, xzr, [x12] /* IO_STATUS_BLOCK: status plus zero information. */
++    b 4f
++.Laros_not_device_control_reply:
+     cmp x8, #0xd
+     b.eq .Laros_tls_reply
+     cmp x8, #0x2c
+-- 
+2.54.0 (Apple Git-157)
+

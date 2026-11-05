@@ -1,0 +1,49 @@
+From d36162271cea20b703d48a2b2fed3110740a724c Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 15:37:36 +0100
+Subject: [PATCH] Keep page commit alignment independent of reservation
+ granularity
+
+---
+ dlls/ntdll/aros/tests/virtual.c | 11 +++++++++++
+ dlls/ntdll/aros/virtual.c       |  2 +-
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/aros/tests/virtual.c b/dlls/ntdll/aros/tests/virtual.c
+index 0d94a003..0ac3ab43 100644
+--- a/dlls/ntdll/aros/tests/virtual.c
++++ b/dlls/ntdll/aros/tests/virtual.c
+@@ -242,6 +242,17 @@ static void constraint_tests(void)
+     uint64_t z[32]={3,0x18,2,0,UINT64_MAX,0x1000,UINT64_C(0x3ffffffff),0x2000,0x3000,4,0,0,0,PAGE};
+     wine_aros_vm_dispatch(&vm,(void *)z);assert(!z[0] && z[1]==START);
+     b=z[1];n=0;assert(!wine_aros_vm_free(&vm,&b,&n,0x8000));
++    /* WoW64 supplies a ZeroBits mask for commit as well as reserve. A
++     * page inside a reservation need not be allocation-granule aligned. */
++    uint64_t reserve_page[32]={3,0x18,2,0,UINT64_MAX,0x1000,UINT64_C(0x3ffffffff),0x2000,0x2000,4,0,0,0,65536};
++    wine_aros_vm_dispatch(&vm,(void *)reserve_page);assert(!reserve_page[0] && reserve_page[1]==START);
++    uint64_t commit_page[32]={3,0x18,2,0,UINT64_MAX,0x1000,UINT64_C(0x3ffffffff),0x2000,0x1000,4,0,0,START+PAGE,PAGE};
++    wine_aros_vm_dispatch(&vm,(void *)commit_page);
++    assert(!commit_page[0] && commit_page[1]==START+PAGE && commit_page[2]==PAGE && m.committed[1]);
++    uint64_t unaligned[32]={3,0x18,2,0,UINT64_MAX,0x1000,UINT64_C(0x3ffffffff),0x2000,0x1000,4,0,0,START+2*PAGE+1,1};
++    wine_aros_vm_dispatch(&vm,(void *)unaligned);
++    assert(!unaligned[0] && unaligned[1]==START+2*PAGE && unaligned[2]==PAGE && m.committed[2]);
++    b=START;n=0;assert(!wine_aros_vm_free(&vm,&b,&n,0x8000));
+     assert(wine_aros_vm_destroy(&vm) && !m.live);
+ }
+ static void top_down_tests(void)
+diff --git a/dlls/ntdll/aros/virtual.c b/dlls/ntdll/aros/virtual.c
+index 85da95bd..41c3891a 100644
+--- a/dlls/ntdll/aros/virtual.c
++++ b/dlls/ntdll/aros/virtual.c
+@@ -250,7 +250,7 @@ static uint32_t allocate_limited(struct wine_aros_vm *vm,uint64_t *base,uint64_t
+     if(!vm || !base || !size || base==size)return INVALID_PARAMETER;
+     if(low>high || (alignment && (alignment&(alignment-1))))return INVALID_PARAMETER;
+     if(alignment<GRANULE)alignment=GRANULE;
+-    if(*base && (*base<low || *base>high || (*base&(alignment-1)) || !*size || *size-1>high-*base))return CONFLICT;
++    if(*base && (*base<low || *base>high || ((type&MEM_RESERVE) && (*base&(alignment-1))) || !*size || *size-1>high-*base))return CONFLICT;
+     struct wine_aros_vm limited=*vm;
+     clip_window(&limited.begin,&limited.end,low,high,alignment);
+     if(limited.high_end)clip_window(&limited.high_begin,&limited.high_end,low,high,alignment);
+-- 
+2.54.0 (Apple Git-157)
+

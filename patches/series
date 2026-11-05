@@ -176,3 +176,10 @@
 0175-ntdll-aros-browser-image-capacity.patch
 0176-ntdll-aros-low-pool-image-placement.patch
 0177-ntdll-aros-copied-native-atom-names.patch
+0178-ntdll-aros-redirected-device-control-status.patch
+0179-ntdll-aros-bounded-page-commit-alignment.patch
+0180-ntdll-aros-open-existing-thread.patch
+0181-win32u-aros-layered-alpha-surfaces.patch
+0182-ntdll-aros-layered-placement-alpha.patch
+0183-ntdll-aros-layered-placement-regression.patch
+0184-ntdll-aros-equivalent-directory-security.patch

@@ -1,0 +1,211 @@
+From 54bc572ce92f6ef1051ac0b034af9cfbb93f039f Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 17:09:41 +0100
+Subject: [PATCH] ntdll: Admit equivalent full-control directory creation
+ descriptors
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S           | 141 ++++++++++++++++++++-
+ dlls/ntdll/aros/tests/directory-security.c |  33 +++++
+ 2 files changed, 171 insertions(+), 3 deletions(-)
+ create mode 100644 dlls/ntdll/aros/tests/directory-security.c
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 6a519834..f16f5d41 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -1155,10 +1155,26 @@ __wine_aros_dispatcher:
+     ldr w10, [x2]
+     cmp w10, #48
+     b.ne 10f
+-    ldr x10, [x2, #32]
+     ldr x11, [x2, #40]
+-    orr x10, x10, x11
+-    cbnz x10, 10f /* Security descriptors/QoS need a separate protocol. */
++    cbnz x11, 10f /* Security QoS is not represented by a local directory. */
++    ldr x10, [x2, #32]
++    cbz x10, .Laros_file_default_security
++    cmp x8, #0x55
++    b.ne 10f
++    ldr x11, [x20, #24]
++    cmp x11, #0x21
++    b.eq .Laros_file_directory_security
++    mov x12, #0x21
++    movk x12, #0x20, lsl #16
++    cmp x11, x12
++    b.ne 10f
++.Laros_file_directory_security:
++    stp x0, x3, [sp, #48]
++    mov x0, x10
++    bl __wine_aros_default_directory_sd
++    cbnz w0, 4f
++    ldr x0, [sp, #48]
++.Laros_file_default_security:
+     stp x0, x3, [sp, #48]
+     cmp x8, #0x3d
+     b.eq .Laros_path_output_saved
+@@ -3091,3 +3107,122 @@ __wine_aros_unix_call:
+     ldp x19, x20, [sp], #WCON_UNIX_FRAME
+     ret
+ #endif
++
++/* A default directory in the single-user prefix grants its current local user
++ * full access. Admit only absolute creation descriptors equivalent to that
++ * policy: no owner/group/SACL and an inheritable full-control Users/Everyone
++ * grant. Additional full-control Administrators/Creator-Owner grants cannot
++ * restrict that user. Denials, partial rights and other subjects are refused.
++ * Pure validation in the guest root; no untrusted pointer goes to Native. */
++.balign 4
++.global __wine_aros_default_directory_sd
++__wine_aros_default_directory_sd:
++    ldrb w9, [x0]
++    cmp w9, #1
++    b.ne .Laros_sd_refused
++    ldrb w9, [x0, #1]
++    cbnz w9, .Laros_sd_refused
++    ldrh w9, [x0, #2]
++    cmp w9, #4
++    b.ne .Laros_sd_refused
++    ldp x9, x10, [x0, #8]
++    orr x9, x9, x10
++    ldr x10, [x0, #24]
++    orr x9, x9, x10
++    cbnz x9, .Laros_sd_refused
++    ldr x0, [x0, #32]
++    cbz x0, .Laros_sd_refused
++    ldrh w9, [x0]
++    cmp w9, #2
++    b.ne .Laros_sd_refused
++    ldrh w12, [x0, #2]
++    cmp w12, #8
++    b.lo .Laros_sd_refused
++    cmp w12, #4096
++    b.hi .Laros_sd_refused
++    ldrh w13, [x0, #4]
++    cbz w13, .Laros_sd_refused
++    cmp w13, #128
++    b.hi .Laros_sd_refused
++    ldrh w9, [x0, #6]
++    cbnz w9, .Laros_sd_refused
++    adds x15, x0, x12
++    b.cs .Laros_sd_refused
++    add x14, x0, #8
++    mov w17, #0
++.Laros_sd_ace:
++    sub x9, x15, x14
++    cmp x9, #20
++    b.lo .Laros_sd_refused
++    ldrb w10, [x14]
++    cbnz w10, .Laros_sd_refused /* ACCESS_ALLOWED_ACE only */
++    ldrb w10, [x14, #1]
++    and w10, w10, #0xffffffef /* an inherited ACE has the same policy */
++    cmp w10, #3 /* OBJECT_INHERIT | CONTAINER_INHERIT; no INHERIT_ONLY */
++    b.ne .Laros_sd_refused
++    ldrh w12, [x14, #2]
++    cmp w12, w9
++    b.hi .Laros_sd_refused
++    ldr w10, [x14, #4]
++    mov w11, #0x10000000 /* GENERIC_ALL */
++    cmp w10, w11
++    b.eq .Laros_sd_access
++    mov w11, #0x01ff
++    movk w11, #0x001f, lsl #16 /* FILE_ALL_ACCESS */
++    cmp w10, w11
++    b.ne .Laros_sd_refused
++.Laros_sd_access:
++    ldrb w10, [x14, #8]
++    cmp w10, #1
++    b.ne .Laros_sd_refused
++    ldrb w10, [x14, #9]
++    cmp w10, #1
++    b.eq .Laros_sd_one_subauthority
++    cmp w10, #2
++    b.ne .Laros_sd_refused
++    cmp w12, #24
++    b.ne .Laros_sd_refused
++    ldrh w10, [x14, #10]
++    cbnz w10, .Laros_sd_refused
++    ldr w10, [x14, #12]
++    mov w11, #0x05000000 /* SECURITY_NT_AUTHORITY */
++    cmp w10, w11
++    b.ne .Laros_sd_refused
++    ldr w10, [x14, #16]
++    cmp w10, #32 /* SECURITY_BUILTIN_DOMAIN_RID */
++    b.ne .Laros_sd_refused
++    ldr w10, [x14, #20]
++    cmp w10, #544 /* Administrators does not imply membership */
++    b.eq .Laros_sd_next
++    cmp w10, #545 /* Builtin Users contains our local user */
++    b.ne .Laros_sd_refused
++    mov w17, #1
++    b .Laros_sd_next
++.Laros_sd_one_subauthority:
++    cmp w12, #20
++    b.ne .Laros_sd_refused
++    ldrh w10, [x14, #10]
++    cbnz w10, .Laros_sd_refused
++    ldr w10, [x14, #16]
++    cbnz w10, .Laros_sd_refused
++    ldr w10, [x14, #12]
++    mov w11, #0x03000000 /* Creator Owner */
++    cmp w10, w11
++    b.eq .Laros_sd_next
++    mov w11, #0x01000000 /* Everyone */
++    cmp w10, w11
++    b.ne .Laros_sd_refused
++    mov w17, #1
++.Laros_sd_next:
++    add x14, x14, x12
++    subs w13, w13, #1
++    b.ne .Laros_sd_ace
++    cmp x14, x15
++    b.ne .Laros_sd_refused
++    cbz w17, .Laros_sd_refused
++    mov w0, #0
++    ret
++.Laros_sd_refused:
++    mov w0, #0x00bb
++    movk w0, #0xc000, lsl #16
++    ret
+diff --git a/dlls/ntdll/aros/tests/directory-security.c b/dlls/ntdll/aros/tests/directory-security.c
+new file mode 100644
+index 00000000..8a347a0d
+--- /dev/null
++++ b/dlls/ntdll/aros/tests/directory-security.c
+@@ -0,0 +1,33 @@
++/* Copyright 2026 John Knipper
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include <stdint.h>
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++extern unsigned wcon_sd(void *);
++struct descriptor { unsigned char rev,sbz;uint16_t control;uint32_t padding;void *owner,*group,*sacl,*dacl; };
++static void put(unsigned char *p,uint32_t n){memcpy(p,&n,4);}
++static size_t ace(unsigned char *p,unsigned authority,unsigned rid,unsigned sub)
++{
++ unsigned n=sub==2?24:20;memset(p,0,n);p[1]=3;p[2]=n;put(p+4,0x10000000);p[8]=1;p[9]=sub;p[15]=authority;put(p+16,sub==2?32:rid);if(sub==2)put(p+20,rid);return n;
++}
++int main(void)
++{
++ unsigned char acl[256]={2,0,76,0,3,0,0,0},saved[256];struct descriptor sd={1,0,4,0,NULL,NULL,NULL,acl};
++ ace(acl+8,5,545,2);ace(acl+32,5,544,2);ace(acl+56,3,0,1);memcpy(saved,acl,256);
++ assert(!wcon_sd(&sd)&&!memcmp(saved,acl,256));
++ /* ACE order does not alter these full-control grants. */
++ ace(acl+8,5,544,2);ace(acl+32,5,545,2);assert(!wcon_sd(&sd));memcpy(acl,saved,256);
++ for(unsigned i=0;i<18;++i){memcpy(acl,saved,256);struct descriptor bad=sd;
++  switch(i){
++   case 0:bad.rev=2;break;case 1:bad.control=0x8004;break;case 2:bad.owner=&sd;break;case 3:bad.group=&sd;break;case 4:bad.sacl=&sd;break;case 5:bad.dacl=NULL;break;
++   case 6:acl[8]=1;break;case 7:acl[9]=11;break;case 8:acl[4]=4;break;case 9:acl[2]=7;break;case 10:acl[10]=255;break;case 11:put(acl+12,0x80000000);break;
++   case 12:acl[29]=3;break;case 13:acl[17]=3;break;case 14:acl[18]=1;break;case 15:acl[23]=4;break;case 16:acl[2]=77;break;case 17:put(acl+28,544);break;
++  }
++  assert(wcon_sd(&bad)==0xc00000bb);
++ }
++ memset(acl,0,256);acl[0]=2;acl[2]=28;acl[4]=1;ace(acl+8,1,0,1);assert(!wcon_sd(&sd));
++ acl[9]=0x13;assert(!wcon_sd(&sd)); /* inherited full-control Everyone */
++ put(acl+12,0x1f01ff);assert(!wcon_sd(&sd)); /* mapped FILE_ALL_ACCESS */
++ puts("PASS directory security: executed guest assembly, order-independent full grants, mapped rights, inherited grants, deny/partial/foreign/bounds refusals and unchanged input");
++}
+-- 
+2.54.0 (Apple Git-157)
+

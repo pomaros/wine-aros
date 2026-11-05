@@ -186,3 +186,12 @@ version1. The MIT coordinator preserves SWP_NOZORDER and implements supported
 front/back intents. Unsupported topmost/sibling ordering returns an error logged
 by the driver; geometry-only action3 remains unchanged. The source-built GUI
 cohort, runtime results and limitations live in wincompat-aros desktop evidence.
+
+## Layered software surfaces
+
+The user driver admits layered DIBs and converts their premultiplied BGRA color
+into straight-alpha BGRA for the native alpha surface. Wine's1bpp shape clips
+transparent pixels; global alpha is applied from the high byte of alpha_bits.
+Unsupported non-layered custom shapes remain refused. Presentation and native
+composition require separate integration evidence; producing the Windows DIB
+alone does not prove that it appears on the display.

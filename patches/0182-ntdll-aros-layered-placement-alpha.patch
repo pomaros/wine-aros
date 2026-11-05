@@ -1,0 +1,50 @@
+From 29ff2c0bb32b07dd05fbd7fa90c83acab7236f66 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 16:52:45 +0100
+Subject: [PATCH] ntdll: Admit layered placement and normalize constant surface
+ alpha
+
+---
+ dlls/ntdll/aros/server_desktop.c | 3 ++-
+ dlls/win32u/driver.c             | 4 ++--
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/aros/server_desktop.c b/dlls/ntdll/aros/server_desktop.c
+index 39152b19..11d2b61d 100644
+--- a/dlls/ntdll/aros/server_desktop.c
++++ b/dlls/ntdll/aros/server_desktop.c
+@@ -869,7 +869,8 @@ static uint32_t set_window_position(struct wine_aros_desktops *s,const unsigned
+     if(size<64 || size>112 || (size-64)%16)return INVALID;
+     struct wine_aros_root_window *w=known_window(s,get(req+20));if(!w)return 0xc0010578u;
+     uint32_t flags=(uint16_t)(req[12]|((uint16_t)req[13]<<8)),paint=(uint16_t)(req[14]|((uint16_t)req[15]<<8));
+-    if(paint&~1u || (w->paint_flags&6))return UNSUPPORTED; /* software-surface profile */
++    if(paint&~5u || (w->paint_flags&2))return UNSUPPORTED; /* software and layered surfaces; no pixel formats */
++    if((paint&4) && !(w->ex_style&0x80000u))return INVALID;
+     if(!get(req+16))return INVALID;
+     struct wine_aros_window_rect rects[5];rects[0]=decode_rect(req+28);rects[1]=decode_rect(req+44);
+     if(rects[0].right<rects[0].left || rects[0].bottom<rects[0].top)return INVALID;
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 2b5d67c5..7643f475 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1089,7 +1089,7 @@ static BOOL aros_surface_flush( struct window_surface *base, const RECT *rect, c
+             UINT alpha = base->alpha_mask ? src[3] : 255;
+             for (UINT c = 0; c < 3; ++c)
+                 dst[c] = base->alpha_mask && alpha ? min(255, (src[c] * 255 + alpha / 2) / alpha) : src[c];
+-            if (base->alpha_bits != (UINT)-1) alpha = (alpha * base->alpha_bits + 127) / 255;
++            if (base->alpha_bits != (UINT)-1) alpha = (alpha * (base->alpha_bits >> 24) + 127) / 255;
+             UINT sy = shape_bits && shape_info->bmiHeader.biHeight > 0 ? height - 1 - y : y;
+             if (shape_bits && !(((const BYTE *)shape_bits)[(SIZE_T)sy * shape_stride + x / 8] & (0x80 >> (x & 7)))) alpha = 0;
+             dst[3] = alpha;
+@@ -1225,7 +1225,7 @@ static void aros_UpdateLayeredWindow( HWND hwnd, BYTE alpha, UINT flags )
+     WND *win = get_win_ptr( hwnd );
+     if (!win || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return;
+     if (win->surface && win->surface->funcs == &aros_surface_funcs)
+-        window_surface_set_layered( win->surface, win->surface->color_key, alpha,
++        window_surface_set_layered( win->surface, win->surface->color_key, (UINT)alpha << 24,
+                                     (flags & ULW_ALPHA) ? 0xff000000 : 0 );
+     release_win_ptr( win );
+ }
+-- 
+2.54.0 (Apple Git-157)
+

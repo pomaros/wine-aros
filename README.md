@@ -38,6 +38,11 @@ Queue119 and the selected SDK also pass sent/queue sanitizer, layout and AROS-ob
 checks. Free interactive demo delivery and broader Windows/CPU compatibility
 remain separate from these scripted qualification profiles.
 
+The [directory-security execution check](tools/test-directory-security.py) runs
+the actual guest assembly validator on an AArch64 Darwin host. Its scope is the
+[documented single-user creation policy](docs/AROS-FILES.md#directory-creation-security-in-the-single-user-profile),
+not a general Windows ACL implementation or an installer qualification.
+
 ## Ownership
 
 - Wine host backend, loader, exception, server and desktop integration patches

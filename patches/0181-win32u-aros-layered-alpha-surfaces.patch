@@ -1,0 +1,106 @@
+From 28d482186e18fe4eed656898aec11e3b718fb097 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 16:44:55 +0100
+Subject: [PATCH] win32u: Present layered AROS surfaces with real alpha
+
+---
+ dlls/win32u/driver.c | 49 ++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 43 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index cf757957..2b5d67c5 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1067,18 +1067,44 @@ static BOOL aros_surface_flush( struct window_surface *base, const RECT *rect, c
+ {
+     struct aros_window_surface *surface = (void *)base;
+     RECT bounds = {0, 0, info->bmiHeader.biWidth, -info->bmiHeader.biHeight}, part;
+-    if (surface->clip_failed || shape_bits || info->bmiHeader.biBitCount != 32 ||
++    BYTE *converted = NULL;
++    const BYTE *source = bits;
++    BOOL ok = TRUE;
++    if (surface->clip_failed || info->bmiHeader.biBitCount != 32 ||
+         info->bmiHeader.biCompression != BI_RGB || bounds.right <= 0 || bounds.bottom <= 0 ||
+         bounds.right > 4096 || bounds.bottom > 4096 || !bits) return FALSE;
+     if (!intersect_rect( &bounds, &bounds, dirty )) return TRUE;
+-    if (!surface->clipped) return aros_surface_upload( surface, &bounds, bits, info->bmiHeader.biWidth * 4 );
+-    for (UINT i = 0; i < surface->clip_count; ++i)
++    if (shape_bits && !(get_window_long(base->hwnd, GWL_EXSTYLE) & WS_EX_LAYERED)) return FALSE;
++    if (base->alpha_mask || base->alpha_bits != (UINT)-1 || shape_bits)
++    {
++        UINT width = info->bmiHeader.biWidth, height = -info->bmiHeader.biHeight;
++        UINT shape_stride = shape_bits ? shape_info->bmiHeader.biSizeImage / abs(shape_info->bmiHeader.biHeight) : 0;
++        if (shape_bits && (shape_info->bmiHeader.biBitCount != 1 ||
++            shape_info->bmiHeader.biWidth != width || abs(shape_info->bmiHeader.biHeight) != height)) return FALSE;
++        if (!(converted = malloc( (SIZE_T)width * height * 4 ))) return FALSE;
++        for (UINT y = 0; y < height; ++y) for (UINT x = 0; x < width; ++x)
++        {
++            const BYTE *src = (const BYTE *)bits + ((SIZE_T)y * width + x) * 4;
++            BYTE *dst = converted + ((SIZE_T)y * width + x) * 4;
++            UINT alpha = base->alpha_mask ? src[3] : 255;
++            for (UINT c = 0; c < 3; ++c)
++                dst[c] = base->alpha_mask && alpha ? min(255, (src[c] * 255 + alpha / 2) / alpha) : src[c];
++            if (base->alpha_bits != (UINT)-1) alpha = (alpha * base->alpha_bits + 127) / 255;
++            UINT sy = shape_bits && shape_info->bmiHeader.biHeight > 0 ? height - 1 - y : y;
++            if (shape_bits && !(((const BYTE *)shape_bits)[(SIZE_T)sy * shape_stride + x / 8] & (0x80 >> (x & 7)))) alpha = 0;
++            dst[3] = alpha;
++        }
++        source = converted;
++    }
++    if (!surface->clipped) ok = aros_surface_upload( surface, &bounds, source, info->bmiHeader.biWidth * 4 );
++    else for (UINT i = 0; i < surface->clip_count; ++i)
+     {
+         part = surface->clips[i];OffsetRect( &part, -rect->left, -rect->top );
+         if (intersect_rect( &part, &part, &bounds ) &&
+-            !aros_surface_upload( surface, &part, bits, info->bmiHeader.biWidth * 4 )) return FALSE;
++            !aros_surface_upload( surface, &part, source, info->bmiHeader.biWidth * 4 )) { ok = FALSE;break; }
+     }
+-    return TRUE;
++    free( converted );
++    return ok;
+ }
+ static void aros_surface_destroy( struct window_surface *base )
+ {
+@@ -1098,7 +1124,7 @@ static BOOL aros_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *rect,
+     struct aros_window_surface *surface;
+     BITMAPINFO info = {0};
+     LONG width = rect->right - rect->left, height = rect->bottom - rect->top;
+-    if (layered || width <= 0 || height <= 0 || width > 4096 || height > 4096) return FALSE;
++    if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return FALSE;
+     if (previous && previous->funcs == &aros_surface_funcs && EqualRect( &previous->rect, rect )) return TRUE;
+     info.bmiHeader.biSize = sizeof(info.bmiHeader);info.bmiHeader.biWidth = width;
+     info.bmiHeader.biHeight = -height;info.bmiHeader.biPlanes = 1;info.bmiHeader.biBitCount = 32;
+@@ -1109,6 +1135,7 @@ static BOOL aros_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *rect,
+     {
+         window_surface_release( &surface->header );return FALSE;
+     }
++    if (layered) surface->header.alpha_mask = 0xff000000;
+     *out = &surface->header;
+     if (previous) window_surface_release( previous );
+     return TRUE;
+@@ -1193,12 +1220,22 @@ static BOOL aros_ProcessEvents( DWORD mask )
+     }
+     return drained;
+ }
++static void aros_UpdateLayeredWindow( HWND hwnd, BYTE alpha, UINT flags )
++{
++    WND *win = get_win_ptr( hwnd );
++    if (!win || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return;
++    if (win->surface && win->surface->funcs == &aros_surface_funcs)
++        window_surface_set_layered( win->surface, win->surface->color_key, alpha,
++                                    (flags & ULW_ALPHA) ? 0xff000000 : 0 );
++    release_win_ptr( win );
++}
+ extern UINT aros_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **funcs );
+ static const struct user_driver_funcs aros_user_driver =
+ {
+     .pVulkanInit = aros_VulkanInit,
+     .pCreateWindow = aros_CreateWindow,
+     .pCreateWindowSurface = aros_CreateWindowSurface,
++    .pUpdateLayeredWindow = aros_UpdateLayeredWindow,
+     .pDestroyWindow = aros_DestroyWindow,
+     .pWindowPosChanged = aros_WindowPosChanged,
+     .pProcessEvents = aros_ProcessEvents,
+-- 
+2.54.0 (Apple Git-157)
+
