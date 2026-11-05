@@ -31,6 +31,11 @@ x86 children now receive owned low TEB64/TEB32, CPU context and guarded stacks
 through the original controller. Two real x86 workers execute, synchronize and
 join through unmodified FEX in QEMU; mixed-bitness child processes remain pending.
 
+Each owned32-bit TEB initializes StaticUnicodeString to its own261-WCHAR
+StaticUnicodeBuffer, with zero length and522-byte capacity. Nonallocating
+ANSI filename/module conversions use this storage. Main and worker TEBs share
+the same bounded builder; no pointer references another thread's scratch area.
+
 Sort keys and all five normalization forms map their real pinned NLS files.
 The original bootstrap's WoW64 data arena keeps these snapshots below4GiB for
 both architectures. Native data pointers must survive32-bit thunk conversion.

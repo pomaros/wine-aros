@@ -3,6 +3,20 @@
 
 # Journal
 
+## 2026-11-05 — WoW64 ANSI module conversion scratch buffer
+
+Queue166/7cb4d1b0 initializes the per-thread32-bit StaticUnicodeString pointer
+and522-byte capacity. Native64 initialization was already present. The actual
+installer null call was independently captured after its dynamic lookup of
+TryEnterCriticalSection. Both exports exist; an unchanged Windows probe failed
+ANSI kernel32 lookup while Unicode succeeded (exit5007e). With the corrected
+TEB, that same PE resolves both module names and the kernel32-to-ntdll forwarder,
+calls the actual function recursively, balances cleanup and exits0 with44 stdout
+bytes independently reread and zero retained resources. HOST bounds/ABI checks
+and the full166-patch replay pass (tree9b788a0785af5abbb3e041a43ece2b309f12e4cb).
+Program evidence: wincompat-aros/docs/desktop/wow64-ansi-module-evidence.json.
+Actual installer progression, login/HTTPS and native M1 are separate gates.
+
 ## 2026-11-05 — Explicit WoW64 ntdll diagnostic layout
 
 Queue165/bf8cd4ba reserves ntdll Unix handle1 for the mapped32-bit DLL; native

@@ -1,0 +1,63 @@
+From 7cb4d1b058333ada40679fb7fe9274c806dee140 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 07:39:13 +0100
+Subject: [PATCH] ntdll: Initialize the WoW64 per-thread Unicode scratch buffer
+
+---
+ dlls/ntdll/aros/tests/wow64-teb-layout.c | 3 +++
+ dlls/ntdll/aros/tests/wow64-teb.c        | 3 +++
+ dlls/ntdll/aros/wow64_teb.c              | 3 +++
+ 3 files changed, 9 insertions(+)
+
+diff --git a/dlls/ntdll/aros/tests/wow64-teb-layout.c b/dlls/ntdll/aros/tests/wow64-teb-layout.c
+index e0bd821a..a492ce8e 100644
+--- a/dlls/ntdll/aros/tests/wow64-teb-layout.c
++++ b/dlls/ntdll/aros/tests/wow64-teb-layout.c
+@@ -12,6 +12,9 @@ FIELD(TEB32,Tib.StackLimit,8);FIELD(TEB32,Tib.Self,0x18);
+ FIELD(TEB32,ClientId,0x20);FIELD(TEB32,Peb,0x30);
+ FIELD(TEB32,ActivationContextStack,0x184);FIELD(TEB32,ActivationContextStackPointer,0x1a8);
+ FIELD(TEB32,GdiBatchCount,0xf70);FIELD(TEB32,WowTebOffset,0xfdc);
++FIELD(TEB32,StaticUnicodeString,0xbf8);FIELD(TEB32,StaticUnicodeBuffer,0xc00);
++FIELD(UNICODE_STRING32,MaximumLength,2);FIELD(UNICODE_STRING32,Buffer,4);
++_Static_assert(sizeof(((TEB32 *)0)->StaticUnicodeBuffer)==261*2,"TEB32 Unicode scratch capacity");
+ _Static_assert(sizeof(WOW64_CPURESERVED)==4,"CPU header");FIELD(WOW64_CPURESERVED,Machine,2);
+ _Static_assert(sizeof(WOW64_CONTEXT)==716,"context32 size");
+ FIELD(WOW64_CONTEXT,ContextFlags,0);FIELD(WOW64_CONTEXT,FloatSave.ControlWord,0x1c);
+diff --git a/dlls/ntdll/aros/tests/wow64-teb.c b/dlls/ntdll/aros/tests/wow64-teb.c
+index 5bf1b28a..d5a4d792 100644
+--- a/dlls/ntdll/aros/tests/wow64-teb.c
++++ b/dlls/ntdll/aros/tests/wow64-teb.c
+@@ -19,6 +19,8 @@ int main(void)
+     assert(get(b+0x2004,4)==s.stack_base && get(b+0x2008,4)==s.stack_limit);
+     assert(get(b+0x21a8,4)==s.teb+0x2184);
+     assert(get(b+0x2188,4)==s.teb+0x2188 && get(b+0x218c,4)==s.teb+0x2188);
++    assert(!get(b+0x2bf8,2) && get(b+0x2bfa,2)==522 && get(b+0x2bfc,4)==s.teb+0x2c00);
++    for(unsigned i=0;i<522;++i)assert(!b[0x2c00+i]);
+     assert(get(b+0x5000,2)==0 && get(b+0x5002,2)==0x14c);
+     const unsigned char *c=b+0x5004;
+     assert(get(c,4)==0x1003f && get(c+0xb8,4)==s.rtl_start);
+@@ -53,6 +55,7 @@ int main(void)
+     s.teb=0xfffe0000;s.stack_base=0xfffd0000;s.stack_limit=0xffed0000;
+     assert(wine_aros_wow64_teb_build(b,sizeof(u.bytes),&s));
+     assert(get(b+0x1488,8)==0xfffe5000 && get(b+0x5004+0xc4,4)==0xfffcfff0);
++    assert(get(b+0x2bfc,4)==0xfffe2c00 && get(b+0x2bfc,4)+get(b+0x2bfa,2)<UINT32_MAX);
+     puts("HOST_WOW64_TEB_BOUNDS_ALIAS_PASS_NOT_EXECUTED");
+     return 0;
+ }
+diff --git a/dlls/ntdll/aros/wow64_teb.c b/dlls/ntdll/aros/wow64_teb.c
+index 277d6878..8330272e 100644
+--- a/dlls/ntdll/aros/wow64_teb.c
++++ b/dlls/ntdll/aros/wow64_teb.c
+@@ -23,6 +23,9 @@ int wine_aros_wow64_teb_build(void *output,size_t capacity,const struct wine_aro
+     put(b+0x2004,s->stack_base,4);put(b+0x2008,s->stack_limit,4);
+     put(b+0x21a8,s->teb+0x2184,4);
+     put(b+0x2188,s->teb+0x2188,4);put(b+0x218c,s->teb+0x2188,4);
++    /* Match init_teb32: nonallocating ANSI filename conversions use this
++     * per-thread Unicode buffer, including GetModuleHandleA. */
++    put(b+0x2bfa,261*2,2);put(b+0x2bfc,s->teb+0x2c00,4);
+     put(b+0x1488,s->teb+0x5000,8);put(b+0x5000,0x14c0000,4);
+     unsigned char *c=b+0x5004;
+     put(c,0x1003f,4);put(c+0x1c,0x27f,4);put(c+0xcc,0x27f,2);
+-- 
+2.54.0 (Apple Git-157)
+
