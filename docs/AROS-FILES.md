@@ -200,14 +200,19 @@ normal process exit requires an empty read list before teardown.
 ## Copied directory enumeration
 
 NtQueryDirectoryFile0x35 uses protocol0x4449. Suboperation1 snapshots up to64KiB
-of FileDirectoryInformation1 or FileBothDirectoryInformation3 records from a
+of FileDirectoryInformation1, FileBothDirectoryInformation3 or
+FileIdExtdBothDirectoryInformation63 records from a
 real native iterator; no filesystem enumeration is synthesized. Only synchronous
-requests with NULL event/APC/context and NULL search expression are admitted.
+requests with NULL event/APC/context and either NULL search expression or an
+exact single-star all-files mask are admitted. Other patterns are refused; the
+backend never returns an unfiltered directory for an unsupported filter.
 Single-entry and restart flags are normalized BOOLEANs. File names are strict
 UTF8-to-UTF16 conversions, records have8-byte offsets, and provider metadata is
 serialized explicitly with zero padding. File sizes and allocation must fit a
 Windows signed64-bit LARGE_INTEGER. Unsupported timestamps and short names are
-zero; native iterator keys and pointers never cross the wire.
+zero; class63 also zeroes unavailable reparse tags and file IDs. Stable file-ID
+identity/open-by-ID are not provided. Native iterator keys and pointers never
+cross the wire.
 
 Each file object owns its cursor and pending entry, so duplicate handles share
 position. A snapshot retains that object until all copied bytes are collected,

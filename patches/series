@@ -172,3 +172,4 @@
 0171-ntdll-aros-empty-registry-class.patch
 0172-ntdll-aros-process-error-mode.patch
 0173-ntdll-aros-native-directory-creation.patch
+0174-ntdll-aros-find-first-directory-records.patch

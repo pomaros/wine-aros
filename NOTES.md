@@ -3,6 +3,25 @@
 
 # Journal
 
+## 2026-11-05 — Public Windows FindFirstFile over real native entries
+
+Queue174 admits a genuine single-star all-files search and class63 extended
+records, preserving real metadata/UTF16 names, streaming, EOF and close ownership.
+The public Windows x86 FindFirstFile/Ex, FindNextFile and FindClose gate passes
+under AROS/QEMU/FEX: file size/type, directory type, independent restart, EOF,
+missing parent and unsupported non-star filter,59 independently checked stdout
+bytes, exit0, no pending/pages. HOST three-chunk extended-record/Unicode checks,
+pinned layout assertions, AROS file-object compilation and full174-patch isolated
+index replay pass. Other masks and stable file-ID identity are not provided;
+unavailable file IDs/reparse/EA/short names are zero. No fake directory entries.
+
+Evidence: wincompat-aros/docs/desktop/find-first-evidence.json. Two earlier
+fixture/invocation failures are retained separately: incorrect C escapes and
+an extra newline in the console contract. They are not backend acceptance.
+An actual-client follow-up captures explorer.exe /desktop from Wine's desktop
+initializer; upstream explicitly permits its failure and falls back to native
+root creation, so this is not a demonstrated Battle.net child-process blocker.
+
 ## 2026-11-05 — Native create-new directories
 
 Queue173 provides real native directory creation with owned leases and preallocated
