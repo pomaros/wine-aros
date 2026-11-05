@@ -1,0 +1,84 @@
+From 6f9a794fc09ab27bf438b3365310dd55abccf7f5 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 08:10:08 +0100
+Subject: [PATCH] win32u: Initialize native RTL translations for the WoW64 PE
+ backend
+
+---
+ dlls/win32u/aros/guest_module.c | 29 +++++++++++++++++++++++++++++
+ dlls/win32u/class.c             |  4 ++++
+ dlls/win32u/win32u_private.h    |  3 +++
+ 3 files changed, 36 insertions(+)
+
+diff --git a/dlls/win32u/aros/guest_module.c b/dlls/win32u/aros/guest_module.c
+index d0320f2b..fb1ed992 100644
+--- a/dlls/win32u/aros/guest_module.c
++++ b/dlls/win32u/aros/guest_module.c
+@@ -21,6 +21,35 @@
+  * Win32u's actual init_user still runs from NtUserInitializeClientPfnArrays;
+  * loading the module does not manufacture initialized GUI state. */
+ ULONG_PTR zero_bits;
++
++static ULONG WINAPI init_native_nls( RTL_RUN_ONCE *once, void *param, void **context )
++{
++    static USHORT utf8[] = { 0, 65001 };
++    PEB *peb = NtCurrentTeb()->Peb;
++    NLSTABLEINFO info;
++
++    (void)once;
++    (void)param;
++    (void)context;
++    /* The32-bit locale initializer publishes these same immutable mappings
++     * to the native PEB. Native WoW64 loader startup bypasses locale_init;
++     * unlike Unix Win32u, this PE module calls native ntdll's RTL routines. */
++    if (!peb->UnicodeCaseTableData) return FALSE;
++    RtlInitNlsTables( peb->AnsiCodePageData ? peb->AnsiCodePageData : utf8,
++                      peb->OemCodePageData ? peb->OemCodePageData : utf8,
++                      peb->UnicodeCaseTableData, &info );
++    RtlResetRtlTranslations( &info );
++    return TRUE;
++}
++
++NTSTATUS wine_aros_guest_init_nls(void)
++{
++    static RTL_RUN_ONCE once = RTL_RUN_ONCE_INIT;
++
++    if (!NtCurrentTeb()->WowTebOffset) return STATUS_SUCCESS;
++    return RtlRunOnceExecuteOnce( &once, init_native_nls, NULL, NULL );
++}
++
+ BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,void *reserved)
+ {
+     (void)reserved;
+diff --git a/dlls/win32u/class.c b/dlls/win32u/class.c
+index dc1a42b3..7948e99d 100644
+--- a/dlls/win32u/class.c
++++ b/dlls/win32u/class.c
+@@ -267,6 +267,10 @@ NTSTATUS WINAPI NtUserInitializeClientPfnArrays( const ntuser_client_func_ptr *c
+ {
+     static pthread_once_t init_once = PTHREAD_ONCE_INIT;
+     UINT i;
++#ifdef WINE_AROS_GUEST
++    NTSTATUS status = wine_aros_guest_init_nls();
++    if (status) return status;
++#endif
+ 
+     for (i = 0; i < NTUSER_NB_PROCS; i++)
+     {
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 71b49760..b874d85d 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -32,6 +32,9 @@
+ #include "wine/debug.h"
+ #include "wine/server.h"
+ 
++#ifdef WINE_AROS_GUEST
++extern NTSTATUS wine_aros_guest_init_nls(void);
++#endif
+ 
+ /* clipboard.c */
+ extern void release_clipboard_owner( HWND hwnd );
+-- 
+2.54.0 (Apple Git-157)
+

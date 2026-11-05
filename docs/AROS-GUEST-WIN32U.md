@@ -3,6 +3,14 @@
 
 # Isolated guest Win32u build profile
 
+The WoW64 PE guest initializes native ntdll RTL translations once before USER
+initialization. The32-bit locale initializer publishes the actual case/ANSI/OEM
+NLS mappings to the native PEB; the guest uses RtlInitNlsTables and
+RtlResetRtlTranslations with those mappings. A real Unicode case table is
+required. Absent ANSI/OEM mappings select Wine's UTF8 table convention. Ordinary
+native64 loader initialization is retained. No ASCII-only replacement table is
+substituted for Unicode behavior.
+
 `WINE_AROS_GUEST` explicitly enables the Win32u implementation declarations in
 Windows PE code. It does not enable `WINE_UNIX_LIB` or its Unix CRT assumptions.
 Wine class/window/message/GDI logic can therefore retain Windows pointers in the

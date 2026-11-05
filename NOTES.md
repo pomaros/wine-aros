@@ -3,6 +3,22 @@
 
 # Journal
 
+## 2026-11-05 — Native WoW64 font case-table candidate
+
+Candidate167/6f9a794f initializes native RTL translations from the actual NLS
+mappings published by the32-bit locale initializer before PE Win32u USER init.
+Independent hardware-fault capture proves null-table reads in native
+RtlUpcaseUnicodeChar from find_cached_gdi_font. The symbol map was linked from
+the exact original DLL bytes. Candidate compiles/links and167 patches replay
+to f39ef881daaacc987ff3c5b429452fa14d7b59d5. Independent entry capture confirms
+the native uppercase/lowercase slots bind the real NLS mapping after correction.
+The public GDI probe moves beyond memory-DC creation, but no complete GDI/font
+pass is claimed: ordinary installed fonts require NtQueryDirectoryFile35,
+which the current backend lacks. The real synchronous8192-byte class3 request
+is captured; real DOS64-backed enumeration is next. See wincompat-aros
+docs/desktop/bnet-native-nls-diagnosis.json and font-directory-boundary.json.
+This candidate remains on its local work branch pending the runtime gates.
+
 ## 2026-11-05 — WoW64 ANSI module conversion scratch buffer
 
 Queue166/7cb4d1b0 initializes the per-thread32-bit StaticUnicodeString pointer
