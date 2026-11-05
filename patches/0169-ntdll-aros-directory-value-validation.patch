@@ -1,0 +1,43 @@
+From 56e678c3a4eed659cecfa360f1b0b292887b1352 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 08:58:16 +0100
+Subject: [PATCH] ntdll: Normalize directory flags and reject nonrepresentable
+ file sizes
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 4 ++++
+ dlls/ntdll/aros/file.c           | 1 +
+ 2 files changed, 5 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index fd527c48..0b57e2c4 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -2301,8 +2301,12 @@ __wine_aros_dispatcher:
+     stp x21,x22,[x20,#48]
+     ldr w10,[sp,#184]
+     ldrb w11,[sp,#192]
++    cmp w11,#0
++    cset w11,ne
+     stp x10,x11,[x20,#64]
+     ldrb w10,[sp,#208]
++    cmp w10,#0
++    cset w10,ne
+     str x10,[x20,#80]
+ .Laros_directory_request:
+     mov x0,x20
+diff --git a/dlls/ntdll/aros/file.c b/dlls/ntdll/aros/file.c
+index 4230aca3..7b53346a 100644
+--- a/dlls/ntdll/aros/file.c
++++ b/dlls/ntdll/aros/file.c
+@@ -202,6 +202,7 @@ static uint32_t directory_snapshot(struct wine_aros_files *f,struct wine_aros_fi
+             o->directory_started=1;
+             if(status==0x80000006u){o->directory_done=1;break;}
+             if(status)return status;
++            if(o->entry.size>INT64_MAX || o->entry.allocation>INT64_MAX)return 0xc0000095u;
+             o->directory_pending=1;
+         }
+         unsigned char name[512];size_t length;uint32_t status=directory_name(o->entry.name,name,&length);
+-- 
+2.54.0 (Apple Git-157)
+

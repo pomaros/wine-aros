@@ -165,7 +165,7 @@ cross-process Windows sharing enforcement.
 Font directory opens additionally admit GENERIC_READ|SYNCHRONIZE, share3/5
 and DIRECTORY|SYNCHRONOUS options with optional OPEN_FOR_BACKUP_INTENT.
 The native filesystem still performs actual lock/examine checks; backup intent
-does not bypass native access. This admits directories, not enumeration.
+does not bypass native access. Enumeration uses the separate copied directory protocol below.
 
 ## Path attributes
 
@@ -177,7 +177,7 @@ The existing bounded absolute C: namespace and UTF16/UTF8 validation apply.
 
 Optional query_attributes returns four64-bit timestamps and32-bit attributes;
 serialization clears padding and never copies native pointers. It retains no
-native handle. The AROS provider uses Lock/Examine/UnLock for directory, normal
+native handle. The AROS provider uses Lock/Examine64/UnLock for directory, normal
 and read-only attributes. The UTC volume profile converts DOS write time; missing
 creation/access/change metadata is zero. Actual Windows/native proof belongs to
 wincompat-aros; unsupported relative roots, long paths and full timestamp metadata
@@ -196,3 +196,42 @@ Initial EOF returns STATUS_END_OF_FILE. Provider failures retire the lease,
 with the guest reporting prior bytes alongside the failure. Foreign, reordered
 and replayed continuations are refused. Teardown releases canceled leases;
 normal process exit requires an empty read list before teardown.
+
+## Copied directory enumeration
+
+NtQueryDirectoryFile0x35 uses protocol0x4449. Suboperation1 snapshots up to64KiB
+of FileDirectoryInformation1 or FileBothDirectoryInformation3 records from a
+real native iterator; no filesystem enumeration is synthesized. Only synchronous
+requests with NULL event/APC/context and NULL search expression are admitted.
+Single-entry and restart flags are normalized BOOLEANs. File names are strict
+UTF8-to-UTF16 conversions, records have8-byte offsets, and provider metadata is
+serialized explicitly with zero padding. File sizes and allocation must fit a
+Windows signed64-bit LARGE_INTEGER. Unsupported timestamps and short names are
+zero; native iterator keys and pointers never cross the wire.
+
+Each file object owns its cursor and pending entry, so duplicate handles share
+position. A snapshot retains that object until all copied bytes are collected,
+including when every public handle is closed during the transfer. At most32
+transfers exist per controller, with one active transfer per directory object.
+Monotonic tokens, trusted channel and exact byte cursor bind suboperation2.
+Foreign, reordered or replayed requests are refused. Each reply copies at most
+128bytes; the guest marshaller validates bounds and updates the real IOSB.
+Normal process exit requires no outstanding directory transfers; teardown
+cancels leases. A first truncated entry reports BUFFER_OVERFLOW and retains the
+entry for retry. End of enumeration returns NO_MORE_FILES.
+
+The native provider owns a DOS lock and DOS_FIB, using dos64.library's Examine64
+and ExNext64. File EOF and block counts remain64-bit; allocation uses the real
+volume's bytes-per-block. dos64.library is a normal demand-loaded dependency,
+not an extra boot resident. Qualified boot-resident checks remain intact.
+
+NtQueryFullAttributesFile0xbe shares protocol4 copied-name validation with the
+basic metadata query. It returns the56-byte FILE_NETWORK_OPEN_INFORMATION:
+four timestamps, allocation, EOF, attributes and zero padding. Basic queries
+retain their40-byte layout. Both obtain metadata from the same native provider.
+
+`tools/test-directory.py` records sanitizer-backed HOST cursor/lease/stream and
+full-width metadata checks plus ARM64 assembly compilation. `tools/test-file.py`
+adds pinned Windows layouts and optional AROS-object compilation. These checks
+do not establish AROS runtime support. Genuine Windows directory/GDI integration
+and actual application results are recorded by wincompat-aros.

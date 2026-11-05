@@ -1,0 +1,142 @@
+From 213d9ab959759defe401788def9b8723dee7f004 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 09:09:52 +0100
+Subject: [PATCH] ntdll: Marshal full file attributes with native 64-bit
+ metadata
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 13 +++++++++++++
+ dlls/ntdll/aros/file.c           |  9 ++++++---
+ dlls/ntdll/aros/file.h           |  7 ++++++-
+ dlls/ntdll/aros/tests/file.c     |  8 ++++++++
+ 4 files changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 0b57e2c4..a7f04c48 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -1026,7 +1026,10 @@ __wine_aros_dispatcher:
+     b 6f
+ .Laros_not_file_position:
+     cmp x8, #0x3d /* NtQueryAttributesFile: attributes=x0, basic output=x1. */
++    b.eq .Laros_path_attributes
++    cmp x8, #0xbe /* NtQueryFullAttributesFile: same path, 56-byte output. */
+     b.ne .Laros_not_path_attributes
++.Laros_path_attributes:
+     cbz x1, 7f
+     mov x2, x0
+     b .Laros_file_name
+@@ -1060,7 +1063,10 @@ __wine_aros_dispatcher:
+     cbnz x10, 10f /* Security descriptors/QoS need a separate protocol. */
+     stp x0, x3, [sp, #48]
+     cmp x8, #0x3d
++    b.eq .Laros_path_output_saved
++    cmp x8, #0xbe
+     b.ne .Laros_file_name_output_saved
++.Laros_path_output_saved:
+     str x1, [sp, #48]
+ .Laros_file_name_output_saved:
+     ldr x10, [x2, #8]
+@@ -2171,7 +2177,10 @@ __wine_aros_dispatcher:
+     tbnz w0, #31, 4f
+     ldr x8, [sp, #64]
+     cmp x8, #0x3d
++    b.eq .Laros_path_attributes_reply
++    cmp x8, #0xbe
+     b.ne .Laros_not_path_attributes_reply
++.Laros_path_attributes_reply:
+     ldr x12, [sp, #48]
+     ldp x10, x11, [x20, #8]
+     stp x10, x11, [x12]
+@@ -2179,6 +2188,10 @@ __wine_aros_dispatcher:
+     stp x10, x11, [x12, #16]
+     ldr x10, [x20, #40]
+     str x10, [x12, #32]
++    cmp x8, #0xbe
++    b.ne 4f
++    ldp x10, x11, [x20, #48]
++    stp x10, x11, [x12, #40]
+     b 4f
+ .Laros_not_path_attributes_reply:
+     cmp x8, #0x33
+diff --git a/dlls/ntdll/aros/file.c b/dlls/ntdll/aros/file.c
+index 7b53346a..34f70ee2 100644
+--- a/dlls/ntdll/aros/file.c
++++ b/dlls/ntdll/aros/file.c
+@@ -263,16 +263,19 @@ void wine_aros_files_dispatch(struct wine_aros_files *files,uint64_t channel,uns
+     memcpy(name,packet+128,128);memset(packet,0,256);
+     if(!files || !files->handles || words[0]!=3)goto done;
+     if(words[1]==0x35 && words[2]==0x4449){directory_dispatch(files,channel,words,packet);return;}
+-    if(words[1]==0x3d && words[2]==4) {
++    if((words[1]==0x3d || words[1]==0xbe) && words[2]==4) {
+         char relative[257];struct wine_aros_file_basic info={0};
+-        if(!range(words[5],40)) {status=ACCESS_VIOLATION;goto done;}
++        if(!range(words[5],words[1]==0xbe?56:40)) {status=ACCESS_VIOLATION;goto done;}
+         if(words[12] || (words[13]&~UINT64_C(0x40)) || words[15]!=48 || !files->ops.query_attributes)goto done;
+         if((status=path(name,words[14],relative)))goto done;
+         status=files->ops.query_attributes(files->ops.opaque,relative,&info);
+         if(!status) {
+             put(packet+8,info.creation,8);put(packet+16,info.access,8);
+             put(packet+24,info.write,8);put(packet+32,info.change,8);
+-            put(packet+40,info.attributes,4);
++            if(words[1]==0xbe) {
++                if(info.size>INT64_MAX || info.allocation>INT64_MAX){status=0xc0000095u;goto done;}
++                put(packet+40,info.allocation,8);put(packet+48,info.size,8);put(packet+56,info.attributes,4);
++            } else put(packet+40,info.attributes,4);
+         }
+     } else if((words[1]==0x33 || words[1]==0x55) && words[2]==4) {
+         struct wine_aros_file *o;char relative[257];
+diff --git a/dlls/ntdll/aros/file.h b/dlls/ntdll/aros/file.h
+index 05fe3eca..95350b45 100644
+--- a/dlls/ntdll/aros/file.h
++++ b/dlls/ntdll/aros/file.h
+@@ -9,7 +9,7 @@
+  * rooted in the configured C: volume; no native pointer crosses the wire.
+  * Traversal/synchronize directory opens and synchronous read-only file opens
+  * are admitted. File callbacks are optional as a complete group. */
+-struct wine_aros_file_basic { uint64_t creation,access,write,change; uint32_t attributes; };
++struct wine_aros_file_basic { uint64_t creation,access,write,change; uint32_t attributes; uint64_t size,allocation; };
+ struct wine_aros_directory_entry {
+     struct wine_aros_file_basic basic;
+     uint64_t size,allocation;
+@@ -88,6 +88,11 @@ uint32_t wine_aros_file_read(struct wine_aros_file *,uint64_t offset,void *,size
+  * options0x60; read-only OPEN_EXISTING uses access0x80100080, share1,
+  * disposition1 with the same attributes/options. Write-only handles deny reads.
+  * Success reply words0..2=status,handle,provider-supplied create information.
++ * NtQueryFullAttributesFile(0xbe) uses the same protocol4 path shape as
++ * NtQueryAttributesFile(0x3d): words4/5=attributes/output, copied path fields
++ * words12..15. The provider supplies real 64-bit EOF/allocation. Success full
++ * reply bytes8..63=FILE_NETWORK_OPEN_INFORMATION (56bytes); basic reply
++ * bytes8..47=FILE_BASIC_INFORMATION. Reserved padding is zero.
+  * Protocol5 NtQueryVolumeInformationFile: original scalar args; successful
+  * reply word1=8, bytes16..23=FILE_FS_DEVICE_INFORMATION.
+  * Protocol15 NtReadFile/NtWriteFile: words4..11=x0..x7; word3=Key,
+diff --git a/dlls/ntdll/aros/tests/file.c b/dlls/ntdll/aros/tests/file.c
+index 20472fdd..f865032b 100644
+--- a/dlls/ntdll/aros/tests/file.c
++++ b/dlls/ntdll/aros/tests/file.c
+@@ -30,6 +30,7 @@ static uint32_t query_attributes(void *p,const char *name,struct wine_aros_file_
+     assert(snprintf(path,sizeof(path),"%s/%s",v->root,name)>0);
+     if(stat(path,&st))return errno==ENOENT?0xc0000034u:0xc0000022u;
+     info->creation=11;info->access=22;info->write=33;info->change=44;
++    info->size=UINT64_C(0x400000007);info->allocation=UINT64_C(0x400001000);
+     info->attributes=S_ISDIR(st.st_mode)?0x10:0x80;return 0;
+ }
+ static void request(uint64_t packet[32],const uint16_t *path,size_t units)
+@@ -110,6 +111,13 @@ int main(void)
+     request(packet,root,7);packet[1]=0x3d;packet[5]=0x3000;packet[14]=16;
+     ((unsigned char *)packet)[142]='q';wine_aros_files_dispatch(&files,0,(void *)packet);
+     assert(packet[0]==0xc0000034u && !packet[1] && !packet[5] && p.queries==2);
++    request(packet,root,7);packet[1]=0xbe;packet[5]=0x3000;
++    wine_aros_files_dispatch(&files,0,(void *)packet);
++    assert(!packet[0] && packet[1]==11 && packet[2]==22 && packet[3]==33 && packet[4]==44);
++    assert(packet[5]==UINT64_C(0x400001000) && packet[6]==UINT64_C(0x400000007) && packet[7]==0x10);
++    assert(p.queries==3 && p.opened==opened && p.closed==closed);
++    request(packet,root,7);packet[1]=0xbe;packet[5]=UINT64_MAX-55;
++    wine_aros_files_dispatch(&files,0,(void *)packet);assert(packet[0]==0xc0000005u && p.queries==3);
+     wine_aros_files_destroy(&files);assert(!handles.objects && p.opened==p.closed);
+     wine_aros_files_destroy(&files);assert(p.opened==p.closed);
+     assert(!rmdir(unicode));assert(!rmdir(p.root));
+-- 
+2.54.0 (Apple Git-157)
+

@@ -52,6 +52,8 @@ See [typed host helpers](docs/AROS-UNIXLIB.md) for the opt-in public-root transp
 
 See the [experimental WoW64 backend](docs/AROS-WOW64.md) for the32-bit process and mapping profile.
 
+The [directory/metadata HOST tool](tools/test-directory.py) checks copied streaming, lifetime, full-width metadata and ARM64 dispatch compilation; AROS runtime evidence belongs to wincompat-aros.
+
 See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [provenance](docs/PROVENANCE.md), [upstream defects fixed](docs/BUGS.md),
 [AROS NT transport](docs/AROS-DISPATCH.md),

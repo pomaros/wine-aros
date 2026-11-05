@@ -166,3 +166,6 @@
 0165-ntdll-aros-wow64-debug-write-layout.patch
 0166-ntdll-aros-wow64-unicode-scratch.patch
 0167-win32u-aros-wow64-native-nls.patch
+0168-ntdll-aros-directory-enumeration.patch
+0169-ntdll-aros-directory-value-validation.patch
+0170-ntdll-aros-full-file-attributes.patch
