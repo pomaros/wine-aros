@@ -175,3 +175,26 @@ only after the owned record is removed. Focusless keyboard removal and generic
 queue retirement do not increment it. This distinguishes invalidated HWND input
 from unexplained delivery loss; all hardware still obeys accepted/discarded
 accounting and zero pending ownership at process teardown.
+
+## Window and thread timers
+
+Queue164 admits set_win_timer126/kill_win_timer127 for WM_TIMER/WM_SYSTIMER.
+Timers belong to their window's same-process thread queue, or the calling queue
+for thread timers. Opaque IDs/callback values remain copied integers. Foreign
+process ownership refuses. The bounded store holds at most4096 timers; thread
+IDs are collision-checked in the Windows-compatible0x101..0x7fff interval.
+
+Native monotonic time determines readiness. The serialized coordinator calls
+wine_aros_queues_timers_poll before polling waits, publishing QS_TIMER and the
+existing real queue event. GetMessage selects timers after posted/hardware/paint
+messages and honors HWND/message filters. Non-removing peek retains the due
+state; removal advances to the next future period and coalesces missed periods.
+Kill/replacement and HWND/thread teardown retire readiness and owned storage.
+Clock/bounds errors refuse; shared-publication errors retain existing fail-stop
+rules. No kernel timer copy or new POSIX implementation is introduced.
+
+HOST tests cover deadlines, real waitable readiness, filters/peek/priority,
+coalescing, replacement, same-process window-owner routing, thread IDs, overflow,
+kill/stale/window/thread cleanup and refusal behavior. Actual x86 Windows window
+and thread timers pass the linked component gate. TIMERPROC callback execution,
+cross-process timers and native M1 qualification remain separate.
