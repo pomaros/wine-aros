@@ -1,0 +1,168 @@
+From 84ccd75224e6a09c491ed949b37209cd13e4e64f Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 01:53:38 +0100
+Subject: [PATCH] ntdll: report configured process architectures through the
+ AROS system service
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 33 ++++++++++++++++++++++++++++++++
+ dlls/ntdll/aros/system.c         | 23 ++++++++++++++++++++--
+ dlls/ntdll/aros/system.h         |  8 +++++++-
+ dlls/ntdll/aros/tests/system.c   | 26 +++++++++++++++++++++++++
+ 4 files changed, 87 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index c127876b..78641bd8 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -381,6 +381,30 @@ __wine_aros_dispatcher:
+     str x10, [x20, #16]
+     b 6f
+ .Laros_not_system:
++    cmp x8, #0xcb /* NtQuerySystemInformationEx: copied process handle input. */
++    b.ne .Laros_not_system_ex
++    stp x3, x5, [sp, #48]
++    uxtw x10, w0
++    str x10, [x20, #32]
++    str x3, [x20, #40]
++    uxtw x10, w4
++    str x10, [x20, #48]
++    str x5, [x20, #56]
++    uxtw x10, w2
++    str x10, [x20, #64]
++    str x1, [x20, #80]
++    cmp x10, #8
++    b.lo .Laros_system_ex_ready
++    cbz x1, .Laros_system_ex_ready
++    adds x10, x1, #8
++    b.cs 7f
++    ldr x10, [x1]
++    str x10, [x20, #72]
++.Laros_system_ex_ready:
++    mov x10, #7
++    str x10, [x20, #16]
++    b 6f
++.Laros_not_system_ex:
+     cmp x8, #0x60 /* NtSetValueKey: concatenate counted name and raw value bytes */
+     b.ne .Laros_not_value_set
+     uxtw x10, w2
+@@ -1477,6 +1501,15 @@ __wine_aros_dispatcher:
+     b.eq .Laros_system_reply
+     b 4f
+ .Laros_not_token_reply:
++    cmp x8, #0xcb
++    b.ne .Laros_system_reply_class
++    cbz w0, .Laros_system_reply
++    mov w10, #0xc0000000
++    movk w10, #0x23
++    cmp w0, w10
++    b.eq .Laros_system_reply
++    b 4f
++.Laros_system_reply_class:
+     cmp x8, #0x36
+     b.ne .Laros_not_system_reply
+     cbz w0, .Laros_system_reply
+diff --git a/dlls/ntdll/aros/system.c b/dlls/ntdll/aros/system.c
+index 0e67d6c3..a829bed6 100644
+--- a/dlls/ntdll/aros/system.c
++++ b/dlls/ntdll/aros/system.c
+@@ -40,12 +40,31 @@ int wine_aros_system_random(struct wine_aros_system *s,void *opaque,int (*read)(
+     s->random_opaque=opaque;s->random=read;return 1;
+ }
+ static int range(uint64_t p,uint64_t n) {return p && p<=UINT64_MAX-n;}
++int wine_aros_system_emulation(struct wine_aros_system *s,uint16_t machine)
++{
++    if(!s || !s->length || (machine && machine!=0x14c && machine!=0x8664))return 0;
++    s->emulated_machine=machine;return 1;
++}
+ void wine_aros_system_dispatch(const struct wine_aros_system *system,unsigned char packet[256])
+ {
+-    uint64_t h[8];for(unsigned i=0;i<8;++i)h[i]=get(packet+8*i);
++    uint64_t h[11];for(unsigned i=0;i<11;++i)h[i]=get(packet+8*i);
+     uint32_t status=0xc00000bbu;memset(packet,0,256);
+-    if(!system || !system->length || system->length>232 || h[0]!=3 || h[1]!=0x36 || h[2]!=7)goto done;
++    if(!system || !system->length || system->length>232 || h[0]!=3 || (h[1]!=0x36 && h[1]!=0xcb) || h[2]!=7)goto done;
+     if(h[6]>UINT32_MAX) {status=0xc000000du;goto done;}
++    if(h[1]==0xcb) {
++        if(h[4]!=181)goto done;
++        if(!h[10] || h[8]<8 || h[8]>UINT32_MAX || !range(h[10],8)) {status=0xc000000du;goto done;}
++        if(h[9] && h[9]!=UINT64_MAX) {status=0xc0000008u;goto done;}
++        if(h[7] && !range(h[7],4)) {status=0xc0000005u;goto done;}
++        size_t size=system->emulated_machine?12:8;
++        if(h[6]<size) {put(packet+8,size);status=0xc0000023u;goto done;}
++        if(!range(h[5],size) || (h[7] && h[5]<h[7]+4 && h[7]<h[5]+size)) {status=0xc0000005u;goto done;}
++        uint32_t native=0xaa64u|(7u<<16);
++        if(h[9] && (!system->emulated_machine || system->emulated_machine==0x8664))native|=1u<<19;
++        put32(packet+24,native);
++        if(system->emulated_machine)put32(packet+28,system->emulated_machine|(1u<<17)|(1u<<20)|(h[9]?1u<<19:0));
++        put(packet+8,size);put(packet+16,size);status=0;goto done;
++    }
+     if(h[4]==0) {
+         if(!system->basic_valid)goto done;
+         if(h[7] && !range(h[7],4)){status=0xc0000005u;goto done;}
+diff --git a/dlls/ntdll/aros/system.h b/dlls/ntdll/aros/system.h
+index 1f00de21..e7df9948 100644
+--- a/dlls/ntdll/aros/system.h
++++ b/dlls/ntdll/aros/system.h
+@@ -4,7 +4,10 @@
+ #define WINE_AROS_SYSTEM_H
+ #include <stddef.h>
+ #include <stdint.h>
+-struct wine_aros_system { size_t length; unsigned char version[232],basic[64]; unsigned basic_valid; void *random_opaque; int (*random)(void *,void *,size_t); };
++struct wine_aros_system { size_t length; unsigned char version[232],basic[64]; unsigned basic_valid; uint16_t emulated_machine; void *random_opaque; int (*random)(void *,void *,size_t); };
++/* Select the translator actually installed in this process profile; zero is
++ * native ARM64, 0x14c is x86 WoW64, 0x8664 is ARM64EC x64. */
++int wine_aros_system_emulation(struct wine_aros_system *,uint16_t);
+ /* Actual Wine version/build and native uname sysname/release. Four counted
+  * NUL-terminated strings, no truncation on initialization. Failure leaves the
+  * previous snapshot untouched. Provider strings must be stable native buffers. */
+@@ -18,6 +21,9 @@ int wine_aros_system_basic(struct wine_aros_system *,uint64_t memory_bytes,uint6
+ /* Native entropy provider; failure must never publish a partial buffer. */
+ int wine_aros_system_random(struct wine_aros_system *,void *,int (*)(void *,void *,size_t));
+ /* Protocol7 NtQuerySystemInformation: original x0..x3 in words4..7.
++ * NtQuerySystemInformationEx uses words4..10: class, output, output length,
++ * return-length pointer, input length, copied process handle, input pointer.
++ * Class181 reports ARM64 and only the configured translated architecture.
+  * Classes0 (exact64-byte basic info) and Wine1000 are implemented. Reply words0..2=status,required,copied;
+  * bytes24..255=output. Optional ULONG return length is copied in the guest.
+  * Short buffers receive a NUL-terminated prefix and INFO_LENGTH_MISMATCH,
+diff --git a/dlls/ntdll/aros/tests/system.c b/dlls/ntdll/aros/tests/system.c
+index 8b97a95b..0f4635e9 100644
+--- a/dlls/ntdll/aros/tests/system.c
++++ b/dlls/ntdll/aros/tests/system.c
+@@ -84,6 +84,32 @@ int main(void)
+         for(unsigned i=24;i<256;++i)assert(!((unsigned char *)packet)[i]);
+         entropy_fail=0;
+     }
++    assert(wine_aros_system_emulation(&system,0x14c));before=system;
++    assert(!wine_aros_system_emulation(&system,0x1c4) && !memcmp(&system,&before,sizeof(system)));
++    for(unsigned capacity=0;capacity<20;++capacity) {
++        uint64_t q[32]={3,0xcb,7,0,181,0x1000,capacity,0x2000,8,UINT64_MAX,0x3000};
++        wine_aros_system_dispatch(&system,(void *)q);
++        assert(q[1]==12);
++        if(capacity<12)assert(q[0]==0xc0000023u && !q[2]);
++        else {
++            assert(!q[0] && q[2]==12);
++            unsigned char *b=(void *)q;
++            assert((b[24]|b[25]<<8)==0xaa64 && b[26]==7 && !b[27]);
++            assert((b[28]|b[29]<<8)==0x14c && b[30]==26 && !b[31]);
++            assert(!q[4]); /* explicit zero terminator and trailing bytes */
++        }
++    }
++    for(unsigned test=0;test<8;++test) {
++        uint64_t q[32]={3,0xcb,7,0,181,0x1000,32,0x2000,8,UINT64_MAX,0x3000};
++        switch(test) {case 0:q[10]=0;break;case 1:q[8]=7;break;case 2:q[9]=4;break;
++            case 3:q[5]=0;break;case 4:q[7]=0x1001;break;case 5:q[4]=182;break;
++            case 6:q[10]=UINT64_MAX-1;break;case 7:q[6]=UINT64_MAX;break;}
++        wine_aros_system_dispatch(&system,(void *)q);assert(q[0] && !q[1] && !q[2]);
++    }
++    assert(wine_aros_system_emulation(&system,0));
++    uint64_t native[32]={3,0xcb,7,0,181,0x1000,32,0,8,UINT64_MAX,0x3000};
++    wine_aros_system_dispatch(&system,(void *)native);assert(!native[0] && native[1]==8 && native[2]==8);
++    assert(((unsigned char *)native)[26]==15);
+     puts("PASS Wine interrupt entropy: actual CPU-sized provider requests, capacity boundaries, fresh reads and failure-atomic refusal");
+     return 0;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

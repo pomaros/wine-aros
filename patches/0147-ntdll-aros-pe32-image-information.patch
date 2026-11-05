@@ -1,0 +1,89 @@
+From 8b51e2ab10a16f6cd8660ead5e6d56dabe8dbd6f Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 01:39:47 +0100
+Subject: [PATCH] ntdll: describe validated PE32 process image metadata for
+ AROS
+
+---
+ dlls/ntdll/aros/image_info.c       | 15 +++++++++------
+ dlls/ntdll/aros/image_info.h       |  2 +-
+ dlls/ntdll/aros/tests/image-info.c | 14 ++++++++++++++
+ 3 files changed, 24 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/ntdll/aros/image_info.c b/dlls/ntdll/aros/image_info.c
+index 0d8e567d..f9e6e754 100644
+--- a/dlls/ntdll/aros/image_info.c
++++ b/dlls/ntdll/aros/image_info.c
+@@ -14,22 +14,25 @@ int wine_aros_image_info_init(struct wine_aros_image_info *out,const void *file,
+     size_t at=(size_t)get(f+60,4);
+     if(at>size || size-at<24 || get(f+at,4)!=0x4550)return 0;
+     unsigned machine=(unsigned)get(f+at+4,2);
+-    if(machine!=0xaa64 && machine!=0x8664 && machine!=0xa641 && machine!=0xa64e)return 0;
+-    unsigned opt=(unsigned)get(f+at+20,2);if(opt<240 || opt>size-at-24)return 0;
++    if(machine!=0x14c && machine!=0xaa64 && machine!=0x8664 && machine!=0xa641 && machine!=0xa64e)return 0;
++    int pe32=machine==0x14c;
++    unsigned opt=(unsigned)get(f+at+20,2);if(opt<(pe32?224:240) || opt>size-at-24)return 0;
+     const unsigned char *o=f+at+24;
+-    if(get(o,2)!=0x20b || get(o+108,4)!=16 || get(o+32,4)<4096 || (get(o+32,4)&4095))return 0;
+-    if(get(o+224,4) || get(o+228,4))return 0; /* no CLR metadata support */
++    if(get(o,2)!=(pe32?0x10b:0x20b) || get(o+(pe32?92:108),4)!=16 || get(o+32,4)<4096 || (get(o+32,4)&4095))return 0;
++    unsigned directories=pe32?96:112;
++    if(get(o+directories+14*8,4) || get(o+directories+14*8+4,4))return 0; /* no CLR metadata support */
+     uint64_t entry=get(o+16,4),image_size=get(o+56,4);
+     if(!image_size || entry>=image_size || (base&65535) || !range(base,image_size))return 0;
++    if(pe32 && (base>=UINT64_C(0x100000000) || base+image_size>UINT64_C(0x100000000)))return 0;
+     unsigned char *b=staged.bytes;
+     put(b,base+entry,8); /* actual transfer address */
+-    put(b+16,get(o+72,8),8);put(b+24,get(o+80,8),8);
++    put(b+16,get(o+72,pe32?4:8),8);put(b+24,get(o+(pe32?76:80),pe32?4:8),8);
+     put(b+32,get(o+68,2),4);
+     put(b+36,get(o+50,2),2);put(b+38,get(o+48,2),2);
+     put(b+40,get(o+40,2),2);put(b+42,get(o+42,2),2);
+     put(b+44,get(f+at+22,2),2);put(b+46,get(o+70,2),2);put(b+48,get(f+at+4,2),2);
+     b[50]=!!(get(o+4,4) || entry);
+-    int reloc=get(o+152,4) && get(o+156,4) && !(get(f+at+22,2)&1);
++    int reloc=get(o+directories+5*8,4) && get(o+directories+5*8+4,4) && !(get(f+at+22,2)&1);
+     if((get(o+70,2)&0x40) && (reloc || b[50]))b[51]=4;
+     put(b+56,size,4);put(b+60,get(o+64,4),4);
+     staged.initialized=1;*out=staged;return 1;
+diff --git a/dlls/ntdll/aros/image_info.h b/dlls/ntdll/aros/image_info.h
+index 7b1e0740..ebfdc353 100644
+--- a/dlls/ntdll/aros/image_info.h
++++ b/dlls/ntdll/aros/image_info.h
+@@ -5,7 +5,7 @@
+ #include <stdint.h>
+ #include <stddef.h>
+ struct wine_aros_image_info { unsigned char bytes[64];unsigned initialized; };
+-/* Snapshot metadata from a native, already validated PE32+ ARM64/AMD64/EC/X file and its
++/* Snapshot metadata from an already validated PE32 I386 or PE32+ ARM64/AMD64/EC/X file and its
+  * actual published image base; retain the raw COFF machine tag. This does not validate sections or map/relocate
+  * a PE. Native managed/flat images are unsupported. Failure leaves out intact. */
+ int wine_aros_image_info_init(struct wine_aros_image_info *,const void *file,size_t,uint64_t base);
+diff --git a/dlls/ntdll/aros/tests/image-info.c b/dlls/ntdll/aros/tests/image-info.c
+index 64a54c65..6585a200 100644
+--- a/dlls/ntdll/aros/tests/image-info.c
++++ b/dlls/ntdll/aros/tests/image-info.c
+@@ -27,6 +27,20 @@ int main(void)
+     assert(!wine_aros_image_info_init(&info,pe,sizeof(pe),0x204000001));
+     put(o+16,0x5000,4);assert(!wine_aros_image_info_init(&info,pe,sizeof(pe),0x204000000));put(o+16,0x1000,4);
+     assert(!memcmp(&info,&saved,sizeof(info)));
++    /* PE32 headers have different stack and data-directory offsets, while
++     * the native SECTION_IMAGE_INFORMATION reply retains its 64-bit ABI. */
++    unsigned char image32[512];memcpy(image32,pe,sizeof(image32));
++    unsigned char *o32=image32+88;
++    put(image32+68,0x14c,2);put(image32+84,224,2);put(o32,0x10b,2);
++    memset(o32+72,0,240-72);put(o32+72,0x200000,4);put(o32+76,0x3000,4);put(o32+92,16,4);
++    struct wine_aros_image_info info32={0};
++    assert(wine_aros_image_info_init(&info32,image32,sizeof(image32),0x400000));
++    assert(get(info32.bytes,8)==0x401000 && get(info32.bytes+48,2)==0x14c);
++    assert(get(info32.bytes+16,8)==0x200000 && get(info32.bytes+24,8)==0x3000);
++    assert(!wine_aros_image_info_init(&info32,image32,sizeof(image32),UINT64_C(0x100000000)));
++    assert(!wine_aros_image_info_init(&info32,image32,311,0x400000));
++    put(o32+208,0x2000,4);assert(!wine_aros_image_info_init(&info32,image32,sizeof(image32),0x400000));
++    assert(get(info32.bytes,8)==0x401000);
+     puts("PASS image metadata: actual relocated base, all header fields, zero padding, bounded parsing and failure-atomic refusal");
+     for(unsigned size=0;size<100;++size) {
+         uint64_t p[32]={3,0x19,9,0,UINT64_MAX,37,0x1000,size,0x2000};
+-- 
+2.54.0 (Apple Git-157)
+

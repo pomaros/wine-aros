@@ -46,6 +46,8 @@ remain separate from these scripted qualification profiles.
 - Independent compatibility-process services belong in wincompat-aros.
 - Apple platform code belongs in the private native product.
 
+See the [experimental WoW64 backend](docs/AROS-WOW64.md) for the32-bit process and mapping profile.
+
 See [development](docs/DEVELOPMENT.md), [patch series](patches/series),
 [provenance](docs/PROVENANCE.md), [upstream defects fixed](docs/BUGS.md),
 [AROS NT transport](docs/AROS-DISPATCH.md),

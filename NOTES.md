@@ -3,6 +3,18 @@
 
 # Journal
 
+## 2026-11-05 — Experimental WoW64 metadata and low-address mapping
+
+Queue147–153 adds PE32 section metadata, normalized32-bit parameters, configured
+architecture/emulation queries, owned PEB32, bounded extended allocation, current
+thread x86 context groups and image-view ZeroBits validation. HOST component
+checks pass under sanitizers; the view suite includes low placements and high
+provider rollback. FEX is unmodified. The QEMU trace reaches the translated x86
+loader and opens SysWOW64/kernel32.dll; the prior profile refuses its nonzero
+ZeroBits map request. Windows application completion and Battle.net UI remain
+unqualified. Exact receipts live in wincompat-aros and Build/w-bnet-night.
+All work is local: John suspended publication for this run.
+
 ## 2026-11-01 — Queue119 passes complete source-built AROS runtime cohort
 
 The Native integration at wincompat-arosd98bdb6 executes against canonical core

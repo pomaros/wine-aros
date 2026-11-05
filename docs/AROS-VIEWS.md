@@ -5,8 +5,11 @@
 
 Patch0015 implements NtMapViewOfSection and NtUnmapViewOfSection for complete
 anonymous SEC_IMAGE snapshots in the current process. The admitted initial
-shape has no requested base, extent, offset, ZeroBits, CommitSize or allocation
-flags; ViewShare and PAGE_EXECUTE_READ select the loader path. Unsupported
+shape has no requested base, extent, offset, CommitSize or allocation flags;
+ViewShare and PAGE_EXECUTE_READ select the loader path. Image views accept
+ZeroBits counts1–21 or contiguous inclusive address masks of at least65535.
+The provider must return a complete image below that limit; a high placement
+is retired before copy or publication. Raw/shared data mappings reject ZeroBits. Unsupported
 shapes fail explicitly. This does not implement shared writable PE sections,
 copy-on-write, arbitrary fixed-address mappings or general mapped data files.
 

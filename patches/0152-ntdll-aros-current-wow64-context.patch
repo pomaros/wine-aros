@@ -1,0 +1,136 @@
+From 783c961d7e7881a91a511f524ef74ad87f8455ee Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 02:06:36 +0100
+Subject: [PATCH] ntdll: access current x86 context groups in the owned AROS
+ WoW64 TEB
+
+---
+ dlls/ntdll/aros/dispatch_arm64.S | 112 +++++++++++++++++++++++++++++++
+ 1 file changed, 112 insertions(+)
+
+diff --git a/dlls/ntdll/aros/dispatch_arm64.S b/dlls/ntdll/aros/dispatch_arm64.S
+index 80846fef..2f4b0f4f 100644
+--- a/dlls/ntdll/aros/dispatch_arm64.S
++++ b/dlls/ntdll/aros/dispatch_arm64.S
+@@ -106,6 +106,118 @@ __wine_aros_dispatcher:
+     mov x10, #1
+     add x11, sp, #224
+     stp x10, x11, [x20, #16]
++    /* The current thread's x86 context is already owned in its low TEB.
++     * Copy selected groups in the guest root; no native controller pointer
++     * dereference or foreign-thread access is involved. */
++    cmp x8, #0x25
++    b.eq .Laros_maybe_wow_context
++    cmp x8, #0xd
++    b.ne .Laros_not_wow_context
++.Laros_maybe_wow_context:
++    cmp w1, #29 /* ThreadWow64Context */
++    b.ne .Laros_not_wow_context
++    ldr w10, [x18, #0x180c]
++    cbz w10, .Laros_not_wow_context
++    cmn x0, #2 /* NtCurrentThread only. */
++    b.ne 10f
++    cmp w3, #716
++    b.lo .Laros_wow_context_short
++    cbz x2, 7f
++    tst x2, #3
++    b.ne 7f
++    adds x10, x2, #716
++    b.cs 7f
++    ldr w14, [x2]
++    mov w10, #0x3f
++    movk w10, #1, lsl #16
++    bic w10, w14, w10
++    cbnz w10, 10f
++    tbz w14, #16, 10f
++    ldr x11, [x18, #0x1488] /* WOW64_TLS_CPURESERVED */
++    cbz x11, 10f
++    ldrh w10, [x11, #2]
++    cmp w10, #0x14c
++    b.ne 10f
++    str xzr, [sp, #112]
++    cmp x8, #0x25
++    b.ne .Laros_wow_context_valid
++    cbz x4, .Laros_wow_context_valid
++    adds x10, x4, #4
++    b.cs 7f
++    add x12, x2, #716
++    cmp x4, x12
++    b.hs .Laros_wow_context_length
++    cmp x2, x10
++    b.lo 10f
++.Laros_wow_context_length:
++    str x4, [sp, #112]
++.Laros_wow_context_valid:
++    add x13, x11, #4 /* aligned I386_CONTEXT follows the four-byte header. */
++    cmp x8, #0xd
++    csel x12, x2, x13, eq
++    csel x17, x13, x2, eq
++    mov x19, sp
++    sub sp, sp, #736
++    mov x16, #0
++.Laros_wow_context_snapshot:
++    ldrb w10, [x12, x16]
++    strb w10, [sp, x16]
++    add x16, x16, #1
++    cmp x16, #716
++    b.lo .Laros_wow_context_snapshot
++    adr x15, .Laros_wow_context_groups
++    mov x4, #6
++.Laros_wow_context_group:
++    ldrh w10, [x15], #2
++    ldrh w0, [x15], #2
++    ldrh w3, [x15], #2
++    tst w14, w10
++    b.eq .Laros_wow_context_group_next
++    add x6, sp, x0
++    add x7, x17, x0
++    mov x5, #0
++.Laros_wow_context_group_copy:
++    ldrb w10, [x6, x5]
++    strb w10, [x7, x5]
++    add x5, x5, #1
++    cmp x5, x3
++    b.lo .Laros_wow_context_group_copy
++.Laros_wow_context_group_next:
++    subs x4, x4, #1
++    b.ne .Laros_wow_context_group
++    mov sp, x19
++    cmp x8, #0x25
++    b.eq .Laros_wow_context_get_done
++    ldr w10, [x17]
++    orr w10, w10, w14
++    str w10, [x17]
++    ldrh w10, [x11]
++    orr w10, w10, #1 /* reset emulator state on return to x86 */
++    strh w10, [x11]
++    b .Laros_wow_context_success
++.Laros_wow_context_get_done:
++    str w14, [x17]
++    ldr x12, [sp, #112]
++    cbz x12, .Laros_wow_context_success
++    mov w10, #716
++    str w10, [x12]
++.Laros_wow_context_success:
++    mov w0, #0
++    b 4f
++.Laros_wow_context_short:
++    mov w0, #0xc0000000
++    movk w0, #4
++    b 4f
++.balign 2
++.Laros_wow_context_groups:
++    .hword 1, 0xb4, 24 /* control */
++    .hword 2, 0x9c, 24 /* integer */
++    .hword 4, 0x8c, 16 /* segments */
++    .hword 8, 0x1c, 112 /* floating point */
++    .hword 16, 4, 24 /* debug registers */
++    .hword 32, 0xcc, 512 /* extended registers */
++.balign 4
++.Laros_not_wow_context:
+     cmp x8, #0x43 /* NtContinue: guest context and BOOLEAN test-alert */
+     b.ne .Laros_not_continue
+     cbz x0, 7f
+-- 
+2.54.0 (Apple Git-157)
+

@@ -145,3 +145,10 @@
 0144-ntdll-win32u-aros-arm64ec-transport.patch
 0145-win32u-winevulkan-aros-guest-vulkan-stack.patch
 0146-win32u-aros-vulkan-present.patch
+0147-ntdll-aros-pe32-image-information.patch
+0148-ntdll-aros-wow64-process-parameters.patch
+0149-ntdll-aros-process-architectures.patch
+0150-ntdll-aros-wow64-process-metadata.patch
+0151-ntdll-aros-wow64-allocation-constraints.patch
+0152-ntdll-aros-current-wow64-context.patch
+0153-ntdll-aros-wow64-image-view-constraints.patch

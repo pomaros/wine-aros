@@ -1,0 +1,145 @@
+From 2e5af0fb1494f9bfa6c6c4066b7e73e75c5e4035 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 01:41:34 +0100
+Subject: [PATCH] ntdll: serialize bounded WoW64 process parameters for AROS
+
+---
+ dlls/ntdll/aros/process.c              | 38 +++++++++++++++++++++++---
+ dlls/ntdll/aros/process.h              |  5 ++++
+ dlls/ntdll/aros/tests/process-layout.c |  6 ++++
+ dlls/ntdll/aros/tests/process.c        | 20 ++++++++++++++
+ 4 files changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/aros/process.c b/dlls/ntdll/aros/process.c
+index b326caed..f093aaa2 100644
+--- a/dlls/ntdll/aros/process.c
++++ b/dlls/ntdll/aros/process.c
+@@ -12,9 +12,9 @@ static void put(unsigned char *p, uint64_t value, unsigned bytes)
+ {
+     for (unsigned i=0;i<bytes;++i) p[i]=(unsigned char)(value>>(8*i));
+ }
+-static size_t measure(const struct wine_aros_process_params *in, size_t *strings_end)
++static size_t measure(const struct wine_aros_process_params *in, size_t *strings_end, unsigned header)
+ {
+-    size_t size=PARAMS_SIZE;
++    size_t size=header;
+     if (!in || !in->environment || in->environment_units<2 ||
+         in->environment_units>(UINT32_MAX-PARAMS_SIZE)/2) return 0;
+     for (unsigned i=0;i<WINE_AROS_PARAM_STRINGS;++i)
+@@ -35,12 +35,19 @@ static size_t measure(const struct wine_aros_process_params *in, size_t *strings
+ size_t wine_aros_params_size(const struct wine_aros_process_params *in)
+ {
+     size_t end;
+-    return measure(in,&end);
++    return measure(in,&end,PARAMS_SIZE);
++}
++size_t wine_aros_params32_size(const struct wine_aros_process_params *in)
++{
++    size_t end;
++    if(!in || in->console>UINT32_MAX || in->stdin_handle>UINT32_MAX ||
++       in->stdout_handle>UINT32_MAX || in->stderr_handle>UINT32_MAX)return 0;
++    return measure(in,&end,676);
+ }
+ size_t wine_aros_params_build(void *dst, size_t capacity, uint64_t base,
+                              const struct wine_aros_process_params *in)
+ {
+-    size_t end, size=measure(in,&end), cursor=PARAMS_SIZE;
++    size_t end, size=measure(in,&end,PARAMS_SIZE), cursor=PARAMS_SIZE;
+     unsigned char *buffer;
+     if (!size || !dst || capacity<size || !base || (base&7) || base>UINT64_MAX-size) return 0;
+     if (!(buffer=calloc(1,size))) return 0;
+@@ -65,3 +72,26 @@ size_t wine_aros_params_build(void *dst, size_t capacity, uint64_t base,
+     free(buffer);
+     return size;
+ }
++size_t wine_aros_params32_build(void *dst,size_t capacity,uint64_t base,
++                               const struct wine_aros_process_params *in)
++{
++    static const unsigned offsets[]={36,48,56,64,112,120,128,136};
++    size_t end,size=wine_aros_params32_size(in),cursor=676;
++    if(!size || !dst || capacity<size || !base || (base&7) ||
++       base>=UINT64_C(0x100000000) || size>UINT64_C(0x100000000)-base)return 0;
++    measure(in,&end,676);
++    unsigned char *buffer=calloc(1,size);if(!buffer)return 0;
++    put(buffer,end,4);put(buffer+4,end,4);put(buffer+8,1,4);
++    put(buffer+16,in->console,4);put(buffer+24,in->stdin_handle,4);
++    put(buffer+28,in->stdout_handle,4);put(buffer+32,in->stderr_handle,4);
++    for(unsigned i=0;i<WINE_AROS_PARAM_STRINGS;++i) {
++        const struct wine_aros_string *s=&in->strings[i];unsigned offset=offsets[i];
++        put(buffer+offset,s->length*2,2);put(buffer+offset+2,(s->length+1)*2,2);
++        put(buffer+offset+4,base+cursor,4);
++        for(size_t j=0;j<s->length;++j)put(buffer+cursor+j*2,s->text[j],2);
++        cursor+=aligned((s->length+1)*2);
++    }
++    put(buffer+72,base+end,4);put(buffer+656,in->environment_units*2,4);
++    for(size_t j=0;j<in->environment_units;++j)put(buffer+end+j*2,in->environment[j],2);
++    memcpy(dst,buffer,size);free(buffer);return size;
++}
+diff --git a/dlls/ntdll/aros/process.h b/dlls/ntdll/aros/process.h
+index 5b8c0498..88ab4d3b 100644
+--- a/dlls/ntdll/aros/process.h
++++ b/dlls/ntdll/aros/process.h
+@@ -24,6 +24,7 @@ struct wine_aros_process_params
+ };
+ /* Returns required byte count, or zero for invalid input. */
+ size_t wine_aros_params_size(const struct wine_aros_process_params *);
++size_t wine_aros_params32_size(const struct wine_aros_process_params *);
+ /* Serialize normalized Windows ARM64 parameters into native staging. Pointers
+  * in the result are numeric guest addresses relative to guest_base. Never
+  * dereferences guest memory. The controller must allocate via its NT VM ledger,
+@@ -34,4 +35,8 @@ size_t wine_aros_params_size(const struct wine_aros_process_params *);
+  * may alias dst. This does not allocate guest memory or initialize the PEB. */
+ size_t wine_aros_params_build(void *dst, size_t capacity, uint64_t guest_base,
+                              const struct wine_aros_process_params *);
++/* WoW64 counterpart: four-byte pointers and handles, bounded below 4GiB.
++ * Same ownership and failure-atomic contract as the native serializer. */
++size_t wine_aros_params32_build(void *,size_t,uint64_t,
++                               const struct wine_aros_process_params *);
+ #endif
+diff --git a/dlls/ntdll/aros/tests/process-layout.c b/dlls/ntdll/aros/tests/process-layout.c
+index cd704f22..7f431898 100644
+--- a/dlls/ntdll/aros/tests/process-layout.c
++++ b/dlls/ntdll/aros/tests/process-layout.c
+@@ -18,3 +18,9 @@ FIELD(ConsoleHandle,16); FIELD(hStdInput,32); FIELD(hStdOutput,40); FIELD(hStdEr
+ FIELD(CurrentDirectory.DosPath,56); FIELD(DllPath,80); FIELD(ImagePathName,96);
+ FIELD(CommandLine,112); FIELD(WindowTitle,176); FIELD(Desktop,192);
+ FIELD(ShellInfo,208); FIELD(RuntimeInfo,224); FIELD(Environment,128); FIELD(EnvironmentSize,1008);
++_Static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS32)==676,"WoW64 parameter size");
++#define FIELD32(name,offset) _Static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS32,name)==offset,"WoW64 " #name)
++FIELD32(ConsoleHandle,16);FIELD32(hStdInput,24);FIELD32(hStdOutput,28);FIELD32(hStdError,32);
++FIELD32(CurrentDirectory.DosPath,36);FIELD32(DllPath,48);FIELD32(ImagePathName,56);
++FIELD32(CommandLine,64);FIELD32(WindowTitle,112);FIELD32(Desktop,120);
++FIELD32(ShellInfo,128);FIELD32(RuntimeInfo,136);FIELD32(Environment,72);FIELD32(EnvironmentSize,656);
+diff --git a/dlls/ntdll/aros/tests/process.c b/dlls/ntdll/aros/tests/process.c
+index dd275ffb..4530a42f 100644
+--- a/dlls/ntdll/aros/tests/process.c
++++ b/dlls/ntdll/aros/tests/process.c
+@@ -72,5 +72,25 @@ int main(void)
+     assert(wine_aros_params_build(a,sizeof(a),base,&in)==size);
+     assert(!memcmp(a,before,size));
+     puts("PASS aliased native input and output staging");
++    in.environment=env;
++    size_t size32=wine_aros_params32_size(&in);assert(size32 && size32<size);
++    assert(wine_aros_params32_build(a,sizeof(a),0x10000000,&in)==size32);
++    assert(get(a+28,4)==0x14 && get(a+32,4)==0x18);
++    const unsigned fields32[]={36,48,56,64,112,120,128,136};
++    for(unsigned i=0;i<8;++i) {
++        uint64_t address=get(a+fields32[i]+4,4);size_t offset=(size_t)(address-0x10000000);
++        assert(address>=0x10000000+676 && offset+(in.strings[i].length+1)*2<=get(a,4));
++        assert(get(a+fields32[i],2)==in.strings[i].length*2);
++        for(size_t j=0;j<in.strings[i].length;++j)assert(get(a+offset+j*2,2)==in.strings[i].text[j]);
++    }
++    assert(get(a+72,4)==0x10000000+get(a,4) && get(a+656,4)==sizeof(env));
++    memcpy(before,a,sizeof(a));
++    assert(!wine_aros_params32_build(a,size32-1,0x10000000,&in));
++    assert(!wine_aros_params32_build(a,sizeof(a),UINT64_C(0x100000000),&in));
++    assert(!wine_aros_params32_build(a,sizeof(a),UINT64_C(0xfffffff8),&in));
++    in.stdout_handle=UINT64_C(0x100000014);
++    assert(!wine_aros_params32_size(&in));
++    assert(!wine_aros_params32_build(a,sizeof(a),0x10000000,&in));
++    assert(!memcmp(before,a,sizeof(a)));
+     return 0;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

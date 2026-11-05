@@ -1,0 +1,105 @@
+From c6eb2d848ac55485d4eea1608ea3b05007e7358c Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 02:30:37 +0100
+Subject: [PATCH] ntdll: Validate image view ZeroBits constraints for WoW64
+
+---
+ dlls/ntdll/aros/tests/view.c | 18 +++++++++++++++++-
+ dlls/ntdll/aros/view.c       | 17 ++++++++++++++---
+ 2 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/aros/tests/view.c b/dlls/ntdll/aros/tests/view.c
+index a0772d9e..ca9fab42 100644
+--- a/dlls/ntdll/aros/tests/view.c
++++ b/dlls/ntdll/aros/tests/view.c
+@@ -6,10 +6,11 @@
+ #include "../view.h"
+ struct native_view {unsigned char image[4096];};
+ static unsigned alive,published,release_fail,publish_fail,copy_fail;
++static uint64_t provider_base=UINT64_C(0x240000000);
+ static uint32_t begin_view(void *p,const void *b,size_t n,uint64_t *base,uint64_t *size,void **object)
+ {
+     (void)p;assert(n==512);struct native_view *v=calloc(1,sizeof(*v));assert(v);
+-    memcpy(v->image,b,n);*base=0x240000000;*size=4096;*object=v;++alive;return 0;
++    memcpy(v->image,b,n);*base=provider_base;*size=4096;*object=v;++alive;return 0;
+ }
+ static int copy_view(void *p,void *v,uint64_t offset,void *b,size_t n)
+ {(void)p;assert(offset+n<=4096);if(copy_fail)return 0;memcpy(b,((struct native_view *)v)->image+offset,n);return 1;}
+@@ -83,6 +84,21 @@ int main(void)
+     assert(wine_aros_files_init(&files,&ops,&handles));struct wine_aros_sections sections={.files=&files,.validate=validate};
+     struct wine_aros_views views={&sections,{NULL,begin_view,copy_view,publish_view,release_view,NULL,NULL,NULL},NULL,0,0};
+     uint64_t p[32],file=file_open(&files);create(p,file);wine_aros_sections_dispatch(&sections,(void *)p);assert(!p[0]);uint64_t section=p[1];
++    /* Check both count and mask forms, the inclusive upper bound, and
++     * provider rollback before publication when placement is too high. */
++    const struct {uint64_t bits,base;uint32_t status;} constraints[]={
++        {1,0x31000000,0x103},{0x7fffffff,0x7fff0000,0x103},
++        {1,0x80000000,0xc0000018u},{0xffff,0x10000,0xc0000018u},
++        {0x7ffffffe,0x31000000,0xc00000bbu},{22,0x31000000,0xc00000bbu},
++        {UINT64_MAX,0x240000000,0x103}};
++    for(unsigned i=0;i<sizeof(constraints)/sizeof(*constraints);++i) {
++        provider_base=constraints[i].base;map_request(p,section);p[7]=constraints[i].bits;
++        wine_aros_views_dispatch(&views,17,(void *)p);assert(p[0]==constraints[i].status);
++        if(p[0]==0x103)assert(p[1]==provider_base && p[2]==4096 && alive==1);
++        else assert(!p[1] && !p[2] && !alive);
++        assert(!published && wine_aros_views_destroy(&views) && !alive && !views.views);
++    }
++    provider_base=UINT64_C(0x240000000);
+     for(unsigned i=0;i<6;++i) {
+         map_request(p,section);switch(i) {case 0:p[5]=1;break;case 1:p[12]=65536;break;case 2:p[16]=0x40;break;case 3:p[10]=p[6];break;case 4:p[4]=file;break;case 5:p[11]=2;break;}
+         wine_aros_views_dispatch(&views,17,(void *)p);assert(p[0] && !p[1] && !alive);
+diff --git a/dlls/ntdll/aros/view.c b/dlls/ntdll/aros/view.c
+index 15fd4e54..d42bf4d0 100644
+--- a/dlls/ntdll/aros/view.c
++++ b/dlls/ntdll/aros/view.c
+@@ -68,15 +68,16 @@ void wine_aros_views_dispatch(struct wine_aros_views *s,uint64_t channel,unsigne
+     if(h[1]!=0x28 && h[1]!=0x9e && h[1]!=0x9b)goto done;
+     if(!h[3]) {
+         char name[32]={0};const struct wine_aros_section *section=NULL;int raw=0;
++        uint64_t highest=UINT64_MAX;
+         if(h[1]==0x28) {
+             if(h[5]!=UINT64_MAX) {status=0xc0000008u;goto done;}
+-            if(h[7] || h[8] || (h[11]!=1 && h[11]!=2) || h[12])goto done;
++            if(h[8] || (h[11]!=1 && h[11]!=2) || h[12])goto done;
+             if(!range(h[6],8) || !range(h[10],8) || (h[9] && !range(h[9],8))) {status=0xc0000005u;goto done;}
+             if(h[6]<h[10]+8 && h[10]<h[6]+8) {status=0xc000000du;goto done;}
+             section=wine_aros_section_get(s->sections,h[4]);
+             if(!section) {status=0xc0000008u;goto done;}
+             if(wine_aros_section_backing(section)) {
+-                if(!s->ops.begin_shared)goto done;
++                if(h[7] || !s->ops.begin_shared)goto done;
+                 if((h[15] && h[15]!=0x100000) || (h[16]!=2 && h[16]!=4))goto done;
+                 if((wine_aros_section_access(s->sections,h[4])&(h[16]==4?6:4))!=(h[16]==4?6:4)) {status=0xc0000022u;goto done;}
+                 uint64_t total=wine_aros_section_size(section);
+@@ -100,11 +101,16 @@ void wine_aros_views_dispatch(struct wine_aros_views *s,uint64_t channel,unsigne
+             if(h[15])goto done;
+             raw=wine_aros_section_raw(section);
+             if(raw) {
+-                if(!s->ops.begin_raw || h[13] || h[14] || h[16]!=2)goto done;
++                if(h[7] || !s->ops.begin_raw || h[13] || h[14] || h[16]!=2)goto done;
+                 if(!(wine_aros_section_access(s->sections,h[4])&4)){status=0xc0000022u;goto done;}
+             } else {
+                 if(h[11]!=1 || h[13] || h[14] || h[16]!=0x20)goto done;
+                 if((wine_aros_section_access(s->sections,h[4])&12)!=12) {status=0xc0000022u;goto done;}
++                if(h[7]) {
++                    if(h[7]<=21)highest=(UINT64_C(1)<<(32-h[7]))-1;
++                    else if(h[7]>=65535 && !(h[7]&(h[7]+1)))highest=h[7];
++                    else goto done;
++                }
+             }
+         } else {
+             if(!s->ops.begin_data || !s->lcid)goto done;
+@@ -140,6 +146,11 @@ void wine_aros_views_dispatch(struct wine_aros_views *s,uint64_t channel,unsigne
+         if(!v->native || !range(v->base,v->size) || !v->size || (v->base&65535) || (v->size&4095)) {
+             retire(s,&s->views);status=0xc0000001u;goto done;
+         }
++        /* A provider may choose a placement, but may not ignore ZeroBits.
++         * Reject before a single image byte is copied or published. */
++        if(v->base>highest || v->size-1>highest-v->base) {
++            retire(s,&s->views);status=0xc0000018u;goto done;
++        }
+         put(packet+8,v->base);put(packet+16,v->size);put(packet+24,v->token);status=0x103;
+     } else {
+         struct wine_aros_view **slot=&s->views;
+-- 
+2.54.0 (Apple Git-157)
+

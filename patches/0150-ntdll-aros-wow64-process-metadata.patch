@@ -1,0 +1,147 @@
+From 8121af26534281294b061762c07a0ad5778b4437 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 5 Nov 2026 01:56:10 +0100
+Subject: [PATCH] ntdll: provide owned WoW64 PEB and emulation address metadata
+ on AROS
+
+---
+ dlls/ntdll/aros/image_info.c       | 20 +++++++++++++++-----
+ dlls/ntdll/aros/image_info.h       |  4 +++-
+ dlls/ntdll/aros/system.c           | 10 +++++++---
+ dlls/ntdll/aros/system.h           |  2 +-
+ dlls/ntdll/aros/tests/image-info.c |  6 ++++++
+ dlls/ntdll/aros/tests/system.c     |  3 +++
+ 6 files changed, 35 insertions(+), 10 deletions(-)
+
+diff --git a/dlls/ntdll/aros/image_info.c b/dlls/ntdll/aros/image_info.c
+index f9e6e754..66900178 100644
+--- a/dlls/ntdll/aros/image_info.c
++++ b/dlls/ntdll/aros/image_info.c
+@@ -37,17 +37,27 @@ int wine_aros_image_info_init(struct wine_aros_image_info *out,const void *file,
+     put(b+56,size,4);put(b+60,get(o+64,4),4);
+     staged.initialized=1;*out=staged;return 1;
+ }
++int wine_aros_image_info_wow64(struct wine_aros_image_info *info,uint64_t peb)
++{
++    if(!info || !info->initialized || get(info->bytes+48,2)!=0x14c ||
++       !peb || (peb&4095) || peb>UINT64_C(0x100000000)-4096)return 0;
++    info->wow64_peb=peb;return 1;
++}
+ void wine_aros_image_info_dispatch(const struct wine_aros_image_info *image,unsigned char packet[256])
+ {
+     uint64_t h[9];for(unsigned i=0;i<9;++i)h[i]=get(packet+8*i,8);
+     uint32_t status=0xc00000bbu;memset(packet,0,256);
+-    if(!image || !image->initialized || h[0]!=3 || h[1]!=0x19 || h[2]!=9 || h[5]!=37)goto done;
++    if(!image || !image->initialized || h[0]!=3 || h[1]!=0x19 || h[2]!=9 || (h[5]!=37 && h[5]!=26))goto done;
++    unsigned size=h[5]==26?8:64;
+     if(h[4]!=UINT64_MAX) {status=0xc0000008u;goto done;}
+     if(h[7]>UINT32_MAX) {status=0xc000000du;goto done;}
+     if(h[8] && !range(h[8],4)) {status=0xc0000005u;goto done;}
+-    if(h[7]!=64) {put(packet+8,64,8);status=0xc0000004u;goto done;}
+-    if(!range(h[6],64)) {status=0xc0000005u;goto done;}
+-    if(h[8] && h[6]<h[8]+4 && h[8]<h[6]+64) {status=0xc000000du;goto done;}
+-    put(packet+8,64,8);put(packet+16,64,8);memcpy(packet+24,image->bytes,64);status=0;
++    if(h[7]!=size) {put(packet+8,size,8);status=0xc0000004u;goto done;}
++    if(!range(h[6],size)) {status=0xc0000005u;goto done;}
++    if(h[8] && h[6]<h[8]+4 && h[8]<h[6]+size) {status=0xc000000du;goto done;}
++    put(packet+8,size,8);put(packet+16,size,8);
++    if(h[5]==26)put(packet+24,image->wow64_peb,8);
++    else memcpy(packet+24,image->bytes,64);
++    status=0;
+ done:put(packet,status,8);
+ }
+diff --git a/dlls/ntdll/aros/image_info.h b/dlls/ntdll/aros/image_info.h
+index ebfdc353..e1bf787c 100644
+--- a/dlls/ntdll/aros/image_info.h
++++ b/dlls/ntdll/aros/image_info.h
+@@ -4,7 +4,9 @@
+ #define WINE_AROS_IMAGE_INFO_H
+ #include <stdint.h>
+ #include <stddef.h>
+-struct wine_aros_image_info { unsigned char bytes[64];unsigned initialized; };
++struct wine_aros_image_info { unsigned char bytes[64];unsigned initialized;uint64_t wow64_peb; };
++/* Bind an owned low PE32 process PEB; this only snapshots its guest address. */
++int wine_aros_image_info_wow64(struct wine_aros_image_info *,uint64_t);
+ /* Snapshot metadata from an already validated PE32 I386 or PE32+ ARM64/AMD64/EC/X file and its
+  * actual published image base; retain the raw COFF machine tag. This does not validate sections or map/relocate
+  * a PE. Native managed/flat images are unsupported. Failure leaves out intact. */
+diff --git a/dlls/ntdll/aros/system.c b/dlls/ntdll/aros/system.c
+index a829bed6..ea1adbeb 100644
+--- a/dlls/ntdll/aros/system.c
++++ b/dlls/ntdll/aros/system.c
+@@ -43,7 +43,7 @@ static int range(uint64_t p,uint64_t n) {return p && p<=UINT64_MAX-n;}
+ int wine_aros_system_emulation(struct wine_aros_system *s,uint16_t machine)
+ {
+     if(!s || !s->length || (machine && machine!=0x14c && machine!=0x8664))return 0;
+-    s->emulated_machine=machine;return 1;
++    s->emulated_machine=machine;s->emulated_maximum=machine==0x14c?UINT64_C(0x7ffeffff):0;return 1;
+ }
+ void wine_aros_system_dispatch(const struct wine_aros_system *system,unsigned char packet[256])
+ {
+@@ -65,13 +65,17 @@ void wine_aros_system_dispatch(const struct wine_aros_system *system,unsigned ch
+         if(system->emulated_machine)put32(packet+28,system->emulated_machine|(1u<<17)|(1u<<20)|(h[9]?1u<<19:0));
+         put(packet+8,size);put(packet+16,size);status=0;goto done;
+     }
+-    if(h[4]==0) {
++    if(h[4]==0 || h[4]==62) {
+         if(!system->basic_valid)goto done;
++        if(h[4]==62 && (system->emulated_machine!=0x14c || !system->emulated_maximum ||
++           system->emulated_maximum>UINT32_MAX))goto done;
+         if(h[7] && !range(h[7],4)){status=0xc0000005u;goto done;}
+         if(h[6]!=64){put(packet+8,64);status=0xc0000004u;goto done;}
+         if(!range(h[5],64)){status=0xc0000005u;goto done;}
+         if(h[7] && h[5]<h[7]+4 && h[7]<h[5]+64){status=0xc000000du;goto done;}
+-        put(packet+8,64);put(packet+16,64);memcpy(packet+24,system->basic,64);status=0;goto done;
++        put(packet+8,64);put(packet+16,64);memcpy(packet+24,system->basic,64);
++        if(h[4]==62)put(packet+24+40,system->emulated_maximum);
++        status=0;goto done;
+     }
+     if(h[4]==23) {
+         if(!system->basic_valid || !system->basic[56])goto done;
+diff --git a/dlls/ntdll/aros/system.h b/dlls/ntdll/aros/system.h
+index e7df9948..ad29c14e 100644
+--- a/dlls/ntdll/aros/system.h
++++ b/dlls/ntdll/aros/system.h
+@@ -4,7 +4,7 @@
+ #define WINE_AROS_SYSTEM_H
+ #include <stddef.h>
+ #include <stdint.h>
+-struct wine_aros_system { size_t length; unsigned char version[232],basic[64]; unsigned basic_valid; uint16_t emulated_machine; void *random_opaque; int (*random)(void *,void *,size_t); };
++struct wine_aros_system { size_t length; unsigned char version[232],basic[64]; unsigned basic_valid; uint16_t emulated_machine; uint64_t emulated_maximum; void *random_opaque; int (*random)(void *,void *,size_t); };
+ /* Select the translator actually installed in this process profile; zero is
+  * native ARM64, 0x14c is x86 WoW64, 0x8664 is ARM64EC x64. */
+ int wine_aros_system_emulation(struct wine_aros_system *,uint16_t);
+diff --git a/dlls/ntdll/aros/tests/image-info.c b/dlls/ntdll/aros/tests/image-info.c
+index 6585a200..a7e9da43 100644
+--- a/dlls/ntdll/aros/tests/image-info.c
++++ b/dlls/ntdll/aros/tests/image-info.c
+@@ -41,6 +41,12 @@ int main(void)
+     assert(!wine_aros_image_info_init(&info32,image32,311,0x400000));
+     put(o32+208,0x2000,4);assert(!wine_aros_image_info_init(&info32,image32,sizeof(image32),0x400000));
+     assert(get(info32.bytes,8)==0x401000);
++    assert(wine_aros_image_info_wow64(&info32,0x30101000));
++    assert(!wine_aros_image_info_wow64(&info32,UINT64_C(0x100000000)));
++    assert(!wine_aros_image_info_wow64(&info,0x30101000));
++    uint64_t wow[32]={3,0x19,9,0,UINT64_MAX,26,0x1000,8,0x2000};
++    wine_aros_image_info_dispatch(&info32,(void *)wow);
++    assert(!wow[0] && wow[1]==8 && wow[2]==8 && wow[3]==0x30101000 && !wow[4]);
+     puts("PASS image metadata: actual relocated base, all header fields, zero padding, bounded parsing and failure-atomic refusal");
+     for(unsigned size=0;size<100;++size) {
+         uint64_t p[32]={3,0x19,9,0,UINT64_MAX,37,0x1000,size,0x2000};
+diff --git a/dlls/ntdll/aros/tests/system.c b/dlls/ntdll/aros/tests/system.c
+index 0f4635e9..60a310d4 100644
+--- a/dlls/ntdll/aros/tests/system.c
++++ b/dlls/ntdll/aros/tests/system.c
+@@ -85,6 +85,9 @@ int main(void)
+         entropy_fail=0;
+     }
+     assert(wine_aros_system_emulation(&system,0x14c));before=system;
++    uint64_t emulated[32]={3,0x36,7,0,62,0x1000,64,0x2000};
++    wine_aros_system_dispatch(&system,(void *)emulated);
++    assert(!emulated[0] && emulated[1]==64 && emulated[2]==64 && emulated[8]==0x7ffeffff);
+     assert(!wine_aros_system_emulation(&system,0x1c4) && !memcmp(&system,&before,sizeof(system)));
+     for(unsigned capacity=0;capacity<20;++capacity) {
+         uint64_t q[32]={3,0xcb,7,0,181,0x1000,capacity,0x2000,8,UINT64_MAX,0x3000};
+-- 
+2.54.0 (Apple Git-157)
+
