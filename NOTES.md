@@ -25,7 +25,9 @@ run passes memory-cow and Agent-style HTTP IPC with exit0; services do not show
 the prototype's fatal exits. The isolated locked api36s VM now runs actual
 Battle.net via the relay: wrapper248, Agent HTTPready13447ms, client CreateProcess
 returns14132ms. Runner READY39144 limit3600s; job3 starts122787, client bound45min.
-Login remains pending. See docs/LINUX-SPAWN.md; no native M1 execution or general
+Actual CEF utility relay forks take6/8ms (storage/network), then exec correctly;
+initialization remains slower. The full dark client frame is visible afterwards,
+but no login form yet. Login remains pending. See docs/LINUX-SPAWN.md; no native M1 execution or general
 Linux fork-COW acceptance.
 
 ## 2026-11-05 — Direct Battle.net setup and directory creation descriptors
