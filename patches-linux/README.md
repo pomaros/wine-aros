@@ -57,3 +57,10 @@ The queue replays at5597fd05c1a2c3c70933bbdab02c1e8c8a0398a7 with tested
 ntdll sources equal; Build/w-wine-cow-build4/replay.txt. Larger host pages,
 pre-signal writes and independent guard/write-watch runtime tests remain outside
 this acceptance. No general Linux MAP_PRIVATE or fork COW claim.
+
+- 0004: opt-in process creation through a small exec relay, avoiding two eager
+  copies of the Wine application's address space. The borrowed-VM callback only
+  preserves required descriptors and execs; the relay detaches from its own
+  small image. No kernel fork COW claim. Source, deployment, mechanism/Windows
+  gates and the rejected posix_spawn variant are documented in
+  [LINUX-SPAWN.md](../docs/LINUX-SPAWN.md).

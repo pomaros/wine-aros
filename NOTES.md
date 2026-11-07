@@ -3,6 +3,31 @@
 
 # Journal
 
+## 2026-11-07 — Small process relay avoids copying the Wine client
+
+Linux patch0004 and tools/linux-spawn-relay.c add an explicit
+WINE_AROS_SPAWN_RELAY opt-in. argv/environment/fd preparation is done in the
+parent; a CLONE_VM|CLONE_VFORK callback only fcntls the child descriptors then
+execs. The freshly exec'd small relay forks to detach and launches the ordinary
+Wine loader, retaining architecture/preloader fallbacks, stdio/session/cwd and
+the Wine server socket handshake. No change to the generic kernel fork path.
+
+The first posix_spawn prototype failed Wine service startup: its signal resets
+modify musl transport's shared global actions array. That binary is retained
+as ntdll-posix-spawn-rejected.so; memory-cow alone passed but did not qualify it.
+The revised callback never resets those shared actions. Its ntdll SHA256 is
+3bb02622160b1119a8ba4f954a47e2774fe4c386b1ad72d75f33decc08647f24;
+source f5054ede, full queue replay6b93ed4385481436d43d45ec87c67a939756eae2.
+Five affected ntdll inputs equal the tested source. Build/w-wine-spawn-build1
+retains commands, identities, rejected/current Wine logs and mechanism evidence.
+Actual Linux relay cases pass261/170ms from a96MiB parent. Revised actual Wine
+run passes memory-cow and Agent-style HTTP IPC with exit0; services do not show
+the prototype's fatal exits. The isolated locked api36s VM now runs actual
+Battle.net via the relay: wrapper248, Agent HTTPready13447ms, client CreateProcess
+returns14132ms. Runner READY39144 limit3600s; job3 starts122787, client bound45min.
+Login remains pending. See docs/LINUX-SPAWN.md; no native M1 execution or general
+Linux fork-COW acceptance.
+
 ## 2026-11-05 — Direct Battle.net setup and directory creation descriptors
 
 Queues178–184 carry the redirected device-control failure status, bounded page

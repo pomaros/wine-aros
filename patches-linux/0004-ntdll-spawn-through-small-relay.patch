@@ -1,0 +1,207 @@
+From f5054edeffc9ca0c292afed1c626aca39769a85c Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 7 Nov 2026 04:30:33 +0100
+Subject: [PATCH] ntdll: Add an opt-in small relay for Linux process spawning.
+
+---
+ dlls/ntdll/unix/loader.c       | 133 +++++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/process.c      |  13 ++++
+ dlls/ntdll/unix/unix_private.h |   3 +
+ 3 files changed, 149 insertions(+)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index cb700dd8..c7ff544f 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -31,6 +31,9 @@
+ #include <stdio.h>
+ #include <signal.h>
+ #include <spawn.h>
++#ifdef __linux__
++# include <sched.h>
++#endif
+ #include <string.h>
+ #include <stdlib.h>
+ #include <sys/types.h>
+@@ -564,6 +567,136 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info
+ }
+ 
+ 
++/* The borrowed-VM child executes only async-signal-safe operations on data
++ * prepared by the parent. In particular it must not reset musl's emulated
++ * signal actions, which live in the shared address space on LinuxHost. */
++#ifdef __linux__
++struct relay_exec_args
++{
++    const char *path;
++    char **argv, **env;
++    int fds[4], error;
++};
++
++static int relay_exec_child(void *opaque)
++{
++    struct relay_exec_args *args = opaque;
++    unsigned n;
++    for (n = 0; n < ARRAY_SIZE(args->fds); ++n)
++    {
++        int fd = args->fds[n], flags;
++        if (fd == -1) continue;
++        if ((flags = fcntl(fd, F_GETFD)) == -1 || fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) == -1)
++        {
++            args->error = errno;
++            _exit(127);
++        }
++    }
++    execve(args->path, args->argv, args->env);
++    args->error = errno;
++    _exit(127);
++}
++#endif
++
++/* Prepare argv/environment before borrowing the VM; the freshly exec'd relay
++ * detaches through a fork of its own small image. */
++NTSTATUS spawn_wineloader_relay( char **argv, int socketfd, int input, int output,
++                                int directory, int detach, const char *debug,
++                                const struct pe_image_info *info )
++{
++#if defined(__linux__)
++    const char *relay = getenv( "WINE_AROS_SPAWN_RELAY" );
++    char **env, **args, *alternate;
++    char numbers[4][32], socket_env[64], reserve_env[80];
++    char noexec[] = "WINELOADERNOEXEC=1";
++    unsigned count, n, used = 0;
++    int ret = 0, status;
++    pid_t pid;
++    struct relay_exec_args child;
++    sigset_t mask, previous_mask;
++    void *stack;
++    WORD machine = info->machine;
++    ULONGLONG start = info->base, end = info->base + info->map_size;
++
++    if (!relay || !*relay) return STATUS_NOT_SUPPORTED;
++    if (info->wine_fakedll) start = end = 0;
++    if (info->image_flags & IMAGE_FLAGS_ComPlusNativeReady) machine = native_machine;
++    alternate = get_alternate_wineloader( machine );
++    for (count = 0; argv[count + 2]; ++count) {}
++    args = calloc( count + 9, sizeof(*args) );
++    for (n = 0; environ[n]; ++n) {}
++    env = calloc( n + 5, sizeof(*env) );
++    if (!args || !env) { free(args); free(env); free(alternate); return STATUS_NO_MEMORY; }
++    snprintf(numbers[0], sizeof(numbers[0]), "%d", detach);
++    snprintf(numbers[1], sizeof(numbers[1]), "%d", input);
++    snprintf(numbers[2], sizeof(numbers[2]), "%d", output);
++    snprintf(numbers[3], sizeof(numbers[3]), "%d", directory);
++    args[0] = (char *)relay;
++    for (n = 0; n < 4; ++n) args[n + 1] = numbers[n];
++#ifdef HAVE_WINE_PRELOADER
++    args[5] = (char *)"1";
++#else
++    args[5] = (char *)"0";
++#endif
++    args[6] = alternate ? alternate : (char *)"";
++    args[7] = (char *)wineloader;
++    for (n = 0; n < count; ++n) args[n + 8] = argv[n + 2];
++    snprintf(socket_env, sizeof(socket_env), "WINESERVERSOCKET=%u", socketfd);
++    snprintf(reserve_env, sizeof(reserve_env), "WINEPRELOADRESERVE=%x%08x-%x%08x",
++             (UINT)(start >> 32), (UINT)start, (UINT)(end >> 32), (UINT)end);
++    for (n = 0; environ[n]; ++n)
++    {
++        const char *e = environ[n];
++        if (!strncmp(e, "WINESERVERSOCKET=", 17) || !strncmp(e, "WINEPRELOADRESERVE=", 19) ||
++            !strncmp(e, "WINELOADERNOEXEC=", 17) || (debug && !strncmp(e, "WINEDEBUG=", 10))) continue;
++        env[used++] = environ[n];
++    }
++    env[used++] = socket_env;
++    env[used++] = reserve_env;
++    env[used++] = noexec;
++    if (debug) env[used++] = (char *)debug;
++    child.path = relay;
++    child.argv = args;
++    child.env = env;
++    child.fds[0] = socketfd;
++    child.fds[1] = input;
++    child.fds[2] = output;
++    child.fds[3] = directory;
++    child.error = 0;
++    stack = malloc(65536);
++    if (!stack) ret = ENOMEM;
++    else
++    {
++        sigfillset(&mask);
++        if (sigprocmask(SIG_BLOCK, &mask, &previous_mask)) ret = errno;
++        else
++        {
++            pid = clone(relay_exec_child, (char *)stack + 65536,
++                        CLONE_VM | CLONE_VFORK | SIGCHLD, &child);
++            ret = pid == -1 ? errno : child.error;
++            /* Reap an exec failure as well as the successfully exec'd relay. */
++            if (pid != -1 && ret)
++                while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
++            sigprocmask(SIG_SETMASK, &previous_mask, NULL);
++        }
++        free(stack);
++    }
++    if (!ret)
++    {
++        pid_t waited;
++        do waited = waitpid(pid, &status, 0); while (waited == -1 && errno == EINTR);
++        if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status)) ret = EIO;
++    }
++    free(env);
++    free(args);
++    free(alternate);
++    return ret ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
++#else
++    return STATUS_NOT_SUPPORTED;
++#endif
++}
++
++
+ /***********************************************************************
+  *           exec_wineserver
+  *
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 4c2e7eba..baff1422 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -416,6 +416,18 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
+         isatty(1) && is_unix_console_handle( params->hStdOutput ))
+         stdout_fd = 1;
+ 
++    if (getenv( "WINE_AROS_SPAWN_RELAY" ) && *getenv( "WINE_AROS_SPAWN_RELAY" ))
++    {
++        int detach = (peb->ProcessParameters && params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
++                     params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
++                     params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW || params->ConsoleHandle == NULL;
++        argv = build_argv( &params->CommandLine, 2 );
++        status = argv ? spawn_wineloader_relay(argv, socketfd, stdin_fd, stdout_fd,
++                                               unixdir, detach, winedebug, pe_info) : STATUS_NO_MEMORY;
++        free(argv);
++        goto done;
++    }
++
+     if (!(pid = fork()))  /* child */
+     {
+         if (!(pid = fork()))  /* grandchild */
+@@ -458,6 +470,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
+     }
+     else status = STATUS_NO_MEMORY;
+ 
++done:
+     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
+     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
+     return status;
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 3aa8a8ac..c8437a4f 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -210,6 +210,9 @@ extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_
+                                   const RTL_USER_PROCESS_PARAMETERS *params,
+                                   const struct pe_image_info *pe_info, DWORD *info_size );
+ extern char *get_alternate_wineloader( WORD machine );
++extern NTSTATUS spawn_wineloader_relay( char **argv, int socketfd, int input, int output,
++                                        int directory, int detach, const char *debug,
++                                        const struct pe_image_info *info );
+ extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info );
+ extern NTSTATUS load_builtin( const struct pe_image_info *image_info, UNICODE_STRING *nt_name,
+                               ANSI_STRING *exp_name, USHORT machine, SECTION_IMAGE_INFORMATION *info,
