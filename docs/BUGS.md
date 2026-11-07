@@ -15,6 +15,7 @@ fixed the defect.
 | ID | Defect | Fixed by | Present upstream |
 |---|---|---|---|
 | WINE-1 | ARM64EC x87 control word is 0 after an exception resume | [0126](../patches/0126-ntdll-arm64ec-default-x87-control-word.patch) | yes, master 2528aff2 (2026-10-30) |
+| WINE-2 | First writes leave WRITECOPY protection metadata unchanged | [Linux0002](../patches-linux/0002-ntdll-track-first-write-copy-faults.patch) | reproduced at pinned11.0 db11d0fe; later upstream not checked |
 
 ## WINE-1: ARM64EC x87 control word is 0 after an exception resume
 
@@ -39,3 +40,23 @@ reads 0. Found by the wincompat-aros W-CPU workload.
 Fix: set `AMD64_ControlWord = 0x27f` in `context_arm_to_x64()`, matching
 `capture_context()`. A complete fix would preserve the emulator's actual x87
 control word across the round trip; the ARM64 context cannot carry it.
+
+## WINE-2: first writes retain WRITECOPY metadata
+
+Wine11.0 get_unix_prot grants native write permission for VPROT_WRITECOPY,
+so no fault records the transition to a private writable Windows page.
+VirtualQuery and VirtualProtect's old-protection result remain8 instead of4
+after a write (80 instead of40 for executable copy views). The pinned
+kernel32 virtual tests document these transitions with todo_wine checks.
+A standalone PE32 reproduces both image and file-view cases under LinuxHost.
+
+Blizzard CEF108's V8 flags-freezing helper successfully makes its flags page
+readonly, then checks that old protection equals PAGE_READWRITE. Both standalone
+renderers trap at libcef RVA016d00e1 on that check. The small memory fixture
+reproduces the incorrect metadata without CEF.
+
+Linux0002 tracks first writes after signal setup on4KiB hosts. Actual focused
+AROS tests now pass; [queue notes](../patches-linux/README.md) record binaries,
+evidence and limits. Persistent dirty history after reprotection and larger
+host pages remain unimplemented. No claim of full COW semantics or Battle.net
+login acceptance follows from this bounded fix.

@@ -1,0 +1,146 @@
+From a2b325f98806e801470bb24aff62da9ea54e1d47 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sat, 7 Nov 2026 01:40:14 +0100
+Subject: [PATCH] ntdll: Track first writes to write-copy pages after signal
+ setup.
+
+On hosts with Windows-sized pages, remove native write permission until the first write fault. Change page metadata to writable only after mprotect succeeds; keep executable-write exceptions and handle concurrent pending faults. Arm initial views after signal initialization because native ntdll is modified during early loader startup.
+
+The focused PE32 test passes on LinuxHost/AROS api36s for image and file views, adjacent untouched pages, executable copy views, repeated writes and private byte isolation. This does not implement persistent dirty history across protection changes or subpage tracking on larger-page hosts.
+---
+ dlls/ntdll/unix/server.c       |  1 +
+ dlls/ntdll/unix/unix_private.h |  1 +
+ dlls/ntdll/unix/virtual.c      | 65 ++++++++++++++++++++++++++++++++--
+ 3 files changed, 64 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 258a959d..cf8917f9 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1765,6 +1765,7 @@ void server_init_process_done(void)
+     SERVER_END_REQ;
+ 
+     assert( !status );
++    virtual_init_writecopy();
+     signal_start_thread( main_image_info.TransferAddress, peb, suspend, NtCurrentTeb() );
+ }
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 3932b175..3aa8a8ac 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -275,6 +275,7 @@ extern NTSTATUS system_time_precise( void *args );
+ extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );
+ extern void *anon_mmap_alloc( size_t size, int prot );
+ extern void virtual_init(void);
++extern void virtual_init_writecopy(void);
+ extern ULONG_PTR get_system_affinity_mask(void);
+ extern void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 );
+ extern NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size,
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 2f619a24..3d8681c3 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -122,6 +122,7 @@ struct builtin_module
+ };
+ 
+ static struct list builtin_modules = LIST_INIT( builtin_modules );
++static BOOL track_writecopy;
+ 
+ struct file_view
+ {
+@@ -1357,7 +1358,9 @@ static int get_unix_prot( BYTE vprot )
+     {
+         if (vprot & VPROT_READ) prot |= PROT_READ;
+         if (vprot & VPROT_WRITE) prot |= PROT_WRITE | PROT_READ;
+-        if (vprot & VPROT_WRITECOPY) prot |= PROT_WRITE | PROT_READ;
++        /* First-write tracking is armed after signal initialization, with matching page sizes. */
++        if (vprot & VPROT_WRITECOPY)
++            prot |= PROT_READ | (track_writecopy ? 0 : PROT_WRITE);
+         if (vprot & VPROT_EXEC) prot |= PROT_EXEC | PROT_READ;
+         if (vprot & VPROT_WRITEWATCH) prot &= ~PROT_WRITE;
+     }
+@@ -4584,6 +4587,41 @@ static NTSTATUS grow_thread_stack( char *page, struct thread_stack_info *stack_i
+ }
+ 
+ 
++/***********************************************************************
++ *           virtual_init_writecopy
++ *
++ * Native ntdll data is written before signal handlers are installed. Defer
++ * first-write faults until startup can handle them, then arm existing views.
++ */
++void virtual_init_writecopy(void)
++{
++    struct file_view *view;
++    sigset_t sigset;
++
++    /* A larger host page cannot independently trap writes to Windows subpages. */
++    if (host_page_size != page_size) return;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    track_writecopy = TRUE;
++    WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
++    {
++        char *addr, *end = (char *)view->base + view->size;
++
++        if (view->protect & (VPROT_SYSTEM | VPROT_FREE_PLACEHOLDER)) continue;
++        for (addr = view->base; addr < end; addr += page_size)
++        {
++            if (!(get_page_vprot( addr ) & VPROT_WRITECOPY)) continue;
++            if (mprotect_range( addr, page_size, 0, 0 ))
++            {
++                ERR( "failed to arm write-copy protection at %p\n", addr );
++                exit(1);
++            }
++        }
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++}
++
++
+ /***********************************************************************
+  *           virtual_handle_fault
+  */
+@@ -4620,7 +4658,27 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+     }
+     else if (err == EXCEPTION_WRITE_FAULT)
+     {
+-        if (vprot & VPROT_WRITEWATCH)
++        if (track_writecopy && (vprot & VPROT_COMMITTED) &&
++            !(vprot & VPROT_GUARD) && (vprot & VPROT_WRITECOPY))
++        {
++            if ((vprot & VPROT_WRITEWATCH) && enable_write_exceptions &&
++                is_vprot_exec_write( vprot ) && !ntdll_get_thread_data()->allow_writes)
++            {
++                rec->NumberParameters = 3;
++                rec->ExceptionInformation[2] = STATUS_EXECUTABLE_MEMORY_WRITE;
++                ret = STATUS_IN_PAGE_ERROR;
++            }
++            else if (!mprotect_range( page, host_page_size, VPROT_WRITE,
++                                      VPROT_WRITECOPY | VPROT_WRITEWATCH ))
++            {
++                /* MAP_PRIVATE provides byte isolation; record the now-private writable page
++                 * only after its native protection was successfully changed. */
++                set_page_vprot_bits( page, host_page_size, VPROT_WRITE,
++                                     VPROT_WRITECOPY | VPROT_WRITEWATCH );
++                ret = STATUS_SUCCESS;
++            }
++        }
++        else if (vprot & VPROT_WRITEWATCH)
+         {
+             if (enable_write_exceptions && is_vprot_exec_write( vprot ) && !ntdll_get_thread_data()->allow_writes)
+             {
+@@ -4637,7 +4695,8 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+         /* ignore fault if page is writable now */
+         if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
+         {
+-            if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
++            if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ) ||
++                (track_writecopy && (vprot & VPROT_WRITE)))
+                 ret = STATUS_SUCCESS;
+         }
+     }
+-- 
+2.54.0 (Apple Git-157)
+
