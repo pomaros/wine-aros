@@ -1,2 +1,3 @@
 0001-win32u-aros-display-driver.patch
 0002-ntdll-track-first-write-copy-faults.patch
+0003-ntdll-retain-private-page-history.patch

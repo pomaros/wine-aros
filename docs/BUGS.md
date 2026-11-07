@@ -15,7 +15,7 @@ fixed the defect.
 | ID | Defect | Fixed by | Present upstream |
 |---|---|---|---|
 | WINE-1 | ARM64EC x87 control word is 0 after an exception resume | [0126](../patches/0126-ntdll-arm64ec-default-x87-control-word.patch) | yes, master 2528aff2 (2026-10-30) |
-| WINE-2 | First writes leave WRITECOPY protection metadata unchanged | [Linux0002](../patches-linux/0002-ntdll-track-first-write-copy-faults.patch) | reproduced at pinned11.0 db11d0fe; later upstream not checked |
+| WINE-2 | First writes leave WRITECOPY protection metadata unchanged | [Linux0002](../patches-linux/0002-ntdll-track-first-write-copy-faults.patch), [0003](../patches-linux/0003-ntdll-retain-private-page-history.patch) | reproduced at pinned11.0 db11d0fe; later upstream not checked |
 
 ## WINE-1: ARM64EC x87 control word is 0 after an exception resume
 
@@ -57,6 +57,7 @@ reproduces the incorrect metadata without CEF.
 
 Linux0002 tracks first writes after signal setup on4KiB hosts. Actual focused
 AROS tests now pass; [queue notes](../patches-linux/README.md) record binaries,
-evidence and limits. Persistent dirty history after reprotection and larger
-host pages remain unimplemented. No claim of full COW semantics or Battle.net
+evidence and limits. Linux0003 preserves observed private-page history through
+reprotection; its expanded focused test passes. Larger host pages and unobserved
+pre-signal writes remain outside the fix. No claim of full COW semantics or Battle.net
 login acceptance follows from this bounded fix.

@@ -28,8 +28,8 @@ are replaced; the original guest DLL is preserved in Build/w-wine-cow-build1.
 Guest log: Build/w-linux-launch/memory-cow5-current.log; independent probe:
 wincompat-aros/tests/linux/win-memory-cow.c.
 
-Limits: larger native pages retain the old behavior; persistent dirty-page
-history across later protection changes is not implemented. Writes made before
+Limits of0002 alone: larger native pages retain the old behavior; persistent
+dirty-page history needs0003 below. Writes made before
 signal setup are not observed. Guard/write-watch precedence is retained in code
 but not independently qualified by this gate. CEF and Battle.net acceptance
 remain separate. Nothing is submitted upstream.
@@ -38,3 +38,22 @@ Queue replay on clean pinned source plus the controller mapping prerequisite
 passes at9a31b46787bead2b014a4115fe2937353c4ab446; all three changed ntdll
 files equal the tested build inputs.0001 is a raw diff (git apply), while0002
 is a mail patch (git am). Build/w-wine-cow-build3/replay.txt retains the check.
+
+- 0003: keep an internal private-page bit after an observed copy fault, preserve
+  it through protection changes, and exclude it from VirtualQuery protection
+  grouping. Reapplying copy protection to an already-private page immediately
+  reports READWRITE/EXECUTE_READWRITE, matching the pinned Wine tests. This avoids
+  retrapping the same loader pages when protection is toggled. Access checks on
+  FILE_MAP_COPY allocations remain unchanged. LGPL-2.1-or-later, Wine-derived.
+
+Source commit415cbdd9; tested Build/w-wine-cow-build4/ntdll.so SHA256
+de82411da59e952f77ec406bacdcf686c2cd95820ac46ef54fb9bcef4a28eb87.
+Expanded PE32 SHA828f624214ef16172f569151828a9f5de162705855e387b70839dc4123979e43
+passes twice in one maintained Wine session, including readonly-to-copy private
+history. Build/w-linux-launch/probe-runner1-current.log retains results. The
+runner records3.538/3.585seconds from CreateProcess return to child completion;
+this excludes initial Wine bootstrap and is not a whole-application speed claim.
+The queue replays at5597fd05c1a2c3c70933bbdab02c1e8c8a0398a7 with tested
+ntdll sources equal; Build/w-wine-cow-build4/replay.txt. Larger host pages,
+pre-signal writes and independent guard/write-watch runtime tests remain outside
+this acceptance. No general Linux MAP_PRIVATE or fork COW claim.
