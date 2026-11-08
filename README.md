@@ -50,6 +50,9 @@ The [Linux NTSync feature delta](docs/LINUX-NTSYNC.md) enables pinned Wine's
 existing fast synchronization code for the Linux personality, with byte-exact
 reference re-links and separate Windows integration checks.
 
+The [Linux translated suspension contract](docs/LINUX-SUSPENSION.md) protects
+JIT and memory-notification critical sections through the CHPE doorbell.
+
 ## Ownership
 
 - Wine host backend, loader, exception, server and desktop integration patches

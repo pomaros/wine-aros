@@ -3,6 +3,30 @@
 
 # Journal
 
+## 2026-11-08 — CHPE suspension and WoW64 memory-callback guards
+
+Linux0007 implements the [translated suspension contract](docs/LINUX-SUSPENSION.md).
+The pinned Linux queue replays to treea86b6a939514; source commite983d53f.
+The original ntdll re-links exactly to the actual3bb02622160b. WoW64's reference
+loaded sections match the deployed691165af519d except the debug-directory
+timestamp; code, data, unwind and relocation bytes agree. Candidate ntdll
+9e7a32c8c7ff and WoW64ea37c1c19aec are installed after root9/server shutdown,
+then independently read back. Moving helper declarations inside the include
+guard and rebuilding preserves exact DLL bytes after freezing only COFF/debug
+timestamps to the installed values. Build/w-wine-chpe1 retains commands,
+all input hashes, replay.json and the final timestamp-frozen DLL.
+
+Under the same QEMU/kernel/controller/musl, root10 i386 job1/Win224 completes32
+JIT suspend/context/resume rounds and joins its worker in3575ms; ARM64
+job2/Win236 does likewise in2220ms. Both exit0. The preceding unpatched i386
+runs stop at rounds4 and9 and reach their180s auxiliary bound. The independent
+snapshot shows worker256 holding the invalidation path through
+BTCpuNotifyMemoryFree while parent252 waits in CompileBlock/lock_shared.
+Deferring only InSimulation would not cover that callback. Runtime evidence is
+Build/w-chpe-wine1/result.json. No whole-application speedup or login acceptance
+is inferred from these controls; the actual Battle.net run is tracked there
+separately. Nothing is submitted upstream.
+
 ## 2026-11-07 — Small process relay avoids copying the Wine client
 
 Linux patch0004 and tools/linux-spawn-relay.c add an explicit

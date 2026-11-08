@@ -64,3 +64,7 @@ this acceptance. No general Linux MAP_PRIVATE or fork COW claim.
   small image. No kernel fork COW claim. Source, deployment, mechanism/Windows
   gates and the rejected posix_spawn variant are documented in
   [LINUX-SPAWN.md](../docs/LINUX-SPAWN.md).
+
+- 0007: defer translated thread suspension through the CHPE doorbell and guard
+  WoW64 memory callbacks until translator locks are released. See
+  [the suspension contract](../docs/LINUX-SUSPENSION.md) and WINE-3.

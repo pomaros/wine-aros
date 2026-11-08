@@ -1,0 +1,311 @@
+From e983d53f5ae0d0fabf6276bbc54c6669adb3ce53 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 8 Nov 2026 21:58:45 +0100
+Subject: [PATCH] Defer translated thread suspension until emulator locks are
+ released
+
+---
+ dlls/ntdll/unix/signal_arm64.c | 20 +++++++++++++++++-
+ dlls/wow64/file.c              | 14 +++++++++++--
+ dlls/wow64/syscall.c           | 37 ++++++++++++++++++++++++++++++++++
+ dlls/wow64/virtual.c           | 29 ++++++++++++++++++++++++++
+ dlls/wow64/wow64_private.h     |  4 ++++
+ 5 files changed, 101 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index a08175d9..296d4eb5 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -317,7 +317,16 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
+ NTSTATUS signal_set_full_context( CONTEXT *context )
+ {
+     struct syscall_frame *frame = get_syscall_frame();
+-    NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
++    CHPE_V2_CPU_AREA_INFO *area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
++    NTSTATUS status;
++
++    /* The emulator returns through NtContinue only after publishing its x86
++     * context and dropping the locks that translated callers may require. */
++    if (area && area->SuspendDoorbell && !area->InSimulation && !area->InSyscallCallback &&
++        InterlockedExchange( (LONG *)area->SuspendDoorbell, 0 ))
++        wait_suspend( context );
++
++    status = NtSetContextThread( GetCurrentThread(), context );
+ 
+     if (!status && (context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
+         frame->restore_flags |= CONTEXT_INTEGER;
+@@ -1292,8 +1301,17 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ {
+     ucontext_t *ucontext = sigcontext;
++    CHPE_V2_CPU_AREA_INFO *area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
+     CONTEXT context;
+ 
++    /* Suspending here can strand a JIT or invalidation lock needed by the
++     * thread requesting suspension. Ask the emulator to reach a safe point. */
++    if (area && area->SuspendDoorbell && (area->InSimulation || area->InSyscallCallback))
++    {
++        InterlockedExchange( (LONG *)area->SuspendDoorbell, 1 );
++        return;
++    }
++
+     if (is_inside_syscall( SP_sig(ucontext) ))
+     {
+         context.ContextFlags = CONTEXT_FULL | CONTEXT_EXCEPTION_REQUEST;
+diff --git a/dlls/wow64/file.c b/dlls/wow64/file.c
+index 09a455e0..43e58538 100644
+--- a/dlls/wow64/file.c
++++ b/dlls/wow64/file.c
+@@ -678,10 +678,20 @@ NTSTATUS WINAPI wow64_NtReadFile( UINT *args )
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+ 
+-    if (pBTCpuNotifyReadFile) pBTCpuNotifyReadFile( handle, buffer, len, FALSE, 0 );
++    if (pBTCpuNotifyReadFile)
++    {
++        BYTE previous = begin_cpu_callback();
++        pBTCpuNotifyReadFile( handle, buffer, len, FALSE, 0 );
++        end_cpu_callback( previous );
++    }
+     status = NtReadFile( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
+                          iosb_32to64( &io, io32 ), buffer, len, offset, key );
+-    if (pBTCpuNotifyReadFile) pBTCpuNotifyReadFile( handle, buffer, len, TRUE, status );
++    if (pBTCpuNotifyReadFile)
++    {
++        BYTE previous = begin_cpu_callback();
++        pBTCpuNotifyReadFile( handle, buffer, len, TRUE, status );
++        end_cpu_callback( previous );
++    }
+     put_iosb( io32, &io );
+     return status;
+ }
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index 64d445af..911571a1 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -191,6 +191,39 @@ static NTSTATUS get_context_return_value( void *wow_context )
+ }
+ 
+ 
++/* Memory notifications may retain translator locks across nested native NT
++ * calls. Publish that interval before entering any callback. */
++BYTE begin_cpu_callback(void)
++{
++#ifdef __aarch64__
++    CHPE_V2_CPU_AREA_INFO *area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
++    BYTE previous;
++
++    if (!area || !area->SuspendDoorbell) return 0;
++    previous = area->InSyscallCallback;
++    area->InSyscallCallback = 1;
++    return previous;
++#else
++    return 0;
++#endif
++}
++
++void end_cpu_callback( BYTE previous )
++{
++#ifdef __aarch64__
++    CHPE_V2_CPU_AREA_INFO *area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
++    CONTEXT context;
++
++    if (!area || !area->SuspendDoorbell) return;
++    area->InSyscallCallback = previous;
++    if (!previous && !area->InSimulation && *area->SuspendDoorbell)
++    {
++        RtlCaptureContext( &context );
++        if (*area->SuspendDoorbell) NtContinue( &context, FALSE );
++    }
++#endif
++}
++
+ /**********************************************************************
+  *           call_user_exception_dispatcher
+  */
+@@ -1394,8 +1427,10 @@ void WINAPI Wow64ProcessPendingCrossProcessItems(void)
+     CROSS_PROCESS_WORK_ENTRY *entry;
+     BOOLEAN flush = FALSE;
+     UINT next;
++    BYTE previous;
+ 
+     if (!list) return;
++    previous = begin_cpu_callback();
+     entry = RtlWow64PopAllCrossProcessWorkFromWorkList( &list->work_list, &flush );
+ 
+     if (flush)
+@@ -1407,6 +1442,7 @@ void WINAPI Wow64ProcessPendingCrossProcessItems(void)
+             RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
+             entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
+         }
++        end_cpu_callback( previous );
+         return;
+     }
+ 
+@@ -1449,6 +1485,7 @@ void WINAPI Wow64ProcessPendingCrossProcessItems(void)
+         RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
+         entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
+     }
++    end_cpu_callback( previous );
+ }
+ 
+ 
+diff --git a/dlls/wow64/virtual.c b/dlls/wow64/virtual.c
+index 207c13d4..3a38eafc 100644
+--- a/dlls/wow64/virtual.c
++++ b/dlls/wow64/virtual.c
+@@ -152,9 +152,12 @@ NTSTATUS WINAPI wow64_NtAllocateVirtualMemory( UINT *args )
+     SIZE_T size = *size32;
+     BOOL is_current = RtlIsCurrentProcess( process );
+     NTSTATUS status;
++    BYTE previous = 0;
+ 
+     if (!addr && (type & MEM_COMMIT)) type |= MEM_RESERVE;
+ 
++    if (is_current && pBTCpuNotifyMemoryAlloc) previous = begin_cpu_callback();
++
+     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualAlloc,
+                                                       addr, size, 3, type, protect, 0 );
+     else if (pBTCpuNotifyMemoryAlloc) pBTCpuNotifyMemoryAlloc( addr, size, type, protect, FALSE, 0 );
+@@ -164,6 +167,7 @@ NTSTATUS WINAPI wow64_NtAllocateVirtualMemory( UINT *args )
+     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualAlloc,
+                                                       addr, size, 3, type, protect, status );
+     else if (pBTCpuNotifyMemoryAlloc) pBTCpuNotifyMemoryAlloc( addr, size, type, protect, TRUE, status );
++    if (is_current && pBTCpuNotifyMemoryAlloc) end_cpu_callback( previous );
+ 
+     if (!status)
+     {
+@@ -190,6 +194,7 @@ NTSTATUS WINAPI wow64_NtAllocateVirtualMemoryEx( UINT *args )
+     void *addr = ULongToPtr( *addr32 );
+     SIZE_T size = *size32;
+     NTSTATUS status;
++    BYTE previous = 0;
+     MEM_EXTENDED_PARAMETER *params64;
+     BOOL is_current = RtlIsCurrentProcess( process );
+     BOOL set_limit = (!*addr32 && is_current);
+@@ -198,6 +203,8 @@ NTSTATUS WINAPI wow64_NtAllocateVirtualMemoryEx( UINT *args )
+ 
+     if ((status = mem_extended_parameters_32to64( &params64, params32, &count, set_limit ))) return status;
+ 
++    if (is_current && pBTCpuNotifyMemoryAlloc) previous = begin_cpu_callback();
++
+     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualAlloc,
+                                                       addr, size, 3, type, protect, 0 );
+     else if (pBTCpuNotifyMemoryAlloc) pBTCpuNotifyMemoryAlloc( addr, size, type, protect, FALSE, 0 );
+@@ -207,6 +214,7 @@ NTSTATUS WINAPI wow64_NtAllocateVirtualMemoryEx( UINT *args )
+     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualAlloc,
+                                                       addr, size, 3, type, protect, status );
+     else if (pBTCpuNotifyMemoryAlloc) pBTCpuNotifyMemoryAlloc( addr, size, type, protect, TRUE, status );
++    if (is_current && pBTCpuNotifyMemoryAlloc) end_cpu_callback( previous );
+ 
+     if (!status)
+     {
+@@ -270,7 +278,9 @@ NTSTATUS WINAPI wow64_NtFlushInstructionCache( UINT *args )
+ 
+     if (RtlIsCurrentProcess( process ))
+     {
++        BYTE previous = begin_cpu_callback();
+         if (pBTCpuFlushInstructionCache2) pBTCpuFlushInstructionCache2( addr, size );
++        end_cpu_callback( previous );
+     }
+     else send_cross_process_notification( process, CrossProcessFlushCache, addr, size, 0 );
+ 
+@@ -317,6 +327,9 @@ NTSTATUS WINAPI wow64_NtFreeVirtualMemory( UINT *args )
+     SIZE_T size = *size32;
+     BOOL is_current = RtlIsCurrentProcess( process );
+     NTSTATUS status;
++    BYTE previous = 0;
++
++    if (is_current && pBTCpuNotifyMemoryFree) previous = begin_cpu_callback();
+ 
+     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualFree,
+                                                       addr, size, 2, type, 0 );
+@@ -327,6 +340,7 @@ NTSTATUS WINAPI wow64_NtFreeVirtualMemory( UINT *args )
+     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualFree,
+                                                       addr, size, 2, type, status );
+     else if (pBTCpuNotifyMemoryFree) pBTCpuNotifyMemoryFree( addr, size, type, TRUE, status );
++    if (is_current && pBTCpuNotifyMemoryFree) end_cpu_callback( previous );
+ 
+     if (!status)
+     {
+@@ -442,13 +456,16 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size,
+ {
+     SECTION_IMAGE_INFORMATION info;
+     NTSTATUS status;
++    BYTE previous;
+ 
+     if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
+     if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL )) return;
+     if (info.Machine != current_machine) return;
+     init_image_mapping( addr );
+     if (!pBTCpuNotifyMapViewOfSection) return;
++    previous = begin_cpu_callback();
+     status = pBTCpuNotifyMapViewOfSection( NULL, addr, NULL, size, alloc, protect );
++    end_cpu_callback( previous );
+     if (NT_SUCCESS(status)) return;
+     NtUnmapViewOfSection( GetCurrentProcess(), addr );
+     *ret_status = status;
+@@ -542,6 +559,9 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
+     SIZE_T size = *size32;
+     BOOL is_current = RtlIsCurrentProcess( process );
+     NTSTATUS status;
++    BYTE previous = 0;
++
++    if (is_current && pBTCpuNotifyMemoryProtect) previous = begin_cpu_callback();
+ 
+     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualProtect,
+                                                       addr, size, 2, new_prot, 0 );
+@@ -552,6 +572,7 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
+     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
+                                                       addr, size, 2, new_prot, status );
+     else if (pBTCpuNotifyMemoryProtect) pBTCpuNotifyMemoryProtect( addr, size, new_prot, TRUE, status );
++    if (is_current && pBTCpuNotifyMemoryProtect) end_cpu_callback( previous );
+ 
+     if (!status)
+     {
+@@ -820,10 +841,14 @@ NTSTATUS WINAPI wow64_NtUnmapViewOfSection( UINT *args )
+ 
+     BOOL is_current = RtlIsCurrentProcess( process );
+     NTSTATUS status;
++    BYTE previous = 0;
++
++    if (is_current && pBTCpuNotifyUnmapViewOfSection) previous = begin_cpu_callback();
+ 
+     if (is_current && pBTCpuNotifyUnmapViewOfSection) pBTCpuNotifyUnmapViewOfSection( addr, FALSE, 0 );
+     status = NtUnmapViewOfSection( process, addr );
+     if (is_current && pBTCpuNotifyUnmapViewOfSection) pBTCpuNotifyUnmapViewOfSection( addr, TRUE, status );
++    if (is_current && pBTCpuNotifyUnmapViewOfSection) end_cpu_callback( previous );
+     return status;
+ }
+ 
+@@ -839,10 +864,14 @@ NTSTATUS WINAPI wow64_NtUnmapViewOfSectionEx( UINT *args )
+ 
+     BOOL is_current = RtlIsCurrentProcess( process );
+     NTSTATUS status;
++    BYTE previous = 0;
++
++    if (is_current && pBTCpuNotifyUnmapViewOfSection) previous = begin_cpu_callback();
+ 
+     if (is_current && pBTCpuNotifyUnmapViewOfSection) pBTCpuNotifyUnmapViewOfSection( addr, FALSE, 0 );
+     status = NtUnmapViewOfSectionEx( process, addr, flags );
+     if (is_current && pBTCpuNotifyUnmapViewOfSection) pBTCpuNotifyUnmapViewOfSection( addr, TRUE, status );
++    if (is_current && pBTCpuNotifyUnmapViewOfSection) end_cpu_callback( previous );
+     return status;
+ }
+ 
+diff --git a/dlls/wow64/wow64_private.h b/dlls/wow64/wow64_private.h
+index deca72d4..eb441412 100644
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -257,4 +257,8 @@ extern void put_section_image_info( SECTION_IMAGE_INFORMATION32 *info32,
+ extern void put_vm_counters( VM_COUNTERS_EX32 *info32, const VM_COUNTERS_EX *info,
+                              ULONG size );
+ 
++/* Keep translator memory callbacks atomic with respect to suspension. */
++extern BYTE begin_cpu_callback(void);
++extern void end_cpu_callback( BYTE previous );
++
+ #endif /* __WOW64_PRIVATE_H */
+-- 
+2.54.0 (Apple Git-157)
+

@@ -15,7 +15,20 @@ fixed the defect.
 | ID | Defect | Fixed by | Present upstream |
 |---|---|---|---|
 | WINE-1 | ARM64EC x87 control word is 0 after an exception resume | [0126](../patches/0126-ntdll-arm64ec-default-x87-control-word.patch) | yes, master 2528aff2 (2026-10-30) |
+| WINE-3 | ARM64 suspension can strand translator compilation/invalidation locks | [Linux0007](../patches-linux/0007-wow64-defer-suspension-through-emulator-critical-sections.patch) | reproduced at pinned11.0; later upstream not checked |
 | WINE-2 | First writes leave WRITECOPY protection metadata unchanged | [Linux0002](../patches-linux/0002-ntdll-track-first-write-copy-faults.patch), [0003](../patches-linux/0003-ntdll-retain-private-page-history.patch) | reproduced at pinned11.0 db11d0fe; later upstream not checked |
+
+## WINE-3: Suspension strands a translator code-invalidation lock
+
+Pinned ARM64 usr1_handler suspends a translated thread without honoring CHPE
+InSimulation or SuspendDoorbell. WoW64 memory callbacks also run without a
+suspension guard, including native NT calls inside translator invalidation
+locks. A requesting translated thread can then wait indefinitely on a lock held
+by its suspended target before it can query or resume that target. Linux0007
+implements safe-point deferral and guards these callbacks; see the
+[suspension contract](LINUX-SUSPENSION.md). Windows JIT stress execution and
+actual application results are recorded separately in wincompat-aros. This is
+reproduced with pinned11.0; later upstream revisions are not assessed.
 
 ## WINE-1: ARM64EC x87 control word is 0 after an exception resume
 
