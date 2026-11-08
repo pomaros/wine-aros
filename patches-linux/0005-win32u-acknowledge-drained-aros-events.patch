@@ -1,0 +1,29 @@
+From b0bdd5ea1a32ac1a3dc64e4083e1565cead3fd7f Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 8 Nov 2026 14:41:28 +0100
+Subject: [PATCH] win32u: Acknowledge drained AROS activation events.
+
+---
+ dlls/win32u/driver.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index e9e8faae..8c2b9e42 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1148,6 +1148,7 @@ static BOOL aros_ProcessEvents( DWORD mask )
+
+     while ((n = read( aros_fd, ev, sizeof(ev) )) > 0)
+     {
++        any = TRUE; /* Consumed events must rearm the server queue, including activation. */
+         for (int i = 0; i < n / (ssize_t)sizeof(*ev); ++i)
+         {
+             INPUT input = {0};
+@@ -1184,7 +1185,6 @@ static BOOL aros_ProcessEvents( DWORD mask )
+                 continue;
+             }
+             NtUserSendHardwareInput( hwnd, 0, &input, 0 );
+-            any = TRUE;
+         }
+     }
+     return any;

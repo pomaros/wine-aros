@@ -1,0 +1,33 @@
+From 9306b0f2f0502cf3e9914e14914adea23d707de4 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Sun, 8 Nov 2026 14:55:45 +0100
+Subject: [PATCH] win32u: Rearm shared AROS descriptors after another thread
+ drains them.
+
+---
+ dlls/win32u/driver.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 8c2b9e42..53642905 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1014,6 +1014,7 @@ static BOOL load_desktop_driver( HWND hwnd )
+  * FLUSH is followed by the dirty pixels (BGRA rows); input events are
+  * 24 bytes. The wineserver polls the descriptor to wake message queues.
+  */
++#include <errno.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <sys/uio.h>
+@@ -1187,7 +1188,9 @@ static BOOL aros_ProcessEvents( DWORD mask )
+             NtUserSendHardwareInput( hwnd, 0, &input, 0 );
+         }
+     }
+-    return any;
++    /* All thread queues watch the process-wide descriptor. Another thread
++     * may have consumed the records that caused this queue's notification. */
++    return any || !n || (n < 0 && errno == EAGAIN);
+ }
+
+ static const struct user_driver_funcs aros_user_driver =

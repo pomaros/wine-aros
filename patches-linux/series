@@ -2,3 +2,5 @@
 0002-ntdll-track-first-write-copy-faults.patch
 0003-ntdll-retain-private-page-history.patch
 0004-ntdll-spawn-through-small-relay.patch
+0005-win32u-acknowledge-drained-aros-events.patch
+0006-win32u-rearm-empty-shared-aros-descriptors.patch

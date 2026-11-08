@@ -1,11 +1,9 @@
 --- a/dlls/win32u/driver.c
 +++ b/dlls/win32u/driver.c
-@@ -1003,10 +1003,214 @@
-  *
-  * Initial driver used before another driver is loaded.
+@@ -1005,8 +1005,212 @@
   * Each entry point simply loads the real driver and chains to it.
-+ */
-+
+  */
+
 +
 +/**********************************************************************
 + *           PomAROS display driver
@@ -14,7 +12,7 @@
 + * LinuxHost controller through /dev/aros-display. Commands are 32 bytes,
 + * FLUSH is followed by the dirty pixels (BGRA rows); input events are
 + * 24 bytes. The wineserver polls the descriptor to wake message queues.
-  */
++ */
 +#include <fcntl.h>
 +#include <unistd.h>
 +#include <sys/uio.h>
@@ -113,7 +111,7 @@
 +    *surface = window_surface_create( sizeof(struct aros_surface), &aros_surface_funcs, hwnd, surface_rect, info, 0 );
 +    return TRUE;
 +}
- 
++
 +static BOOL aros_CreateWindow( HWND hwnd )
 +{
 +    aros_set_queue_fd();
@@ -146,8 +144,6 @@
 +    static UINT buttons;
 +    BOOL any = FALSE;
 +    ssize_t n;
-+    RECT screen = get_virtual_screen_rect( 0, MDT_RAW_DPI );
-+    int sw = max( 1, screen.right - screen.left - 1 ), sh = max( 1, screen.bottom - screen.top - 1 );
 +
 +    while ((n = read( aros_fd, ev, sizeof(ev) )) > 0)
 +    {
@@ -165,9 +161,11 @@
 +                break;
 +            case AROS_EV_MOVE:
 +            case AROS_EV_BUTTON:
++                /* driver input: wineserver takes absolute positions in
++                 * screen pixels (only SendInput normalises to 0..65535) */
 +                input.type = INPUT_MOUSE;
-+                input.mi.dx = (LONG)(((long long)(ev[i].x - screen.left) * 65535) / sw);
-+                input.mi.dy = (LONG)(((long long)(ev[i].y - screen.top) * 65535) / sh);
++                input.mi.dx = ev[i].x;
++                input.mi.dy = ev[i].y;
 +                input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
 +                if (ev[i].type == AROS_EV_BUTTON)
 +                {
@@ -214,4 +212,4 @@
 +
      USEROBJECTFLAGS flags;
      HWINSTA winstation;
- 
+

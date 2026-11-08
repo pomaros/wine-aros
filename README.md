@@ -43,6 +43,9 @@ the actual guest assembly validator on an AArch64 Darwin host. Its scope is the
 [documented single-user creation policy](docs/AROS-FILES.md#directory-creation-security-in-the-single-user-profile),
 not a general Windows ACL implementation or an installer qualification.
 
+The [Linux display event contract](docs/LINUX-DISPLAY.md) covers pixel input,
+activation acknowledgment and message-queue rearming in the Linux personality.
+
 The [Linux NTSync feature delta](docs/LINUX-NTSYNC.md) enables pinned Wine's
 existing fast synchronization code for the Linux personality, with byte-exact
 reference re-links and separate Windows integration checks.
