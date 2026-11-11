@@ -1,0 +1,242 @@
+From e8d052a6487c68792e798a1bd9bce754ddbfeb99 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Wed, 11 Nov 2026 19:29:26 +0100
+Subject: [PATCH] win32u: separate server and message hook latency
+
+---
+ dlls/win32u/message.c | 182 ++++++++++++++++++++++++------------------
+ 1 file changed, 106 insertions(+), 76 deletions(-)
+
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index b1088e9f..6f9332b8 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2849,6 +2849,102 @@ static BOOL check_queue_bits( UINT wake_mask, UINT changed_mask, UINT signal_bit
+  * available; -1 on error.
+  * All pending sent messages are processed before returning.
+  */
++/* Opt-in, bounded event-loop diagnostics. No message contents are retained. */
++struct aros_message_sample
++{
++    LONG tid;
++    DWORD since, reports, calls, empty, timer, paint, posted, other, peeked, max_ms;
++    DWORD total_ms, driver_max_ms, queue_max_ms, finish_max_ms;
++    DWORD server_ms, server_max_ms, hook_ms, hook_max_ms;
++};
++static struct aros_message_sample aros_message_samples[256];
++static LONG aros_message_trace_enabled;
++
++static struct aros_message_sample *aros_message_sample_begin( DWORD *started )
++{
++    LONG enabled = InterlockedCompareExchange( &aros_message_trace_enabled, 0, 0 );
++    DWORD tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
++    unsigned int i;
++    if (!enabled)
++    {
++        const char *value = getenv( "WINE_AROS_TRACE_MESSAGES" );
++        enabled = value && !strcmp( value, "1" ) ? 1 : -1;
++        InterlockedCompareExchange( &aros_message_trace_enabled, enabled, 0 );
++    }
++    if (enabled != 1) return NULL;
++    for (i = 0; i < ARRAY_SIZE(aros_message_samples); ++i)
++    {
++        struct aros_message_sample *s = &aros_message_samples[((tid >> 2) + i) % ARRAY_SIZE(aros_message_samples)];
++        LONG owner = InterlockedCompareExchange( &s->tid, tid, 0 );
++        if (owner && owner != tid) continue;
++        if (s->reports >= 36) return NULL;
++        *started = NtGetTickCount();
++        if (!owner)
++        {
++            s->since = *started;
++            fprintf( stderr, "[AROS_MSG] begin pid=%04lx tid=%04lx tick=%lu\n",
++                     (unsigned long)HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess),
++                     (unsigned long)tid, (unsigned long)*started );
++        }
++        return s;
++    }
++    return NULL;
++}
++
++static void aros_message_sample_end( struct aros_message_sample *s, DWORD started,
++                                     int found, UINT message, UINT flags, DWORD driver_ms, DWORD queue_ms )
++{
++    DWORD now, elapsed, finish_ms;
++    if (!s) return;
++    now = NtGetTickCount(); elapsed = now - started;
++    finish_ms = elapsed - driver_ms - queue_ms;
++    s->total_ms += elapsed;
++    if (driver_ms > s->driver_max_ms) s->driver_max_ms = driver_ms;
++    if (queue_ms > s->queue_max_ms) s->queue_max_ms = queue_ms;
++    if (finish_ms > s->finish_max_ms) s->finish_max_ms = finish_ms;
++    ++s->calls;
++    if (elapsed > s->max_ms) s->max_ms = elapsed;
++    if (found <= 0) ++s->empty;
++    else if (flags & PM_REMOVE)
++    {
++        if (message == WM_TIMER || message == WM_SYSTIMER) ++s->timer;
++        else if (message == WM_PAINT) ++s->paint;
++        else if (message == WM_USER + 1) ++s->posted;
++        else ++s->other;
++    }
++    else ++s->peeked;
++    if (now - s->since < 10000) return;
++    fprintf( stderr, "[AROS_MSG] pid=%04lx tid=%04lx span_ms=%lu calls=%lu empty=%lu timer=%lu paint=%lu user1=%lu other=%lu peeked=%lu max_call_ms=%lu total_ms=%lu driver_max_ms=%lu queue_max_ms=%lu finish_max_ms=%lu server_ms=%lu server_max_ms=%lu hook_ms=%lu hook_max_ms=%lu\n",
++             (unsigned long)HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess),
++             (unsigned long)s->tid, (unsigned long)(now-s->since), (unsigned long)s->calls,
++             (unsigned long)s->empty, (unsigned long)s->timer, (unsigned long)s->paint,
++             (unsigned long)s->posted, (unsigned long)s->other, (unsigned long)s->peeked, (unsigned long)s->max_ms,
++             (unsigned long)s->total_ms, (unsigned long)s->driver_max_ms, (unsigned long)s->queue_max_ms, (unsigned long)s->finish_max_ms,
++             (unsigned long)s->server_ms, (unsigned long)s->server_max_ms,
++             (unsigned long)s->hook_ms, (unsigned long)s->hook_max_ms );
++    ++s->reports; s->since = now;
++    s->calls = s->empty = s->timer = s->paint = s->posted = s->other = s->peeked = s->max_ms = 0;
++    s->total_ms = s->driver_max_ms = s->queue_max_ms = s->finish_max_ms = 0;
++    s->server_ms = s->server_max_ms = s->hook_ms = s->hook_max_ms = 0;
++}
++
++static void aros_message_stage( struct aros_message_sample *s, DWORD started, BOOL hook )
++{
++    DWORD elapsed;
++    if (!s) return;
++    elapsed = NtGetTickCount() - started;
++    if (hook)
++    {
++        s->hook_ms += elapsed;
++        if (elapsed > s->hook_max_ms) s->hook_max_ms = elapsed;
++    }
++    else
++    {
++        s->server_ms += elapsed;
++        if (elapsed > s->server_max_ms) s->server_max_ms = elapsed;
++    }
++}
++
+ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
+ {
+     LRESULT result;
+@@ -2862,6 +2958,8 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
+     unsigned char buffer_init[1024];
+     size_t buffer_size = sizeof(buffer_init);
+     void *buffer = buffer_init;
++    DWORD stage_started = 0;
++    struct aros_message_sample *sample = aros_message_sample_begin( &stage_started );
+ 
+     if (!first && !last) last = ~0;
+     if (hwnd == HWND_BROADCAST) hwnd = HWND_TOPMOST;
+@@ -2904,7 +3002,10 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
+             req->wake_mask = wake_mask;
+             req->changed_mask = filter->mask;
+             wine_server_set_reply( req, buffer, buffer_size );
+-            if (!(res = wine_server_call( req )))
++            if (sample) stage_started = NtGetTickCount();
++            res = wine_server_call( req );
++            aros_message_stage( sample, stage_started, FALSE );
++            if (!res)
+             {
+                 size = wine_server_reply_size( reply );
+                 info.type        = reply->type;
+@@ -3069,7 +3170,9 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
+                 thread_info->client_info.message_time  = info.msg.time;
+                 thread_info->client_info.message_extra = msg_data->hardware.info;
+                 if (buffer != buffer_init) free( buffer );
++                if (sample) stage_started = NtGetTickCount();
+                 call_hooks( WH_GETMESSAGE, HC_ACTION, flags & PM_REMOVE, (LPARAM)msg, sizeof(*msg) );
++                aros_message_stage( sample, stage_started, TRUE );
+                 return 1;
+             }
+             continue;
+@@ -3137,7 +3240,9 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
+             thread_info->client_info.message_extra = 0;
+             thread_info->client_info.msg_source = msg_source_unavailable;
+             if (buffer != buffer_init) free( buffer );
++            if (sample) stage_started = NtGetTickCount();
+             call_hooks( WH_GETMESSAGE, HC_ACTION, flags & PM_REMOVE, (LPARAM)msg, sizeof(*msg) );
++            aros_message_stage( sample, stage_started, TRUE );
+             return 1;
+         }
+ 
+@@ -3455,81 +3560,6 @@ BOOL WINAPI NtUserWaitMessage(void)
+     return NtUserMsgWaitForMultipleObjectsEx( 0, NULL, INFINITE, QS_ALLINPUT, 0 ) != WAIT_FAILED;
+ }
+ 
+-/* Opt-in, bounded event-loop diagnostics. No message contents are retained. */
+-struct aros_message_sample
+-{
+-    LONG tid;
+-    DWORD since, reports, calls, empty, timer, paint, posted, other, peeked, max_ms;
+-    DWORD total_ms, driver_max_ms, queue_max_ms, finish_max_ms;
+-};
+-static struct aros_message_sample aros_message_samples[256];
+-static LONG aros_message_trace_enabled;
+-
+-static struct aros_message_sample *aros_message_sample_begin( DWORD *started )
+-{
+-    LONG enabled = InterlockedCompareExchange( &aros_message_trace_enabled, 0, 0 );
+-    DWORD tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+-    unsigned int i;
+-    if (!enabled)
+-    {
+-        const char *value = getenv( "WINE_AROS_TRACE_MESSAGES" );
+-        enabled = value && !strcmp( value, "1" ) ? 1 : -1;
+-        InterlockedCompareExchange( &aros_message_trace_enabled, enabled, 0 );
+-    }
+-    if (enabled != 1) return NULL;
+-    for (i = 0; i < ARRAY_SIZE(aros_message_samples); ++i)
+-    {
+-        struct aros_message_sample *s = &aros_message_samples[((tid >> 2) + i) % ARRAY_SIZE(aros_message_samples)];
+-        LONG owner = InterlockedCompareExchange( &s->tid, tid, 0 );
+-        if (owner && owner != tid) continue;
+-        if (s->reports >= 36) return NULL;
+-        *started = NtGetTickCount();
+-        if (!owner)
+-        {
+-            s->since = *started;
+-            fprintf( stderr, "[AROS_MSG] begin pid=%04lx tid=%04lx tick=%lu\n",
+-                     (unsigned long)HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess),
+-                     (unsigned long)tid, (unsigned long)*started );
+-        }
+-        return s;
+-    }
+-    return NULL;
+-}
+-
+-static void aros_message_sample_end( struct aros_message_sample *s, DWORD started,
+-                                     int found, UINT message, UINT flags, DWORD driver_ms, DWORD queue_ms )
+-{
+-    DWORD now, elapsed, finish_ms;
+-    if (!s) return;
+-    now = NtGetTickCount(); elapsed = now - started;
+-    finish_ms = elapsed - driver_ms - queue_ms;
+-    s->total_ms += elapsed;
+-    if (driver_ms > s->driver_max_ms) s->driver_max_ms = driver_ms;
+-    if (queue_ms > s->queue_max_ms) s->queue_max_ms = queue_ms;
+-    if (finish_ms > s->finish_max_ms) s->finish_max_ms = finish_ms;
+-    ++s->calls;
+-    if (elapsed > s->max_ms) s->max_ms = elapsed;
+-    if (found <= 0) ++s->empty;
+-    else if (flags & PM_REMOVE)
+-    {
+-        if (message == WM_TIMER || message == WM_SYSTIMER) ++s->timer;
+-        else if (message == WM_PAINT) ++s->paint;
+-        else if (message == WM_USER + 1) ++s->posted;
+-        else ++s->other;
+-    }
+-    else ++s->peeked;
+-    if (now - s->since < 10000) return;
+-    fprintf( stderr, "[AROS_MSG] pid=%04lx tid=%04lx span_ms=%lu calls=%lu empty=%lu timer=%lu paint=%lu user1=%lu other=%lu peeked=%lu max_call_ms=%lu total_ms=%lu driver_max_ms=%lu queue_max_ms=%lu finish_max_ms=%lu\n",
+-             (unsigned long)HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess),
+-             (unsigned long)s->tid, (unsigned long)(now-s->since), (unsigned long)s->calls,
+-             (unsigned long)s->empty, (unsigned long)s->timer, (unsigned long)s->paint,
+-             (unsigned long)s->posted, (unsigned long)s->other, (unsigned long)s->peeked, (unsigned long)s->max_ms,
+-             (unsigned long)s->total_ms, (unsigned long)s->driver_max_ms, (unsigned long)s->queue_max_ms, (unsigned long)s->finish_max_ms );
+-    ++s->reports; s->since = now;
+-    s->calls = s->empty = s->timer = s->paint = s->posted = s->other = s->peeked = s->max_ms = 0;
+-    s->total_ms = s->driver_max_ms = s->queue_max_ms = s->finish_max_ms = 0;
+-}
+-
+ /***********************************************************************
+  *           NtUserPeekMessage  (win32u.@)
+  */
+-- 
+2.54.0 (Apple Git-157)
+

@@ -100,3 +100,9 @@ Battle.net's 2123 error. Keep captured paths and security descriptors private.
   empty-queue surface flush/yield). Report each maximum plus total inclusive
   time. These wall times can overlap recursive calls; they do not attribute CPU
   time. Build/w-wine-message4 preserves the byte-exact reference relink check.
+
+- 0011: further split message diagnostics into `get_message` server roundtrips
+  and WH_GETMESSAGE hook callbacks. Totals and maxima are inclusive wall times;
+  recursive calls may overlap. This distinguishes server waits from application
+  hooks without logging message payloads. The same environment switch and
+  reporting bounds apply. Build/w-wine-message5 records reference equivalence.
