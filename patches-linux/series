@@ -6,3 +6,4 @@
 0006-win32u-rearm-empty-shared-aros-descriptors.patch
 0007-wow64-defer-suspension-through-emulator-critical-sections.patch
 0008-server-trace-access-refusals.patch
+0009-win32u-trace-message-latency.patch

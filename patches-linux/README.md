@@ -83,3 +83,14 @@ file-replacement probe exits 0; its intentionally open destination generates
 `set_fd_name_info() = ACCESS_DENIED`, while closed replacement and backup
 readback still pass. This establishes diagnostic coverage, not resolution of
 Battle.net's 2123 error. Keep captured paths and security descriptors private.
+
+- 0009: opt-in `WINE_AROS_TRACE_MESSAGES=1` counters around NtUserPeekMessage.
+  At most256 thread slots per process report an initial marker and36 interval
+  summaries each. Summaries contain elapsed time, call count, empty results,
+  removed timer/paint/WM_USER+1/other messages, unremoved peeks and maximum
+  inclusive call duration. No message payloads are logged. Recursive calls
+  contribute to inclusive durations; these are wall times, not CPU samples.
+  This is diagnostic instrumentation, not an upstream defect fix. Wine-derived
+  code retains LGPL-2.1-or-later. The selected win32u delta must preserve the
+  previously deployed driver object and re-link the reference byte-exactly.
+  Build/w-wine-message3 records that check; application execution is separate.
