@@ -1,0 +1,49 @@
+From 0109657faac867bb413397671516bc43272e065b Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Wed, 11 Nov 2026 17:52:37 +0100
+Subject: [PATCH] server: Add opt-in bounded access-refusal diagnostics.
+
+---
+ server/request.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/server/request.c b/server/request.c
+index 432a5918..be3fd165 100644
+--- a/server/request.c
++++ b/server/request.c
+@@ -313,6 +313,32 @@ static void call_req_handler( struct thread *thread )
+             reply.reply_header.error = current->error;
+             reply.reply_header.reply_size = current->reply_size;
+             if (debug_level) trace_reply( req, &reply );
++            /* Opt-in diagnostic: Linux errors alone cannot show a refusal
++             * made by the Windows object/security layer. Preserve the exact
++             * request and status without tracing every successful request. */
++            {
++                static int trace_denied = -1;
++                static unsigned int remaining = 2000;
++                unsigned int status = current->error;
++                if (trace_denied == -1)
++                {
++                    const char *value = getenv( "WINE_AROS_TRACE_DENIED" );
++                    trace_denied = value && !strcmp( value, "1" );
++                    if (trace_denied) fprintf( stderr, "[AROS_ACCESS] enabled limit=2000\n" );
++                }
++                if (!status && req == REQ_access_check)
++                    status = reply.access_check_reply.access_status;
++                if (trace_denied && remaining &&
++                    (status == STATUS_ACCESS_DENIED || status == STATUS_SHARING_VIOLATION ||
++                     status == STATUS_CANNOT_DELETE || status == STATUS_PRIVILEGE_NOT_HELD ||
++                     status == STATUS_INVALID_OWNER))
++                {
++                    fprintf( stderr, "[AROS_ACCESS] pid=%04x tid=%04x status=%08x\n",
++                             get_process_id( current->process ), current->id, status );
++                    if (!debug_level) { trace_request(); trace_reply( req, &reply ); }
++                    if (!--remaining) fprintf( stderr, "[AROS_ACCESS] capture limit reached\n" );
++                }
++            }
+             send_reply( &reply );
+         }
+         else
+-- 
+2.54.0 (Apple Git-157)
+

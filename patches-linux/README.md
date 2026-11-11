@@ -68,3 +68,18 @@ this acceptance. No general Linux MAP_PRIVATE or fork COW claim.
 - 0007: defer translated thread suspension through the CHPE doorbell and guard
   WoW64 memory callbacks until translator locks are released. See
   [the suspension contract](../docs/LINUX-SUSPENSION.md) and WINE-3.
+
+- 0008: optional bounded wineserver refusal diagnostics. Set
+  `WINE_AROS_TRACE_DENIED=1` before wineserver starts to retain up to 2,000
+  denied access/security/sharing requests and their replies. This includes the
+  access-check reply's access status when the request itself succeeds. Normal
+  operation is unchanged without the environment variable. No credentials or
+  payload bytes are added beyond Wine's existing request/reply dump formats.
+
+The diagnostic `Build/w-wine-access1` re-links the installed server reference
+byte-for-byte (`989fb8c8...`) before replacing only request.o. Candidate
+`16d7037d...` runs in the isolated `accessdiag1` Wine session. The identical
+file-replacement probe exits 0; its intentionally open destination generates
+`set_fd_name_info() = ACCESS_DENIED`, while closed replacement and backup
+readback still pass. This establishes diagnostic coverage, not resolution of
+Battle.net's 2123 error. Keep captured paths and security descriptors private.
