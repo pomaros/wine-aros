@@ -94,3 +94,9 @@ Battle.net's 2123 error. Keep captured paths and security descriptors private.
   code retains LGPL-2.1-or-later. The selected win32u delta must preserve the
   previously deployed driver object and re-link the reference byte-exactly.
   Build/w-wine-message3 records that check; application execution is separate.
+
+- 0010: split the same opt-in message diagnostics into initial driver processing,
+  queue processing (including hooks/callbacks), and return processing (including
+  empty-queue surface flush/yield). Report each maximum plus total inclusive
+  time. These wall times can overlap recursive calls; they do not attribute CPU
+  time. Build/w-wine-message4 preserves the byte-exact reference relink check.

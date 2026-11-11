@@ -1,0 +1,105 @@
+From 9c9cf03e29bd41196c9bcb6647edd76692bc012f Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Wed, 11 Nov 2026 19:08:15 +0100
+Subject: [PATCH] win32u: split message latency into driver, queue and return
+ phases
+
+---
+ dlls/win32u/message.c | 29 ++++++++++++++++++++---------
+ 1 file changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 6dd20d14..b1088e9f 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -3460,6 +3460,7 @@ struct aros_message_sample
+ {
+     LONG tid;
+     DWORD since, reports, calls, empty, timer, paint, posted, other, peeked, max_ms;
++    DWORD total_ms, driver_max_ms, queue_max_ms, finish_max_ms;
+ };
+ static struct aros_message_sample aros_message_samples[256];
+ static LONG aros_message_trace_enabled;
+@@ -3496,11 +3497,16 @@ static struct aros_message_sample *aros_message_sample_begin( DWORD *started )
+ }
+ 
+ static void aros_message_sample_end( struct aros_message_sample *s, DWORD started,
+-                                     int found, UINT message, UINT flags )
++                                     int found, UINT message, UINT flags, DWORD driver_ms, DWORD queue_ms )
+ {
+-    DWORD now, elapsed;
++    DWORD now, elapsed, finish_ms;
+     if (!s) return;
+     now = NtGetTickCount(); elapsed = now - started;
++    finish_ms = elapsed - driver_ms - queue_ms;
++    s->total_ms += elapsed;
++    if (driver_ms > s->driver_max_ms) s->driver_max_ms = driver_ms;
++    if (queue_ms > s->queue_max_ms) s->queue_max_ms = queue_ms;
++    if (finish_ms > s->finish_max_ms) s->finish_max_ms = finish_ms;
+     ++s->calls;
+     if (elapsed > s->max_ms) s->max_ms = elapsed;
+     if (found <= 0) ++s->empty;
+@@ -3513,13 +3519,15 @@ static void aros_message_sample_end( struct aros_message_sample *s, DWORD starte
+     }
+     else ++s->peeked;
+     if (now - s->since < 10000) return;
+-    fprintf( stderr, "[AROS_MSG] pid=%04lx tid=%04lx span_ms=%lu calls=%lu empty=%lu timer=%lu paint=%lu user1=%lu other=%lu peeked=%lu max_call_ms=%lu\n",
++    fprintf( stderr, "[AROS_MSG] pid=%04lx tid=%04lx span_ms=%lu calls=%lu empty=%lu timer=%lu paint=%lu user1=%lu other=%lu peeked=%lu max_call_ms=%lu total_ms=%lu driver_max_ms=%lu queue_max_ms=%lu finish_max_ms=%lu\n",
+              (unsigned long)HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess),
+              (unsigned long)s->tid, (unsigned long)(now-s->since), (unsigned long)s->calls,
+              (unsigned long)s->empty, (unsigned long)s->timer, (unsigned long)s->paint,
+-             (unsigned long)s->posted, (unsigned long)s->other, (unsigned long)s->peeked, (unsigned long)s->max_ms );
++             (unsigned long)s->posted, (unsigned long)s->other, (unsigned long)s->peeked, (unsigned long)s->max_ms,
++             (unsigned long)s->total_ms, (unsigned long)s->driver_max_ms, (unsigned long)s->queue_max_ms, (unsigned long)s->finish_max_ms );
+     ++s->reports; s->since = now;
+     s->calls = s->empty = s->timer = s->paint = s->posted = s->other = s->peeked = s->max_ms = 0;
++    s->total_ms = s->driver_max_ms = s->queue_max_ms = s->finish_max_ms = 0;
+ }
+ 
+ /***********************************************************************
+@@ -3530,13 +3538,16 @@ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, U
+     struct peek_message_filter filter = {.hwnd = hwnd, .first = first, .last = last, .flags = flags};
+     MSG msg;
+     int ret;
+-    DWORD sample_started = 0;
++    DWORD sample_started = 0, driver_ms = 0, queue_ms = 0;
+     struct aros_message_sample *sample = aros_message_sample_begin( &sample_started );
+ 
+     user_check_not_lock();
+     check_for_driver_events();
++    if (sample) driver_ms = NtGetTickCount() - sample_started;
+ 
+-    if ((ret = peek_message( &msg, &filter )) <= 0)
++    ret = peek_message( &msg, &filter );
++    if (sample) queue_ms = NtGetTickCount() - sample_started - driver_ms;
++    if (ret <= 0)
+     {
+         if (!ret)
+         {
+@@ -3555,7 +3566,7 @@ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, U
+             NtYieldExecution();
+             KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len );
+         }
+-        aros_message_sample_end( sample, sample_started, ret, 0, flags );
++        aros_message_sample_end( sample, sample_started, ret, 0, flags, driver_ms, queue_ms );
+         return FALSE;
+     }
+ 
+@@ -3567,12 +3578,12 @@ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, U
+      * (back to the program) inside the message handling itself. */
+     if (!msg_out)
+     {
+-        aros_message_sample_end( sample, sample_started, -1, 0, flags );
++        aros_message_sample_end( sample, sample_started, -1, 0, flags, driver_ms, queue_ms );
+         RtlSetLastWin32Error( ERROR_NOACCESS );
+         return FALSE;
+     }
+     *msg_out = msg;
+-    aros_message_sample_end( sample, sample_started, 1, msg.message, flags );
++    aros_message_sample_end( sample, sample_started, 1, msg.message, flags, driver_ms, queue_ms );
+     return TRUE;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
