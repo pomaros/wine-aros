@@ -1,0 +1,155 @@
+From 2069fce048ee2d004e9ef78dfdf0f2ced8fd6ce9 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Wed, 11 Nov 2026 19:34:08 +0100
+Subject: [PATCH] win32u: Separate message hook RPC and callback timing
+
+---
+ dlls/win32u/hook.c | 77 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 77 insertions(+)
+
+diff --git a/dlls/win32u/hook.c b/dlls/win32u/hook.c
+index b0f49e84..4ae6db0f 100644
+--- a/dlls/win32u/hook.c
++++ b/dlls/win32u/hook.c
+@@ -24,6 +24,8 @@
+ #endif
+ 
+ #include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include "win32u_private.h"
+ #include "ntuser_private.h"
+ #include "wine/server.h"
+@@ -31,6 +33,69 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hook);
+ 
++/* Bounded inclusive wall-time samples; callbacks include nested next-hook RPCs. */
++struct aros_hook_sample
++{
++    LONG tid;
++    DWORD since, reports, depth, count[4], total[4], maximum[4];
++};
++static struct aros_hook_sample aros_hook_samples[256];
++static LONG aros_hook_enabled;
++
++static struct aros_hook_sample *aros_hook_begin( DWORD *started )
++{
++    LONG enabled = InterlockedCompareExchange( &aros_hook_enabled, 0, 0 );
++    DWORD tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
++    unsigned int i;
++    if (!enabled)
++    {
++        const char *value = getenv( "WINE_AROS_TRACE_MESSAGES" );
++        enabled = value && !strcmp( value, "1" ) ? 1 : -1;
++        InterlockedCompareExchange( &aros_hook_enabled, enabled, 0 );
++    }
++    if (enabled != 1) return NULL;
++    for (i = 0; i < ARRAY_SIZE(aros_hook_samples); ++i)
++    {
++        struct aros_hook_sample *s = &aros_hook_samples[((tid >> 2) + i) % ARRAY_SIZE(aros_hook_samples)];
++        LONG owner = InterlockedCompareExchange( &s->tid, tid, 0 );
++        if (owner && owner != tid) continue;
++        if (s->reports >= 36) return NULL;
++        *started = NtGetTickCount();
++        if (!owner) s->since = *started;
++        return s;
++    }
++    return NULL;
++}
++
++static void aros_hook_stage( struct aros_hook_sample *s, DWORD *started, unsigned int stage )
++{
++    DWORD now, elapsed;
++    unsigned int i;
++    if (!s) return;
++    now = NtGetTickCount();
++    elapsed = now - *started;
++    ++s->count[stage];
++    s->total[stage] += elapsed;
++    if (elapsed > s->maximum[stage]) s->maximum[stage] = elapsed;
++    *started = now;
++    /* Only report after the outer finish, so nested next calls stay in the same interval. */
++    if (stage != 3 || s->depth || now - s->since < 10000) return;
++    fprintf( stderr, "[AROS_HOOK] pid=%04lx tid=%04lx span_ms=%lu",
++             (unsigned long)HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess),
++             (unsigned long)s->tid, (unsigned long)(now - s->since) );
++    for (i = 0; i < 4; ++i)
++        fprintf( stderr, " %s_count=%lu %s_ms=%lu %s_max_ms=%lu",
++                 (const char *[]){"start","next","callback","finish"}[i], (unsigned long)s->count[i],
++                 (const char *[]){"start","next","callback","finish"}[i], (unsigned long)s->total[i],
++                 (const char *[]){"start","next","callback","finish"}[i], (unsigned long)s->maximum[i] );
++    fprintf( stderr, "\n" );
++    memset( s->count, 0, sizeof(s->count) );
++    memset( s->total, 0, sizeof(s->total) );
++    memset( s->maximum, 0, sizeof(s->maximum) );
++    s->since = now;
++    ++s->reports;
++}
++
+ static const char * const hook_names[NB_HOOKS] =
+ {
+     "WH_MSGFILTER",
+@@ -364,6 +429,9 @@ LRESULT WINAPI NtUserCallNextHookEx( HHOOK hhook, INT code, WPARAM wparam, LPARA
+     struct user_thread_info *thread_info = get_user_thread_info();
+     struct win_hook_params info;
+     WCHAR module[MAX_PATH];
++    DWORD started;
++    struct aros_hook_sample *sample = aros_hook_begin( &started );
++    if (sample && !sample->depth) sample = NULL;
+ 
+     memset( &info, 0, sizeof(info) );
+ 
+@@ -385,6 +453,7 @@ LRESULT WINAPI NtUserCallNextHookEx( HHOOK hhook, INT code, WPARAM wparam, LPARA
+         }
+     }
+     SERVER_END_REQ;
++    aros_hook_stage( sample, &started, 1 );
+ 
+     info.code   = code;
+     info.wparam = wparam;
+@@ -432,6 +501,8 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
+     struct win_hook_params info;
+     WCHAR module[MAX_PATH];
+     DWORD_PTR ret;
++    DWORD started;
++    struct aros_hook_sample *sample = NULL;
+ 
+     user_check_not_lock();
+ 
+@@ -445,6 +516,7 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
+     info.prev_unicode = TRUE;
+     info.id = id;
+ 
++    if (id == WH_GETMESSAGE) sample = aros_hook_begin( &started );
+     SERVER_START_REQ( start_hook_chain )
+     {
+         req->id = info.id;
+@@ -461,12 +533,16 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
+         }
+     }
+     SERVER_END_REQ;
++    aros_hook_stage( sample, &started, 0 );
+     if (!info.tid && !info.proc) return 0;
+ 
+     info.code   = code;
+     info.wparam = wparam;
+     info.lparam = lparam;
++    if (sample) ++sample->depth;
+     ret = call_hook( &info, module, lparam_size, message_size, ansi );
++    if (sample) --sample->depth;
++    aros_hook_stage( sample, &started, 2 );
+ 
+     SERVER_START_REQ( finish_hook_chain )
+     {
+@@ -474,6 +550,7 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
+         wine_server_call( req );
+     }
+     SERVER_END_REQ;
++    aros_hook_stage( sample, &started, 3 );
+     return ret;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

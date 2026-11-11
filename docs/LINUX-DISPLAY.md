@@ -29,3 +29,16 @@ then compiles only driver.o from the selected frozen source. Its receipt binds
 all link objects and compile dependencies. It is a diagnostic component delta;
 a coherent distribution needs the maintained Linux patch queue replay and its
 normal integration gates.
+
+## Opt-in message timing
+
+`WINE_AROS_TRACE_MESSAGES=1` enables bounded per-thread message and
+WH_GETMESSAGE hook timing (256 slots, at most36 reports per slot, ten-second
+intervals). Message samples separate the get-message server call and inclusive
+hook time. Hook samples separate start-chain RPC, nested next-hook RPC,
+callback and finish-chain RPC. The callback includes the nested next-hook
+calls; these fields must not be added together as exclusive costs. Recursive
+hooks can also overlap. Durations are wall time with millisecond resolution,
+including scheduling delays, and do not measure CPU utilization. No message
+contents are retained. These diagnostics do not change hook selection or
+execution and are disabled unless explicitly requested.
