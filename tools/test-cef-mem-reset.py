@@ -13,14 +13,18 @@ import subprocess
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--qt', action='store_true', help='test the Qt timer selector instead of CEF')
 for name in ('wine-source', 'vendor', 'out'):
     parser.add_argument('--'+name, type=Path, required=True)
 args = parser.parse_args()
 vendor = args.vendor.resolve(strict=True)
-assert hashlib.sha256(vendor.read_bytes()).hexdigest() == '40a9dbe47f3a2b76d1065db8ac11a0f92bc0d5c0f938050ec252f8f28eeec91f'
+expected_sha = ('bb171aea9b12eab1ceab72b51f1002fe5d1dbba0ea8c56579371f8bc2114a01f' if args.qt else
+                '40a9dbe47f3a2b76d1065db8ac11a0f92bc0d5c0f938050ec252f8f28eeec91f')
+assert hashlib.sha256(vendor.read_bytes()).hexdigest() == expected_sha
 source = (args.wine_source/'dlls/ntdll/loader.c').read_text()
-function = source.split('static void aros_cef_mem_reset(', 1)[1].split('\n/*************************************************************************', 1)[0]
-function = 'static void aros_cef_mem_reset('+function.replace('#ifdef __i386__', '#if 1')
+signature = 'static NTSTATUS aros_qt_timer_yield(' if args.qt else 'static void aros_cef_mem_reset('
+function = signature+source.split(signature, 1)[1].split('\n}\n', 1)[0]+'\n}\n'
+function = function.replace('#ifdef __i386__', '#if 1')
 out = args.out.resolve()
 out.mkdir(parents=True, exist_ok=False)
 harness = r'''
@@ -30,9 +34,16 @@ harness = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 typedef uint8_t BYTE;
 typedef uint16_t WCHAR;
 typedef uint32_t DWORD;
+typedef uint32_t ULONG;
+typedef int32_t LONG;
+typedef uint32_t NTSTATUS;
+typedef size_t SIZE_T;
+#define STATUS_SUCCESS 0
+#define PAGE_EXECUTE_READWRITE 0x40
 typedef int BOOL;
 typedef void *HMODULE;
 #define TRUE 1
@@ -60,6 +71,20 @@ static int RtlQueryEnvironmentVariable_U(void *env,UNICODE_STRING *name,UNICODE_
     if(!opt_in)return 1;v->Buffer[0]='1';v->Length=2;return 0;
 }
 static IMAGE_NT_HEADERS *RtlImageNtHeader(HMODULE base) {DWORD offset;memcpy(&offset,(BYTE *)base+60,4);return (IMAGE_NT_HEADERS *)((BYTE *)base+offset);}
+static unsigned protect_calls,flush_calls,fail_call,fail_flush;
+#define NtCurrentProcess() ((void *)-1)
+static void host_protect(void *base,size_t size,int prot) {
+    size_t granule=(size_t)sysconf(_SC_PAGESIZE);uintptr_t start=(uintptr_t)base&~(granule-1);
+    uintptr_t end=((uintptr_t)base+size+granule-1)&~(granule-1);assert(!mprotect((void *)start,end-start,prot));
+}
+static NTSTATUS NtProtectVirtualMemory(void *process,void **base,SIZE_T *size,ULONG prot,ULONG *old) {
+    ++protect_calls;assert(*size==4096);if(protect_calls==fail_call)return 0xc0000022;
+    /* HOST executes the selector, never the vendor instructions. Model the
+     * write permission with real mprotect; executable/cache semantics remain
+     * an AROS/Wine runtime gate. */
+    *old=0x20;host_protect(*base,*size,prot==PAGE_EXECUTE_READWRITE?PROT_READ|PROT_WRITE:PROT_READ);return 0;
+}
+static NTSTATUS NtFlushInstructionCache(void *process,void *base,SIZE_T size) {++flush_calls;assert(size==4096);return fail_flush?0xc0000022:0;}
 '''
 tests = r'''
 int main(int argc,char **argv) {
@@ -95,7 +120,36 @@ int main(int argc,char **argv) {
     munmap(a,size);munmap(b,size);puts("PASS actual CEF loader selector: two relocated images, exact four-byte change, opt-in/name/version/code/literal/writability refusals");return 0;
 }
 '''
-(out/'test.c').write_text(harness+function+tests)
+qt_tests = r'''
+int main(int argc,char **argv) {
+    assert(argc==2);FILE *f=fopen(argv[1],"rb");assert(f);fseek(f,0,SEEK_END);long len=ftell(f);rewind(f);
+    BYTE *file=malloc(len);assert(file&&fread(file,1,len,f)==(size_t)len);fclose(f);
+    IMAGE_NT_HEADERS *nt=RtlImageNtHeader(file);size_t size=nt->OptionalHeader.SizeOfImage;
+    BYTE *base=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);assert(base!=MAP_FAILED);
+    memcpy(base,file,4096);IMAGE_SECTION_HEADER *s=IMAGE_FIRST_SECTION(nt);
+    for(unsigned i=0;i<nt->FileHeader.NumberOfSections;i++)if(s[i].raw_size) {
+        assert((size_t)s[i].raw+s[i].raw_size<=(size_t)len);assert((size_t)s[i].VirtualAddress+s[i].raw_size<=size);
+        memcpy(base+s[i].VirtualAddress,file+s[i].raw,s[i].raw_size);
+    }
+    free(file);BYTE *before=malloc(size);assert(before);memcpy(before,base,size);
+    WINE_MODREF wm={0};wm.ldr.DllBase=base;wm.ldr.SizeOfImage=size;RtlInitUnicodeString(&wm.ldr.BaseDllName,L"Qt5Core.dll");
+    opt_in=0;assert(!aros_qt_timer_yield(&wm));assert(!protect_calls&&!memcmp(base,before,size));opt_in=1;
+    RtlInitUnicodeString(&wm.ldr.BaseDllName,L"other.dll");assert(!aros_qt_timer_yield(&wm));assert(!protect_calls&&!memcmp(base,before,size));RtlInitUnicodeString(&wm.ldr.BaseDllName,L"Qt5Core.dll");
+    nt=RtlImageNtHeader(base);nt->FileHeader.TimeDateStamp++;assert(!aros_qt_timer_yield(&wm));assert(!protect_calls);nt->FileHeader.TimeDateStamp--;
+    for(unsigned i=0;i<3;i++){unsigned at=i==0?0x1df5f2:i==1?0x1df63a:0x1df762;base[at]^=1;assert(!aros_qt_timer_yield(&wm));assert(!protect_calls);base[at]^=1;}
+    fail_call=1;assert(aros_qt_timer_yield(&wm)==0xc0000022);assert(!memcmp(base,before,size)&&protect_calls==1&&!flush_calls);
+    protect_calls=0;fail_call=2;assert(aros_qt_timer_yield(&wm)==0xc0000022);assert(protect_calls==2&&flush_calls==1);
+    host_protect(base+0x1df000,4096,PROT_READ|PROT_WRITE);memcpy(base,before,size);
+    protect_calls=flush_calls=fail_call=0;fail_flush=1;assert(aros_qt_timer_yield(&wm)==0xc0000022);assert(protect_calls==2&&flush_calls==1);
+    host_protect(base+0x1df000,4096,PROT_READ|PROT_WRITE);memcpy(base,before,size);
+    protect_calls=flush_calls=fail_flush=0;host_protect(base+0x1df000,4096,PROT_READ);
+    assert(!aros_qt_timer_yield(&wm));assert(protect_calls==2&&flush_calls==1);
+    unsigned changed=0;for(size_t i=0;i<size;i++)if(base[i]!=before[i]) {assert((i>=0x1df5f4&&i<0x1df5f8)||(i>=0x1df63c&&i<0x1df640));changed++;}assert(changed==8);
+    for(unsigned i=0;i<2;i++){unsigned at=i?0x1df63a:0x1df5f2;LONG delta;memcpy(&delta,base+at+2,4);assert(at+6+delta==0x1df762);}
+    munmap(base,size);free(before);puts("PASS actual Qt selector: exact eight-byte change, branch targets, opt-in/identity/signature refusals, protection and cache failures");return 0;
+}
+'''
+(out/'test.c').write_text(harness+function+(qt_tests if args.qt else tests))
 subprocess.run(['clang','-O2','-fshort-wchar','-Wno-pointer-to-int-cast',str(out/'test.c'),'-o',str(out/'test')],check=True)
 result = subprocess.run([str(out/'test'),str(vendor)],text=True,capture_output=True,check=True)
 (out/'result.json').write_text(json.dumps({'verdict':'HOST_SELECTOR_PASS_NOT_AROS_RUNTIME','stdout':result.stdout,

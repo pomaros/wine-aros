@@ -1,0 +1,105 @@
+From 37b511e10359bee0ce747c4f280e4a5a3084a5ad Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 12 Nov 2026 18:57:10 +0100
+Subject: [PATCH] ntdll: Yield Qt timer draining before application
+ initialization
+
+---
+ dlls/ntdll/loader.c | 74 ++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 73 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index c9c02026..fd0dc114 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -1739,6 +1739,74 @@ mismatch:
+ #endif
+ }
+ 
++/* Source-correlated Qt Win32 timer-drain diagnostic, before initialization. */
++static NTSTATUS aros_qt_timer_yield( WINE_MODREF *wm )
++{
++#ifdef __i386__
++    static const WCHAR module_name[] = L"Qt5Core.dll";
++    static const DWORD sites[] = {0x1df5f2, 0x1df63a};
++    static const BYTE before[][6] = {{0x0f,0x84,0x4a,0xff,0xff,0xff},
++                                     {0x0f,0x84,0x02,0xff,0xff,0xff}};
++    static const BYTE exit_load[] = {0x8a,0x55,0xef,0x8b,0x7d,0xdc};
++    UNICODE_STRING name, value;
++    WCHAR enabled[2];
++    BYTE *base = wm->ldr.DllBase;
++    IMAGE_NT_HEADERS *nt;
++    void *page = base + 0x1df000;
++    SIZE_T size = 0x1000;
++    ULONG old_prot, ignored;
++    NTSTATUS status, flush_status;
++    LONG displacement;
++    unsigned int i;
++
++    if (wm->ldr.BaseDllName.Length != sizeof(module_name) - sizeof(WCHAR) ||
++        wcsnicmp( wm->ldr.BaseDllName.Buffer, module_name, ARRAY_SIZE(module_name) - 1 )) return STATUS_SUCCESS;
++    RtlInitUnicodeString( &name, L"WINE_AROS_QT_TIMER_YIELD" );
++    value.Buffer = enabled;
++    value.Length = 0;
++    value.MaximumLength = sizeof(enabled);
++    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) ||
++        value.Length != sizeof(WCHAR) || enabled[0] != '1') return STATUS_SUCCESS;
++    nt = RtlImageNtHeader( (HMODULE)base );
++    if (!nt || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
++        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC ||
++        nt->FileHeader.TimeDateStamp != 0x6853395a ||
++        nt->OptionalHeader.SizeOfImage != 0x554000 ||
++        wm->ldr.SizeOfImage != nt->OptionalHeader.SizeOfImage ||
++        memcmp( base + 0x1df762, exit_load, sizeof(exit_load) )) goto mismatch;
++    for (i = 0; i < ARRAY_SIZE(sites); ++i)
++        if (memcmp( base + sites[i], before[i], sizeof(before[i]) )) goto mismatch;
++
++    /* Apply the source-correlated continue -> break correction before Qt TLS
++     * or entry initialization, through Wine's ordinary protection/invalidation
++     * path. Both relative branches share one page; vendor files are untouched. */
++    status = NtProtectVirtualMemory( NtCurrentProcess(), &page, &size, PAGE_EXECUTE_READWRITE, &old_prot );
++    if (status)
++    {
++        MESSAGE( "[AROS_QT] timer yield refused: writable protection status=%08lx\n", status );
++        return status;
++    }
++    for (i = 0; i < ARRAY_SIZE(sites); ++i)
++    {
++        displacement = 0x1df762 - sites[i] - 6;
++        memcpy( base + sites[i] + 2, &displacement, sizeof(displacement) );
++    }
++    status = NtProtectVirtualMemory( NtCurrentProcess(), &page, &size, old_prot, &ignored );
++    flush_status = NtFlushInstructionCache( NtCurrentProcess(), base + 0x1df000, 0x1000 );
++    if (status || flush_status)
++    {
++        MESSAGE( "[AROS_QT] timer yield failed: restore=%08lx flush=%08lx\n", status, flush_status );
++        return status ? status : flush_status;
++    }
++    MESSAGE( "[AROS_QT] timer yield selected base=%p branches=001df5f2,001df63a exit=001df762 protection=%08lx\n",
++             base, old_prot );
++    return STATUS_SUCCESS;
++mismatch:
++    MESSAGE( "[AROS_QT] timer yield refused: unrecognized Qt5Core image at %p\n", base );
++#endif
++    return STATUS_SUCCESS;
++}
++
+ /*************************************************************************
+  *              MODULE_InitDLL
+  */
+@@ -1753,7 +1821,11 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved
+     /* Skip calls for modules loaded with special load flags */
+ 
+     if (wm->ldr.Flags & LDR_DONT_RESOLVE_REFS) return STATUS_SUCCESS;
+-    if (reason == DLL_PROCESS_ATTACH) aros_cef_mem_reset( wm );
++    if (reason == DLL_PROCESS_ATTACH)
++    {
++        aros_cef_mem_reset( wm );
++        if ((status = aros_qt_timer_yield( wm ))) return status;
++    }
+     if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, reason );
+     if (!entry) return STATUS_SUCCESS;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

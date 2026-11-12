@@ -34,3 +34,26 @@ four-byte mutation. NT/environment interfaces and loader records are stubbed;
 AROS copy-on-write, actual module loading and Battle.net behavior require
 separate runtime evidence. Compilation and a selection marker alone do not
 qualify application stability or speed.
+
+## Combined Qt timer diagnostic
+
+Linux patch0014 recognizes the I386 Qt5Core.dll with timestamp0x6853395a and
+SizeOfImage0x554000. WINE_AROS_QT_TIMER_YIELD=1 enables its independent selector.
+Both original conditional branches and the loop-exit instruction sequence must
+match. Before Qt TLS or entry initialization, two relative displacements are
+redirected to the existing loop exit, including its saved return-value load.
+The source correction belongs to the private qt-aros queue: repeated native
+timer messages yield to the outer Qt event loop instead of continuing its drain.
+
+The diagnostic uses NtProtectVirtualMemory on the single code page, restores
+its previous protection and flushes the instruction cache. A protection/cache
+failure aborts DLL initialization; unknown images are refused. Vendor files
+remain unchanged. Require the actual AROS_QT selection marker and the AROS_CEF
+selection marker when evaluating the combined candidate.
+
+Use the same HOST test tool with --qt and the original Qt5Core.dll to execute
+the actual Qt selector. It verifies the eight changed bytes and both branch
+targets, negative identity/signature controls and injected NT protection/cache
+failures. HOST mprotect checks write permissions only; executing vendor code,
+Wine translation invalidation, executable protections and client behavior
+require the AROS runtime. This diagnostic is not a source-built Qt package.

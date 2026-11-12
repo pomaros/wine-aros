@@ -3,6 +3,26 @@
 
 # Journal
 
+## 2026-11-12 — Combine source-bound Qt timer yielding with the CEF fallback
+
+The CEF-only application run still spends nearly10seconds out of10 in a Qt
+timer-message drain. Linux0014 (source37b511e1) independently opts in through
+WINE_AROS_QT_TIMER_YIELD=1, checks Qt5Core identity and original branches, then
+applies the existing qt-aros source-correlated eight-byte correction before
+TLS/entry initialization. It restores the code-page protection and flushes
+the instruction cache; NT failures abort initialization. Vendor files stay
+unchanged. This is a binary diagnostic, not a source-built Qt distribution.
+
+All14 Linux patches replay on Wine11.0 to tree00174ca8bb7f. Candidate i386
+ntdll c947dc1220c5 rebuilds only loader.o on a matched loaded-section reference.
+The HOST tool executes the actual Qt selector on the original DLL, checks
+both relative branch targets and exactly eight changed bytes, rejects wrong
+identity/signatures and injects protection/cache failures. HOST mprotect models
+write permissions only: an initial fixture attempt to request executable
+anonymous pages was rejected by macOS, not an AROS runtime failure. CEF selector
+regression passes independently. Build and HOST receipts are in
+Build/w-wine-qt-cef1; actual application evidence belongs to wincompat-aros.
+
 ## 2026-11-12 — Opt-in CEF mapped-image MEM_RESET selection
 
 Linux0013 carries source commita1ca46b6. It changes four writable private data
