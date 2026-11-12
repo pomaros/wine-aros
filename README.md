@@ -55,6 +55,11 @@ JIT and memory-notification critical sections through the CHPE doorbell.
 
 ## Ownership
 
+The [CEF page-discard diagnostic](docs/CEF-MEM-RESET.md) selects the existing
+MEM_RESET fallback in a recognized mapped CEF image, with explicit opt-in and
+an actual-process marker. Its [HOST control](tools/test-cef-mem-reset.py) is
+separate from AROS application qualification.
+
 - Wine host backend, loader, exception, server and desktop integration patches
   belong here, with an explicit ordered series and per-patch rationale.
 - Generic kernel and shared POSIX work belongs in the canonical aros-core.

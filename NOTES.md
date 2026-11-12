@@ -3,6 +3,29 @@
 
 # Journal
 
+## 2026-11-12 — Opt-in CEF mapped-image MEM_RESET selection
+
+Linux0013 carries source commita1ca46b6. It changes four writable private data
+bytes before CEF TLS/entry initialization, with an explicit environment opt-in
+and ASLR-aware instruction/literal/PE fingerprint. The vendor DLL is untouched;
+the CEF source defect and source patch are owned by the private cef-aros queue.
+This is an application compatibility diagnostic, not a generic Wine-lock fix.
+
+All13 Linux patches replay on pinned Wine11.0 to tree3fbca57394a0. The unchanged
+i386 ntdll re-link matches the deployed d96d32336b8a loaded sections except
+debug-directory time. Candidate790b5120 replaces loader.o, is copied through the
+Native agent and read back byte-identical. The actual selector passes HOST
+controls with the exact original vendor image at two addresses, including
+wrong identity/signature/writability/opt-in refusals and exact four-byte writes.
+Recipe, commands, source/header/object hashes and receipts are retained in
+wincompat Build/w-wine-cef-reset1. These are not application acceptance.
+
+AROS/QEMU session cef-loader1 prints actual AROS_CEF selection markers in
+multiple CEF processes. Original Qt and CEF stay on disk. The client still has
+slow startup, so this marker establishes selection rather than stability or
+speed. Continue display/critical-section diagnosis in wincompat-aros; no game
+download or upstream submission.
+
 ## 2026-11-08 — CHPE suspension and WoW64 memory-callback guards
 
 Linux0007 implements the [translated suspension contract](docs/LINUX-SUSPENSION.md).

@@ -1,0 +1,96 @@
+From a1ca46b6d0737482a17576a85bb9c5309e444289 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Thu, 12 Nov 2026 18:48:17 +0100
+Subject: [PATCH] ntdll: Select CEF MEM_RESET before allocator initialization
+
+---
+ dlls/ntdll/loader.c | 66 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 66 insertions(+)
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index c5c34935..c9c02026 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -1674,6 +1674,71 @@ static void call_tls_callbacks( HMODULE module, UINT reason )
+     }
+ }
+ 
++/* CEF108 resolves DiscardVirtualMemory lazily while holding its allocator
++ * lock. A DLL_THREAD_ATTACH allocator call can invert that lock against the
++ * loader lock. Wine implements DiscardVirtualMemory with MEM_RESET already;
++ * select CEF's existing MEM_RESET fallback before any CEF initializers run.
++ * This opt-in diagnostic changes private image data, never the vendor file. */
++static void aros_cef_mem_reset( WINE_MODREF *wm )
++{
++#ifdef __i386__
++    static const WCHAR module_name[] = L"libcef.dll";
++    static const WCHAR kernel_name[] = L"Kernel32.dll";
++    static const char function_name[] = "DiscardVirtualMemory";
++    BYTE expected[] = {0x68,0,0,0,0,0xff,0x15,0,0,0,0,0x68,0,0,0,0,0x50,0xff,0x15,0,0,0,0};
++    const DWORD operand_offsets[] = {1,7,12,19};
++    const DWORD operand_rvas[] = {0x8e6578a,0x97bc664,0x8fb56e2,0x97bc680};
++    UNICODE_STRING name, value;
++    WCHAR enabled[2];
++    IMAGE_NT_HEADERS *nt;
++    IMAGE_SECTION_HEADER *section;
++    BYTE *base = wm->ldr.DllBase;
++    DWORD *discard = (DWORD *)(base + 0x9814618), address;
++    unsigned int i;
++    BOOL writable = FALSE;
++
++    if (wm->ldr.BaseDllName.Length != sizeof(module_name) - sizeof(WCHAR) ||
++        wcsnicmp( wm->ldr.BaseDllName.Buffer, module_name, ARRAY_SIZE(module_name) - 1 )) return;
++    RtlInitUnicodeString( &name, L"WINE_AROS_CEF_MEM_RESET" );
++    value.Buffer = enabled;
++    value.Length = 0;
++    value.MaximumLength = sizeof(enabled);
++    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) ||
++        value.Length != sizeof(WCHAR) || enabled[0] != '1') return;
++
++    nt = RtlImageNtHeader( (HMODULE)base );
++    if (!nt || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
++        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC ||
++        nt->FileHeader.TimeDateStamp != 1670868460 ||
++        nt->OptionalHeader.SizeOfImage != 0x9f84000 ||
++        wm->ldr.SizeOfImage != nt->OptionalHeader.SizeOfImage) goto mismatch;
++    for (i = 0; i < ARRAY_SIZE(operand_offsets); ++i)
++    {
++        address = (DWORD)base + operand_rvas[i];
++        memcpy( expected + operand_offsets[i], &address, sizeof(address) );
++    }
++    if (memcmp( base + 0x19e5890, expected, sizeof(expected) ) ||
++        memcmp( base + 0x8e6578a, kernel_name, sizeof(kernel_name) ) ||
++        memcmp( base + 0x8fb56e2, function_name, sizeof(function_name) )) goto mismatch;
++    section = IMAGE_FIRST_SECTION( nt );
++    for (i = 0; i < nt->FileHeader.NumberOfSections; ++i)
++    {
++        if (section[i].VirtualAddress <= 0x9814618 &&
++            section[i].Misc.VirtualSize >= sizeof(*discard) &&
++            0x9814618 - section[i].VirtualAddress <= section[i].Misc.VirtualSize - sizeof(*discard) &&
++            (section[i].Characteristics & IMAGE_SCN_MEM_WRITE) &&
++            !(section[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) writable = TRUE;
++    }
++    if (!writable || *discard != ~0u) goto mismatch;
++    *discard = 0;
++    MESSAGE( "[AROS_CEF] MEM_RESET selected base=%p rva=09814618 before=ffffffff after=%08lx\n",
++             base, *discard );
++    return;
++mismatch:
++    MESSAGE( "[AROS_CEF] MEM_RESET refused: unrecognized libcef image at %p\n", base );
++#endif
++}
++
+ /*************************************************************************
+  *              MODULE_InitDLL
+  */
+@@ -1688,6 +1753,7 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved
+     /* Skip calls for modules loaded with special load flags */
+ 
+     if (wm->ldr.Flags & LDR_DONT_RESOLVE_REFS) return STATUS_SUCCESS;
++    if (reason == DLL_PROCESS_ATTACH) aros_cef_mem_reset( wm );
+     if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, reason );
+     if (!entry) return STATUS_SUCCESS;
+ 
+-- 
+2.54.0 (Apple Git-157)
+
