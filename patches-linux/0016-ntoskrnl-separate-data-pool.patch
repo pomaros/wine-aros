@@ -1,0 +1,169 @@
+From 81554bd4efe2a96b43d22cd65b6bbbc210e6b382 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 17 Nov 2026 23:58:02 +0100
+Subject: [PATCH] ntoskrnl: Allocate data from a non-executable pool
+
+---
+ dlls/ntoskrnl.exe/ntoskrnl.c | 71 +++++++++++++++++++++++++++++++-----
+ dlls/ntoskrnl.exe/pnp.c      |  4 +-
+ 2 files changed, 64 insertions(+), 11 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index e9c40b7..7a1caf0 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -67,6 +67,8 @@ static DWORD request_thread;
+ static DWORD client_tid;
+ 
+ static HANDLE ntoskrnl_heap;
++static HANDLE executable_pool;
++static INIT_ONCE executable_pool_once = INIT_ONCE_STATIC_INIT;
+ 
+ static void *ldr_notify_cookie;
+ 
+@@ -1161,7 +1163,7 @@ PIRP WINAPI IoAllocateIrp( CCHAR stack_size, BOOLEAN charge_quota )
+         loc_count = 8;
+ 
+     size = sizeof(IRP) + loc_count * sizeof(IO_STACK_LOCATION);
+-    irp = ExAllocatePool( NonPagedPool, size );
++    irp = ExAllocatePool( NonPagedPool | POOL_NX_ALLOCATION, size );
+     if (irp == NULL)
+         return NULL;
+     IoInitializeIrp( irp, size, stack_size );
+@@ -2211,31 +2213,77 @@ __ASM_FASTCALL_FUNC(RtlUlonglongByteSwap, 8,
+ 
+ #endif  /* __i386__ */
+ 
++struct pool_block
++{
++    HANDLE heap;
++    void *base;
++};
++
++/* HeapAlloc already supplies the pool's natural alignment. */
++C_ASSERT( sizeof(struct pool_block) % MEMORY_ALLOCATION_ALIGNMENT == 0 );
++
++static BOOL CALLBACK create_executable_pool( INIT_ONCE *once, void *param, void **context )
++{
++    return !!(executable_pool = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 ));
++}
++
++static void *allocate_pool_block( HANDLE heap, DWORD heap_flags, SIZE_T size, BOOL page_aligned )
++{
++    struct pool_block *block;
++    BYTE *base, *data;
++    SIZE_T padding = page_aligned ? PAGE_SIZE - 1 : 0;
++
++    if (size > ~(SIZE_T)0 - sizeof(*block) - padding) return NULL;
++    if (!(base = HeapAlloc( heap, heap_flags, sizeof(*block) + size + padding ))) return NULL;
++    data = base + sizeof(*block);
++    if (page_aligned) data = PAGE_ALIGN( data + PAGE_SIZE - 1 );
++    else if (BYTE_OFFSET(data) + size > PAGE_SIZE)
++    {
++        HeapFree( heap, 0, base );
++        return allocate_pool_block( heap, heap_flags, size, TRUE );
++    }
++    block = (struct pool_block *)data - 1;
++    block->base = base;
++    block->heap = heap;
++    return data;
++}
++
+ /***********************************************************************
+  *           ExAllocatePool2   (NTOSKRNL.EXE.@)
+  */
+ void * WINAPI ExAllocatePool2( POOL_FLAGS flags, SIZE_T size, ULONG tag )
+ {
+-    /* FIXME: handle page alignment constraints */
+-    void *ret = HeapAlloc( ntoskrnl_heap, 0, size );
++    DWORD heap_flags = flags & POOL_FLAG_UNINITIALIZED ? 0 : HEAP_ZERO_MEMORY;
++    HANDLE heap = ntoskrnl_heap;
++    void *ret = NULL;
++
++    if (flags & POOL_FLAG_NON_PAGED_EXECUTE)
++    {
++        if (!InitOnceExecuteOnce( &executable_pool_once, create_executable_pool, NULL, NULL )) heap = NULL;
++        else heap = executable_pool;
++    }
++    if (heap) ret = allocate_pool_block( heap, heap_flags, size, size >= PAGE_SIZE || (flags & POOL_FLAG_CACHE_ALIGNED) );
++    if (!ret && (flags & POOL_FLAG_RAISE_ON_FAILURE)) RtlRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
+     TRACE( "(0x%I64x, %Iu, %s) -> %p\n", flags, size, debugstr_fourcc(tag), ret );
+     return ret;
+ }
+ 
+ static POOL_FLAGS pool_type_to_flags( POOL_TYPE type )
+ {
++    POOL_FLAGS nonpaged = type & POOL_NX_ALLOCATION ? POOL_FLAG_NON_PAGED : POOL_FLAG_NON_PAGED_EXECUTE;
++
+     switch (type & 7)
+     {
+     case NonPagedPool:
+     case NonPagedPoolMustSucceed:
+-        return POOL_FLAG_NON_PAGED;
++        return nonpaged | POOL_FLAG_UNINITIALIZED;
+     case PagedPool:
+-        return POOL_FLAG_PAGED;
++        return POOL_FLAG_PAGED | POOL_FLAG_UNINITIALIZED;
+     case NonPagedPoolCacheAligned:
+     case NonPagedPoolCacheAlignedMustS:
+-        return POOL_FLAG_NON_PAGED|POOL_FLAG_CACHE_ALIGNED;
++        return nonpaged | POOL_FLAG_CACHE_ALIGNED | POOL_FLAG_UNINITIALIZED;
+     case PagedPoolCacheAligned:
+-        return POOL_FLAG_PAGED|POOL_FLAG_CACHE_ALIGNED;
++        return POOL_FLAG_PAGED | POOL_FLAG_CACHE_ALIGNED | POOL_FLAG_UNINITIALIZED;
+     default:
+         return 0;
+     }
+@@ -2336,8 +2384,12 @@ void WINAPI ExFreePool( void *ptr )
+  */
+ void WINAPI ExFreePoolWithTag( void *ptr, ULONG tag )
+ {
++    struct pool_block *block;
++
+     TRACE( "%p\n", ptr );
+-    HeapFree( ntoskrnl_heap, 0, ptr );
++    if (!ptr) return;
++    block = (struct pool_block *)ptr - 1;
++    HeapFree( block->heap, 0, block->base );
+ }
+ 
+ static void initialize_lookaside_list( GENERAL_LOOKASIDE *lookaside, PALLOCATE_FUNCTION allocate, PFREE_FUNCTION free,
+@@ -4689,7 +4741,7 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+     switch(reason)
+     {
+     case DLL_PROCESS_ATTACH:
+-        if (!(ntoskrnl_heap = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 )))
++        if (!(ntoskrnl_heap = HeapCreate( 0, 0, 0 )))
+         {
+             ERR( "Failed to create the kernel pool heap.\n" );
+             return FALSE;
+@@ -4712,6 +4764,7 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+         if (dpc_call_tp)
+             CloseThreadpool(dpc_call_tp);
+ 
++        if (executable_pool) HeapDestroy( executable_pool );
+         HeapDestroy( ntoskrnl_heap );
+         RtlRemoveVectoredExceptionHandler( handler );
+         break;
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+index 56e378c..438fd10 100644
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -1387,7 +1387,7 @@ static NTSTATUS WINAPI pnp_manager_device_pnp( DEVICE_OBJECT *device, IRP *irp )
+         {
+         case BusQueryDeviceID:
+             p = wcsrchr( root_device->id, '\\' );
+-            if ((id = ExAllocatePool( NonPagedPool, (p - root_device->id + 1) * sizeof(WCHAR) )))
++            if ((id = ExAllocatePool( NonPagedPool | POOL_NX_ALLOCATION, (p - root_device->id + 1) * sizeof(WCHAR) )))
+             {
+                 memcpy( id, root_device->id, (p - root_device->id) * sizeof(WCHAR) );
+                 id[p - root_device->id] = 0;
+@@ -1402,7 +1402,7 @@ static NTSTATUS WINAPI pnp_manager_device_pnp( DEVICE_OBJECT *device, IRP *irp )
+             break;
+         case BusQueryInstanceID:
+             p = wcsrchr( root_device->id, '\\' );
+-            if ((id = ExAllocatePool( NonPagedPool, (wcslen( p + 1 ) + 1) * sizeof(WCHAR) )))
++            if ((id = ExAllocatePool( NonPagedPool | POOL_NX_ALLOCATION, (wcslen( p + 1 ) + 1) * sizeof(WCHAR) )))
+             {
+                 wcscpy( id, p + 1 );
+                 irp->IoStatus.Information = (ULONG_PTR)id;

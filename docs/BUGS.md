@@ -18,6 +18,7 @@ fixed the defect.
 | WINE-3 | ARM64 suspension can strand translator compilation/invalidation locks | [Linux0007](../patches-linux/0007-wow64-defer-suspension-through-emulator-critical-sections.patch) | reproduced at pinned11.0; later upstream not checked |
 | WINE-2 | First writes leave WRITECOPY protection metadata unchanged | [Linux0002](../patches-linux/0002-ntdll-track-first-write-copy-faults.patch), [0003](../patches-linux/0003-ntdll-retain-private-page-history.patch) | reproduced at pinned11.0 db11d0fe; later upstream not checked |
 | WINE-4 | ntoskrnl attaches with a null kernel pool after HeapCreate fails | [Linux0015](../patches-linux/0015-ntoskrnl-check-pool-creation.patch) | reproduced with pinned Wine 11.0 |
+| WINE-5 | Kernel driver data requires an executable pool at process attach | [Linux0016](../patches-linux/0016-ntoskrnl-separate-data-pool.patch) | yes, pinned Wine 11.0 |
 
 ## WINE-4 — Failed kernel pool creation during process attach
 

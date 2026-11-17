@@ -113,3 +113,12 @@ Battle.net's 2123 error. Keep captured paths and security descriptors private.
   ARM64 baseline has byte-identical PE code to the installed reference.
   An installed ARM64 console with the changed module reported all three service
   initialization failures and exited without a guest crash. See WINE-4.
+
+- 0016 creates an ordinary heap for driver data and creates the executable
+  heap only when a driver explicitly requests one. Legacy nonpaged executable
+  requests retain their original meaning. I/O request packets and PnP IDs use
+  non-executable storage. The allocator honors zero initialization and page
+  alignment. On installed ARM64 the regression probe checked 150 data blocks,
+  both executable requests returned NULL, and the console and its services
+  completed with clean shutdown. Full queue tree
+  `ad75be31d7daaaaa1ed3834d498ab3119efb9751`.

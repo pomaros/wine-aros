@@ -13,3 +13,4 @@
 0013-ntdll-select-cef-mem-reset-before-initializers.patch
 0014-ntdll-yield-qt-timer-drain-before-initializers.patch
 0015-ntoskrnl-check-pool-creation.patch
+0016-ntoskrnl-separate-data-pool.patch
