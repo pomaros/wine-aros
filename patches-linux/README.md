@@ -106,3 +106,10 @@ Battle.net's 2123 error. Keep captured paths and security descriptors private.
   recursive calls may overlap. This distinguishes server waits from application
   hooks without logging message payloads. The same environment switch and
   reporting bounds apply. Build/w-wine-message5 records reference equivalence.
+
+- 0015 checks kernel pool creation before ntoskrnl registers its handlers.
+  The full Linux queue with its mapping prerequisite replays onto db11d0fe
+  with tree `5a4956a465f902b9d5de8f35bdbf3b53f0c21051`. The locally rebuilt
+  ARM64 baseline has byte-identical PE code to the installed reference.
+  An installed ARM64 console with the changed module reported all three service
+  initialization failures and exited without a guest crash. See WINE-4.

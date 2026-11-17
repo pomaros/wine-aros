@@ -1,0 +1,41 @@
+From ceb98407255d9ab497bb6ca3e4124b70f02d66b9 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Tue, 17 Nov 2026 23:17:49 +0100
+Subject: [PATCH] ntoskrnl: Fail process attach when the kernel pool cannot be
+ created
+
+---
+ dlls/ntoskrnl.exe/ntoskrnl.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index b3f4575..e9c40b7 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -4689,17 +4689,22 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+     switch(reason)
+     {
+     case DLL_PROCESS_ATTACH:
++        if (!(ntoskrnl_heap = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 )))
++        {
++            ERR( "Failed to create the kernel pool heap.\n" );
++            return FALSE;
++        }
+         DisableThreadLibraryCalls( inst );
+ #if defined(__i386__) || defined(__x86_64__)
+         handler = RtlAddVectoredExceptionHandler( TRUE, vectored_handler );
+ #endif
+         KeQueryTickCount( &count );  /* initialize the global KeTickCount */
+         NtBuildNumber = NtCurrentTeb()->Peb->OSBuildNumber;
+-        ntoskrnl_heap = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 );
+         dpc_call_tls_index = TlsAlloc();
+         LdrRegisterDllNotification( 0, ldr_notify_callback, NULL, &ldr_notify_cookie );
+         break;
+     case DLL_PROCESS_DETACH:
++        if (!ntoskrnl_heap) break;
+         LdrUnregisterDllNotification( ldr_notify_cookie );
+ 
+         if (reserved) break;
+-- 
+2.54.0 (Apple Git-157)
+

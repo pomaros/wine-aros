@@ -17,6 +17,20 @@ fixed the defect.
 | WINE-1 | ARM64EC x87 control word is 0 after an exception resume | [0126](../patches/0126-ntdll-arm64ec-default-x87-control-word.patch) | yes, master 2528aff2 (2026-10-30) |
 | WINE-3 | ARM64 suspension can strand translator compilation/invalidation locks | [Linux0007](../patches-linux/0007-wow64-defer-suspension-through-emulator-critical-sections.patch) | reproduced at pinned11.0; later upstream not checked |
 | WINE-2 | First writes leave WRITECOPY protection metadata unchanged | [Linux0002](../patches-linux/0002-ntdll-track-first-write-copy-faults.patch), [0003](../patches-linux/0003-ntdll-retain-private-page-history.patch) | reproduced at pinned11.0 db11d0fe; later upstream not checked |
+| WINE-4 | ntoskrnl attaches with a null kernel pool after HeapCreate fails | [Linux0015](../patches-linux/0015-ntoskrnl-check-pool-creation.patch) | reproduced with pinned Wine 11.0 |
+
+## WINE-4 — Failed kernel pool creation during process attach
+
+On the installed ARM64 system without executable heap support, ordinary Windows
+heap allocation succeeded and HeapCreate with HEAP_CREATE_ENABLE_EXECUTE returned
+NULL. Wine continued driver initialization. Its device service later used the
+invalid handle and started the debugger on an unhandled read at address 0x8a0.
+
+Linux0015 checks the pool before registering callbacks. Wine's loader calls
+process detach after a failed attach, so that path also checks the heap.
+All three device service processes now report STATUS_DLL_INIT_FAILED on the
+same system. The console exits zero and LinuxHost drains its workers. Starting
+the services still requires a usable executable pool.
 
 ## WINE-3: Suspension strands a translator code-invalidation lock
 
