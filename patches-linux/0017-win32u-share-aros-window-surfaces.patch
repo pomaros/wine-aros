@@ -1,0 +1,276 @@
+From e74b13de90d3de7395ee69bb69f89d5c56768859 Mon Sep 17 00:00:00 2001
+From: John KNIPPER <code@jkn.me>
+Date: Wed, 18 Nov 2026 11:04:56 +0100
+Subject: [PATCH] win32u: Share AROS window pixels with foreign window DCs
+
+---
+ dlls/win32u/dce.c           |  17 ++++-
+ dlls/win32u/dibdrv/dc.c     |   2 +-
+ dlls/win32u/driver.c        | 131 ++++++++++++++++++++++++++++++++++++
+ dlls/win32u/ntgdi_private.h |   6 ++
+ 4 files changed, 152 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index 5d6cbb7..b1f6ec6 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -524,8 +524,8 @@ static BOOL update_surface_shape( struct window_surface *surface, const RECT *re
+         return clear_surface_shape( surface );
+ }
+ 
+-W32KAPI struct window_surface *window_surface_create( UINT size, const struct window_surface_funcs *funcs, HWND hwnd,
+-                                                      const RECT *rect, BITMAPINFO *info, HBITMAP bitmap )
++struct window_surface *create_mapped_window_surface( UINT size, const struct window_surface_funcs *funcs, HWND hwnd,
++                                                      const RECT *rect, BITMAPINFO *info, HBITMAP bitmap, BOOL initialize )
+ {
+     struct window_surface *surface;
+ 
+@@ -548,12 +548,22 @@ W32KAPI struct window_surface *window_surface_create( UINT size, const struct wi
+ 
+     pthread_mutex_init( &surface->mutex, NULL );
+ 
+-    memset( window_surface_get_color( surface, info ), 0xff, info->bmiHeader.biSizeImage );
++    if (initialize)
++    {
++        void *bits = window_surface_get_color( surface, info );
++        memset( bits, 0xff, info->bmiHeader.biSizeImage );
++    }
+ 
+     TRACE( "created surface %p for hwnd %p rect %s\n", surface, hwnd, wine_dbgstr_rect( &surface->rect ) );
+     return surface;
+ }
+ 
++W32KAPI struct window_surface *window_surface_create( UINT size, const struct window_surface_funcs *funcs, HWND hwnd,
++                                                      const RECT *rect, BITMAPINFO *info, HBITMAP bitmap )
++{
++    return create_mapped_window_surface( size, funcs, hwnd, rect, info, bitmap, TRUE );
++}
++
+ W32KAPI void window_surface_add_ref( struct window_surface *surface )
+ {
+     InterlockedIncrement( &surface->ref );
+@@ -872,6 +882,7 @@ static void update_visible_region( struct dce *dce )
+             if (surface) window_surface_add_ref( surface );
+             release_win_ptr( win );
+         }
++        else if (win == WND_OTHER_PROCESS) surface = aros_foreign_surface( top_win, &top_rect );
+     }
+ 
+     if (!surface) SetRectEmpty( &top_rect );
+diff --git a/dlls/win32u/dibdrv/dc.c b/dlls/win32u/dibdrv/dc.c
+index 8a72d97..4efe396 100644
+--- a/dlls/win32u/dibdrv/dc.c
++++ b/dlls/win32u/dibdrv/dc.c
+@@ -534,7 +534,7 @@ static inline void unlock_surface( struct windrv_physdev *dev )
+     {
+         DWORD ticks = NtGetTickCount() - surface->draw_start_ticks;
+         window_surface_unlock( surface );
+-        if (ticks > FLUSH_PERIOD) window_surface_flush( dev->surface );
++        if (ticks > FLUSH_PERIOD || aros_foreign_needs_flush( surface )) window_surface_flush( surface );
+     }
+ }
+ 
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 5364290..44e8fbd 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1054,6 +1054,10 @@ static void aros_set_queue_fd(void)
+ struct aros_surface
+ {
+     struct window_surface header;
++    HANDLE section;
++    LONG *present_pending;
++    DWORD generation;
++    BOOL foreign;
+ };
+ 
+ static void aros_surface_set_clip( struct window_surface *surface, const RECT *rects, UINT count )
+@@ -1069,6 +1073,15 @@ static BOOL aros_surface_flush( struct window_surface *surface, const RECT *rect
+     struct aros_cmd cmd = {AROS_FLUSH, HandleToUlong( surface->hwnd ), dirty->left, dirty->top, w, h, w * 4, 0};
+     unsigned char *rows;
+ 
++    struct aros_surface *aros = (struct aros_surface *)surface;
++    if (aros->foreign)
++    {
++        if (InterlockedExchange( aros->present_pending, 1 )) return TRUE;
++        if (NtUserPostMessage( surface->hwnd, WM_WINE_FIRST_DRIVER_MSG, aros->generation, 0 )) return TRUE;
++        InterlockedExchange( aros->present_pending, 0 );
++        return FALSE;
++    }
++
+     if (w <= 0 || h <= 0 || dirty->left < 0 || dirty->top < 0 || dirty->right > width || dirty->bottom > height) return TRUE;
+     if (!(rows = malloc( (size_t)w * 4 * h ))) return FALSE;
+     for (int y = 0; y < h; ++y)
+@@ -1086,6 +1099,8 @@ static BOOL aros_surface_flush( struct window_surface *surface, const RECT *rect
+ 
+ static void aros_surface_destroy( struct window_surface *surface )
+ {
++    struct aros_surface *aros = (struct aros_surface *)surface;
++    if (aros->section) NtClose( aros->section );
+ }
+ 
+ static const struct window_surface_funcs aros_surface_funcs =
+@@ -1095,13 +1110,125 @@ static const struct window_surface_funcs aros_surface_funcs =
+     aros_surface_destroy,
+ };
+ 
++static BOOL aros_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface );
++
++/* Each published generation identifies a section belonging to this HWND.
++ * Resizing replaces it; a DC on an older generation retains its own view. */
++static const WCHAR surface_genW[] = {'W','i','n','e','A','r','o','s','S','u','r','f','a','c','e',0};
++
++static struct window_surface *aros_mapped_surface( HWND hwnd, const RECT *rect, DWORD pid,
++                                                   DWORD generation, BOOL foreign )
++{
++    char ascii[128], buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
++    BITMAPINFO *info = (BITMAPINFO *)buf;
++    WCHAR wide[128];
++    UNICODE_STRING name = {.Buffer = wide};
++    OBJECT_ATTRIBUTES attr;
++    LARGE_INTEGER size;
++    HANDLE section;
++    void *bits;
++    HBITMAP bitmap;
++    struct window_surface *surface;
++    int width = rect->right - rect->left, height = rect->bottom - rect->top;
++
++    if (width <= 0 || height <= 0 || (ULONGLONG)width * height > (UINT_MAX - sizeof(LONG)) / 4) return NULL;
++    snprintf( ascii, sizeof(ascii), "\\Sessions\\%u\\BaseNamedObjects\\WineAROS-%x-%x-%x-%dx%d",
++              NtCurrentTeb()->Peb->SessionId, pid, HandleToUlong(hwnd), generation, width, height );
++    name.MaximumLength = asciiz_to_unicode( wide, ascii );
++    name.Length = name.MaximumLength - sizeof(WCHAR);
++    InitializeObjectAttributes( &attr, &name, 0, 0, NULL );
++    size.QuadPart = sizeof(LONG) + (LONGLONG)width * height * 4;
++    if (foreign)
++    {
++        if (NtOpenSection( &section, SECTION_MAP_READ | SECTION_MAP_WRITE, &attr )) return NULL;
++    }
++    else if (NtCreateSection( &section, SECTION_MAP_READ | SECTION_MAP_WRITE, &attr, &size,
++                              PAGE_READWRITE, SEC_COMMIT, NULL )) return NULL;
++    memset( buf, 0, sizeof(buf) );
++    info->bmiHeader.biSize = sizeof(info->bmiHeader);
++    info->bmiHeader.biWidth = width;
++    info->bmiHeader.biHeight = -height;
++    info->bmiHeader.biPlanes = 1;
++    info->bmiHeader.biBitCount = 32;
++    bitmap = NtGdiCreateDIBSection( 0, section, sizeof(LONG), info, DIB_RGB_COLORS, 0, 0, 0, &bits );
++    if (bitmap && (surface = create_mapped_window_surface( sizeof(struct aros_surface), &aros_surface_funcs,
++                                                          hwnd, rect, info, bitmap, !foreign )))
++    {
++        struct aros_surface *aros = (struct aros_surface *)surface;
++        aros->section = section;
++        /* A single queued presentation covers all writers to this section. */
++        aros->present_pending = (LONG *)bits - 1;
++        aros->generation = generation;
++        aros->foreign = foreign;
++        return surface;
++    }
++    if (bitmap) NtGdiDeleteObjectApp( bitmap );
++    NtClose( section );
++    return NULL;
++}
++
++struct window_surface *aros_foreign_surface( HWND hwnd, const RECT *device_rect )
++{
++    DWORD pid, generation;
++    RECT rect = *device_rect;
++    if (user_driver->pCreateWindowSurface != aros_CreateWindowSurface ||
++        !NtUserGetWindowThread( hwnd, &pid )) return NULL;
++    generation = HandleToUlong( NtUserGetProp( hwnd, surface_genW ) );
++    if (!generation) return NULL;
++    OffsetRect( &rect, -rect.left, -rect.top );
++    return aros_mapped_surface( hwnd, &rect, pid, generation, TRUE );
++}
++
++BOOL aros_foreign_needs_flush( struct window_surface *surface )
++{
++    return surface && surface->funcs == &aros_surface_funcs && ((struct aros_surface *)surface)->foreign;
++}
++
++static LRESULT aros_WindowMessage( HWND hwnd, UINT msg, WPARAM generation, LPARAM unused )
++{
++    struct window_surface *surface = NULL;
++    WND *win;
++    if (msg != WM_WINE_FIRST_DRIVER_MSG) return 0;
++    win = get_win_ptr( hwnd );
++    if (!win || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return 0;
++    if (win->surface && win->surface->funcs == &aros_surface_funcs &&
++        ((struct aros_surface *)win->surface)->generation == generation)
++    {
++        surface = win->surface;
++        window_surface_add_ref( surface );
++    }
++    release_win_ptr( win );
++    if (surface)
++    {
++        InterlockedExchange( ((struct aros_surface *)surface)->present_pending, 0 );
++        window_surface_lock( surface );
++        SetRect( &surface->bounds, 0, 0, surface->rect.right - surface->rect.left,
++                 surface->rect.bottom - surface->rect.top );
++        window_surface_unlock( surface );
++        window_surface_flush( surface );
++        window_surface_release( surface );
++    }
++    return 0;
++}
++
+ static BOOL aros_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface )
+ {
+     char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
+     BITMAPINFO *info = (BITMAPINFO *)buffer;
+     struct window_surface *previous = *surface;
++    LUID luid;
+ 
+     if (previous && previous->funcs == &aros_surface_funcs && EqualRect( &previous->rect, surface_rect )) return TRUE;
++    if (!layered && !NtAllocateLocallyUniqueId( &luid ) && luid.LowPart)
++    {
++        struct window_surface *mapped = aros_mapped_surface( hwnd, surface_rect, GetCurrentProcessId(), luid.LowPart, FALSE );
++        if (mapped)
++        {
++            if (previous) window_surface_release( previous );
++            *surface = mapped;
++            return TRUE;
++        }
++    }
+     memset( info, 0, sizeof(info->bmiHeader) );
+     info->bmiHeader.biSize = sizeof(info->bmiHeader);
+     info->bmiHeader.biWidth = surface_rect->right - surface_rect->left;
+@@ -1128,6 +1255,9 @@ static void aros_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint
+                            rects->visible.right - rects->visible.left, rects->visible.bottom - rects->visible.top, 0, 0};
+     struct aros_cmd show = {AROS_SHOW, HandleToUlong( hwnd ), 0, 0, 0, 0, 0, (style & WS_VISIBLE) && !(style & WS_CHILD) ? 1 : 0};
+     if (style & WS_CHILD) return;
++    if (surface && surface->funcs == &aros_surface_funcs && ((struct aros_surface *)surface)->generation)
++        NtUserSetProp( hwnd, surface_genW, UlongToHandle( ((struct aros_surface *)surface)->generation ) );
++    else NtUserRemoveProp( hwnd, surface_genW );
+     aros_set_queue_fd();
+     aros_send( &pos, NULL, 0 );
+     aros_send( &show, NULL, 0 );
+@@ -1198,6 +1328,7 @@ static const struct user_driver_funcs aros_user_driver =
+     .pCreateWindow = aros_CreateWindow,
+     .pCreateWindowSurface = aros_CreateWindowSurface,
+     .pWindowPosChanged = aros_WindowPosChanged,
++    .pWindowMessage = aros_WindowMessage,
+     .pDestroyWindow = aros_DestroyWindow,
+     .pProcessEvents = aros_ProcessEvents,
+ };
+diff --git a/dlls/win32u/ntgdi_private.h b/dlls/win32u/ntgdi_private.h
+index fcfbce5..5d35fba 100644
+--- a/dlls/win32u/ntgdi_private.h
++++ b/dlls/win32u/ntgdi_private.h
+@@ -25,6 +25,12 @@
+ #include <math.h>
+ #include "win32u_private.h"
+ 
++struct window_surface *aros_foreign_surface( HWND hwnd, const RECT *rect );
++BOOL aros_foreign_needs_flush( struct window_surface *surface );
++struct window_surface *create_mapped_window_surface( UINT size, const struct window_surface_funcs *funcs,
++                                                      HWND hwnd, const RECT *rect, BITMAPINFO *info,
++                                                      HBITMAP bitmap, BOOL initialize );
++
+ /* extra stock object: default 1x1 bitmap for memory DCs */
+ #define DEFAULT_BITMAP (STOCK_LAST+1)
+ 
+-- 
+2.54.0 (Apple Git-157)
+

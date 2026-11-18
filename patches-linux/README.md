@@ -122,3 +122,16 @@ Battle.net's 2123 error. Keep captured paths and security descriptors private.
   both executable requests returned NULL, and the console and its services
   completed with clean shutdown. Full queue tree
   `ad75be31d7daaaaa1ed3834d498ab3119efb9751`.
+
+- 0017 gives ordinary AROS GDI window surfaces a Wine session section for
+  each allocation. Foreign window DCs map the owner's pixels and use the
+  visible region returned by wineserver. The owning process handles queued
+  presentation. Resized surfaces have distinct generations. Layered surfaces
+  keep the existing rendering path.
+
+  The maintained two-process PE32 test passed on installed M1 generation 12.
+  The worker and owner both read the green pixel 46be14 after the foreign
+  draw. The parent read its own blue pixel dc3c1e. Windows returned zero,
+  and a direct scanout capture showed both rectangles. The control on the
+  previous driver failed at the foreign draw. The complete queue and mapping
+  prerequisite replay to tree 702501a61033743ea75f228348d4ddcb676e4586.
