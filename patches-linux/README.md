@@ -10,6 +10,15 @@ controller mappings from Wine address selection.
   windows by the controller through /dev/aros-display, and AROS input comes
   back as hardware input.
 
+- 0018: presents Vulkan swapchain images through that display descriptor.
+  Set `AROS_VULKAN_ICD` to the patched Linux Mesa Venus ICD selected by
+  `VK_DRIVER_FILES`. Wine registers the callback while the Vulkan loader
+  creates its headless surface and realizes the selected device's surface.
+  The driver then uses the existing display protocol for each BGRA frame.
+  Wine retains its default Vulkan behavior when the callback is unavailable.
+  The M1 AGX window diagnostic and the comparison on Linux ARM64 are
+  recorded in the wincompat-aros journal.
+
 - 0002: first-write tracking for Windows copy-protection metadata. On4KiB
   hosts, a successful write fault changes WRITECOPY to READWRITE (also retaining
   execute permission). Initial views are armed after signal setup, allowing

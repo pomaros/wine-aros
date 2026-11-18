@@ -1,0 +1,170 @@
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -1035,7 +1035,43 @@
+     writev( aros_fd, iov, size ? 2 : 1 );
+     pthread_mutex_unlock( &aros_mutex );
+ }
++
++extern UINT aros_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **funcs );
++extern BOOL aros_vulkan_flush( HWND hwnd, INT x, INT y, const void *pixels, UINT pitch, UINT width, UINT height );
++
++BOOL aros_vulkan_flush( HWND hwnd, INT x, INT y, const void *pixels, UINT pitch, UINT width, UINT height )
++{
++    struct aros_cmd cmd = {AROS_FLUSH, HandleToUlong( hwnd ), x, y, width, 0, pitch};
++    struct iovec iov[2] = {{&cmd, sizeof(cmd)}, {(void *)pixels, 0}};
++    UINT rows_per_write, row;
++    BOOL ok = TRUE;
+
++    if (aros_fd < 0 || !pixels || !width || !height || width > UINT16_MAX ||
++        height > UINT16_MAX || pitch > UINT16_MAX || pitch < width * 4) return FALSE;
++
++    /* The controller caps each writev at 8 MiB. Preserve the source pitch
++     * while presenting larger swapchain images in successive row bands. */
++    rows_per_write = ((8u << 20) - sizeof(cmd)) / pitch;
++    pthread_mutex_lock( &aros_mutex );
++    for (row = 0; row < height; row += cmd.h)
++    {
++        ssize_t written;
++
++        cmd.y = y + row;
++        cmd.h = min( rows_per_write, height - row );
++        iov[1].iov_base = (char *)pixels + (size_t)row * pitch;
++        iov[1].iov_len = (size_t)cmd.h * pitch;
++        written = writev( aros_fd, iov, 2 );
++        if (written < 0 || (size_t)written != sizeof(cmd) + iov[1].iov_len)
++        {
++            ok = FALSE;
++            break;
++        }
++    }
++    pthread_mutex_unlock( &aros_mutex );
++    return ok;
++}
++
+ static void aros_set_queue_fd(void)
+ {
+     HANDLE handle;
+@@ -1325,6 +1361,7 @@
+
+ static const struct user_driver_funcs aros_user_driver =
+ {
++    .pVulkanInit = aros_VulkanInit,
+     .pCreateWindow = aros_CreateWindow,
+     .pCreateWindowSurface = aros_CreateWindowSurface,
+     .pWindowPosChanged = aros_WindowPosChanged,
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -2936,11 +2936,113 @@
+ static const struct vulkan_driver_funcs nulldrv_funcs =
+ {
+     .p_vulkan_surface_create = nulldrv_vulkan_surface_create,
++    .p_get_physical_device_presentation_support = nulldrv_get_physical_device_presentation_support,
++    .p_map_instance_extensions = nulldrv_map_instance_extensions,
++    .p_map_device_extensions = nulldrv_map_device_extensions,
++};
++
++typedef VkResult (*aros_present_fn)( void *, const void *, uint32_t, uint32_t, uint32_t );
++static void (*aros_set_present)( aros_present_fn, void * );
++
++struct aros_vulkan_surface
++{
++    struct client_surface client;
++    UINT64 origin;
++};
++
++extern BOOL aros_vulkan_flush( HWND hwnd, INT x, INT y, const void *pixels, UINT pitch, UINT width, UINT height );
++extern UINT aros_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **funcs );
++
++static void aros_vulkan_surface_destroy( struct client_surface *client ) {}
++static void aros_vulkan_surface_detach( struct client_surface *client ) {}
++static void aros_vulkan_surface_present( struct client_surface *client, HDC hdc ) {}
++
++static void aros_vulkan_surface_update( struct client_surface *client )
++{
++    struct aros_vulkan_surface *surface = CONTAINING_RECORD( client, struct aros_vulkan_surface, client );
++    struct window_rects rects;
++    INT x, y;
++
++    if (!get_window_rects( client->hwnd, COORDS_SCREEN, &rects, 0 )) return;
++    x = rects.client.left - rects.visible.left;
++    y = rects.client.top - rects.visible.top;
++    __atomic_store_n( &surface->origin, (UINT64)(UINT)x << 32 | (UINT)y, __ATOMIC_RELAXED );
++}
++
++static const struct client_surface_funcs aros_vulkan_surface_funcs =
++{
++    .destroy = aros_vulkan_surface_destroy,
++    .detach = aros_vulkan_surface_detach,
++    .update = aros_vulkan_surface_update,
++    .present = aros_vulkan_surface_present,
++};
++
++static VkResult aros_vulkan_present( void *context, const void *pixels, uint32_t pitch, uint32_t width, uint32_t height )
++{
++    struct aros_vulkan_surface *surface = context;
++    UINT64 origin = __atomic_load_n( &surface->origin, __ATOMIC_RELAXED );
++
++    return aros_vulkan_flush( surface->client.hwnd, (INT)(origin >> 32), (INT)origin,
++                              pixels, pitch, width, height ) ? VK_SUCCESS : VK_ERROR_SURFACE_LOST_KHR;
++}
++
++static VkResult aros_vulkan_surface_create( HWND hwnd, const struct vulkan_instance *instance, VkSurfaceKHR *handle,
++                                            struct client_surface **client )
++{
++    VkHeadlessSurfaceCreateInfoEXT create_info = {.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
++    struct aros_vulkan_surface *surface;
++    VkSurfaceCapabilitiesKHR caps;
++    VkResult res;
++
++    if (!instance->physical_device_count) return VK_ERROR_INITIALIZATION_FAILED;
++    surface = client_surface_create( sizeof(*surface), &aros_vulkan_surface_funcs, hwnd );
++    if (!surface) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    aros_vulkan_surface_update( &surface->client );
++    aros_set_present( aros_vulkan_present, surface );
++    res = instance->p_vkCreateHeadlessSurfaceEXT( instance->host.instance, &create_info, NULL, handle );
++    if (!res)
++    {
++        /* The loader can defer creation of the ICD surface until first use. */
++        res = instance->p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
++                instance->physical_devices[0].host.physical_device, *handle, &caps );
++        if (res) instance->p_vkDestroySurfaceKHR( instance->host.instance, *handle, NULL );
++    }
++    aros_set_present( NULL, NULL );
++    if (res)
++    {
++        client_surface_release( &surface->client );
++        return res;
++    }
++    *client = &surface->client;
++    return VK_SUCCESS;
++}
++
++static const struct vulkan_driver_funcs aros_vulkan_funcs =
++{
++    .p_vulkan_surface_create = aros_vulkan_surface_create,
+     .p_get_physical_device_presentation_support = nulldrv_get_physical_device_presentation_support,
+     .p_map_instance_extensions = nulldrv_map_instance_extensions,
+     .p_map_device_extensions = nulldrv_map_device_extensions,
+ };
+
++UINT aros_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **funcs )
++{
++    const char *path = getenv( "AROS_VULKAN_ICD" );
++    PFN_vkGetInstanceProcAddr proc;
++    void *icd;
++
++    if (version != WINE_VULKAN_DRIVER_VERSION) return STATUS_INVALID_PARAMETER;
++    if (!path || !(icd = dlopen( path, RTLD_NOW | RTLD_LOCAL ))) return STATUS_NOT_IMPLEMENTED;
++    proc = dlsym( icd, "vk_icdGetInstanceProcAddr" );
++    if (!proc || !(aros_set_present = (void *)proc( VK_NULL_HANDLE, "aros_set_surface_present_callback" )))
++    {
++        dlclose( icd );
++        return STATUS_NOT_IMPLEMENTED;
++    }
++    *funcs = &aros_vulkan_funcs;
++    return STATUS_SUCCESS;
++}
++
+ static void vulkan_driver_init(void)
+ {
+     UINT status;
