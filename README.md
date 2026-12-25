@@ -3,7 +3,7 @@
 
 # Wine for AROS
 
-Private downstream patch queue and integration project for Wine on AArch64 AROS.
+Downstream patch queue and integration project for Wine on AArch64 AROS.
 This repository holds our changes; upstream Wine is cloned separately and pinned
 in [upstream.lock.json](upstream.lock.json). The qualified profile executes one
 unchanged Windows ARM64 console on AROS/QEMU, including file/thread/output checks
@@ -64,7 +64,7 @@ separate from AROS application qualification.
   belong here, with an explicit ordered series and per-patch rationale.
 - Generic kernel and shared POSIX work belongs in the canonical aros-core.
 - Independent compatibility-process services belong in wincompat-aros.
-- Apple platform code belongs in the private native product.
+- Apple platform code belongs in the native product.
 
 See [retained/named events](docs/AROS-EVENTS.md) for controller-local event rights and explicit shared-broker limits.
 
@@ -124,7 +124,8 @@ and browser acceptance is recorded separately in wincompat-aros.
 ## License
 
 Original standalone tooling and documentation use [MIT](LICENSE).
-Wine-derived patches retain upstream file licensing, generally LGPL-2.1-or-later;
+Wine-derived patches retain upstream file licensing, generally
+[LGPL-2.1-or-later](COPYING.LIB);
 this repository's license does not relicense Wine. Record each imported patch's
 origin and license before including it.
 

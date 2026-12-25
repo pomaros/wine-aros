@@ -45,7 +45,7 @@ the optional VM backend binds private allocation/free to the domain controller.
 An unknown service number is rejected. This does not implement the
 remaining file/thread/virtual-memory services required for Wine process initialization.
 
-The integration diagnostic and runtime receipts belong to private wincompat-aros.
+The integration diagnostic and runtime receipts belong to wincompat-aros.
 Qualification must exercise the actual ntdll thunk, its return convention,
 service replies and complete domain teardown. A compiled dispatcher is not
 runtime qualification or full W-CON acceptance.

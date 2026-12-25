@@ -15,7 +15,7 @@ holding its allocator lock. A DLL_THREAD_ATTACH allocator call can hold the
 loader lock and wait for that allocator lock. Selecting the fallback before
 initialization removes this lookup from allocator operations. This is an
 application compatibility diagnostic, not proof of a generic Wine loader defect.
-The pinned Chromium source and source patch belong to the private cef-aros queue.
+The pinned Chromium source and source patch belong to the cef-aros queue.
 
 Recognition requires libcef.dll, I386/PE32, timestamp1670868460,
 SizeOfImage0x9f84000, the ASLR-adjusted lookup instructions and their exact
@@ -42,7 +42,7 @@ SizeOfImage0x554000. WINE_AROS_QT_TIMER_YIELD=1 enables its independent selector
 Both original conditional branches and the loop-exit instruction sequence must
 match. Before Qt TLS or entry initialization, two relative displacements are
 redirected to the existing loop exit, including its saved return-value load.
-The source correction belongs to the private qt-aros queue: repeated native
+The source correction belongs to the qt-aros queue: repeated native
 timer messages yield to the outer Qt event loop instead of continuing its drain.
 
 The diagnostic uses NtProtectVirtualMemory on the single code page, restores
